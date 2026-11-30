@@ -4869,7 +4869,8 @@ def test_corpus_per_file_is_opt_in_and_still_carries_no_path(tmp_path):
         # A count of members, not their names: a member name is a path
         # inside somebody else's file and this record carries no paths.
         assert set(record) == {"label", "sha256", "size_bytes", "severity",
-                              "keys", "members", "family"}
+                              "keys", "gate_keys", "members", "family"}
+        assert set(record["gate_keys"]) <= set(record["keys"])
 
 
 def test_a_corpus_can_be_restricted_to_an_extension(tmp_path):
@@ -12181,3 +12182,86 @@ def test_only_declarations_for_wanted_files_are_kept_and_each_once():
     one = uuid.UUID(onenote_guid(1)).bytes_le
     data = (onenote_declaration(1, ".hta") * 3 + onenote_declaration(2, ".txt"))
     assert onenote_module.declarations(data, {one}) == {one: [".hta"]}
+
+
+# v0.7.12: a key is reported at the severity it fired at, file by file.
+
+class _Mixed(_Probe):
+    """`mixed` at the severity a file's last four bytes name, and `other`
+    at medium on files ending `BOTH`, so a key's severity varies by file the
+    way `secret_candidate`'s varies by rule."""
+
+    name = "mixed"
+
+    def findings(self, data, config):
+        tail = bytes.fromhex(data["tail"])
+        severity = {b"MEDI": "medium", b"LOWW": "low", b"BOTH": "medium",
+                    b"INFO": "info"}.get(tail)
+        out = [mk_finding(self.name, "mixed", "x", severity)] if severity else []
+        if tail == b"BOTH":
+            out.append(mk_finding(self.name, "other", "x", "medium"))
+        return out
+
+
+def _mixed_corpus(tmp_path, tails):
+    benign = tmp_path / "benign"
+    benign.mkdir()
+    for index, tail in enumerate(tails):
+        (benign / f"f{index:03d}.bin").write_bytes(b"x" * 20 + str(index).encode() + tail)
+    return corpus_module.scan_corpus(tmp_path, extractors=[HashExtractor(), _Mixed()],
+                                     per_file=True)
+
+
+def test_a_key_is_counted_at_the_severity_it_fired_at(tmp_path):
+    """Program Files read `medium secret_candidate 7.5%` when 148 of its 150
+    files carried it at low: the key was shown at its worst anywhere."""
+    result = _mixed_corpus(tmp_path, [b"MEDI"] * 2 + [b"LOWW"] * 6 + [b"PLAN"] * 12)
+    outcome = result.keys["mixed"]
+    assert outcome.fired["benign"] == 8 and outcome.severity == "medium"
+    assert outcome.by_severity["benign"] == {"medium": 2, "low": 6}
+    assert outcome.at_gate("benign") == 2
+    text = corpus_module.render(result)
+    assert re.search(r"medium  mixed\s+benign 10\.0%", text)
+    assert re.search(r"low  mixed\s+benign 30\.0%", text)
+    assert not re.search(r"medium  mixed\s+benign 40\.0%", text)
+    keys = result.to_dict()["keys"]["mixed"]
+    assert keys["by_severity"] == {"benign": {"medium": 2, "low": 6}}
+    assert list(keys["by_severity"]["benign"]) == ["medium", "low"]
+
+
+def test_a_key_of_one_severity_is_one_row_as_before(tmp_path):
+    result = _mixed_corpus(tmp_path, [b"LOWW"] * 3 + [b"PLAN"])
+    rows = [line for line in corpus_module.render(result).splitlines()
+            if re.search(r"\bmixed\b", line)]
+    assert len(rows) == 1 and rows[0].split()[:3] == ["low", "mixed", "benign"]
+
+
+def test_a_mixed_key_is_on_both_sides_of_the_counterfactual(tmp_path):
+    """Each side counted over the files where the key fired on that side:
+    lowering it frees the files it alone holds, raising its low firings
+    flags the files nothing else holds."""
+    result = _mixed_corpus(tmp_path, [b"MEDI"] * 2 + [b"BOTH"] * 3 + [b"LOWW"] * 6
+                           + [b"PLAN"] * 9)
+    analysis = corpus_module.counterfactual(result)
+    lowering, raising = analysis["lowering"]["mixed"], analysis["raising"]["mixed"]
+    assert lowering["severity"] == "medium" and lowering["benign_files_fired_on"] == 5
+    assert lowering["benign_files_it_alone_flags"] == 2
+    assert raising["severity"] == "low" and raising["benign_files_fired_on"] == 6
+    assert raising["benign_files_it_would_newly_flag"] == 6
+    assert raising["false_positive_rate_after"] == round((5 + 6) / 20, 4)
+    text = corpus_module.render_counterfactual(result)
+    assert "medium  mixed" in text and "low  mixed" in text
+
+
+def test_info_and_low_are_both_below_the_gate(tmp_path):
+    result = _mixed_corpus(tmp_path, [b"INFO"] * 2 + [b"LOWW"] * 3)
+    analysis = corpus_module.counterfactual(result)
+    assert "mixed" not in analysis["lowering"]
+    assert analysis["raising"]["mixed"]["severity"] == "low"
+    assert analysis["raising"]["mixed"]["benign_files_fired_on"] == 5
+
+
+def test_a_file_record_says_which_keys_hold_it(tmp_path):
+    result = _mixed_corpus(tmp_path, [b"MEDI", b"LOWW", b"BOTH"])
+    held = sorted(tuple(r["gate_keys"]) for r in result.per_file)
+    assert held == [(), ("mixed",), ("mixed", "other")]
