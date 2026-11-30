@@ -32,6 +32,7 @@ import tarfile
 import tempfile
 import time
 import tracemalloc
+import uuid
 import zipfile
 import zlib
 from pathlib import Path
@@ -11895,3 +11896,288 @@ def test_one_directory_spelled_two_ways_is_one_sample():
     lower = [("benign", Path(f"c:/program files/app/f{i:04d}.dll")) for i in range(300)]
     pick = lambda items: [str(p).replace("\\", "/").casefold() for _, p in corpus_module.sample(items, limit=40)]
     assert sorted(pick(upper)) == sorted(pick(lower))
+
+
+# v0.7.11: files embedded in OneNote sections. Every "lure" here is harmless
+# bytes: the program is `build_pe()`, the scripts start notepad, and nothing
+# runs anything.
+
+from maltriage.fixtures import (build_onenote, onenote_declaration, onenote_guid,
+                                onenote_reference)
+from maltriage import onenote as onenote_module
+
+_HTA = b'<html><script language="VBScript">CreateObject("WScript.Shell").Run "notepad.exe"</script></html>'
+
+
+def _one_keys(report):
+    return {f["key"]: f for f in report.findings if f["key"].startswith("onenote_")}
+
+
+def test_a_section_is_recognised_by_its_format_guid(write):
+    report = analyse(write("a.one", build_onenote([(".pdf", b"%PDF-1.4\n")])))
+    assert report.data["filetype"]["family"] == "onenote"
+
+
+def test_an_embedded_hta_is_staged_named_and_at_the_gate(write):
+    report = analyse(write("a.one", build_onenote([(".hta", _HTA)])))
+    keys = _one_keys(report)
+    assert keys["onenote_runnable_file"]["severity"] == "medium"
+    assert ".hta" in keys["onenote_runnable_file"]["detail"]
+    assert report.children[0].filename == "embedded file 1.hta"
+
+
+def test_an_embedded_program_is_analysed_as_one(write):
+    report = analyse(write("a.one", build_onenote([(".exe", build_pe())])))
+    assert "onenote_runnable_file" in _one_keys(report)
+    assert report.children[0].data["filetype"]["family"] == "pe"
+
+
+def test_an_attached_pdf_is_an_attachment_and_nothing_more(write):
+    report = analyse(write("a.one", build_onenote([(".pdf", b"%PDF-1.4\n" + b"x" * 200)])))
+    keys = _one_keys(report)
+    assert set(keys) == {"onenote_embedded_file"} and keys["onenote_embedded_file"]["severity"] == "low"
+    assert not at_gate(report, "medium")
+
+
+def test_a_program_filed_with_a_document_extension_is_the_childs_mismatch(write):
+    """OneNote opens by extension, so a program named `.pdf` does not run
+    from the page; it is still a program wearing a document's name, and
+    the child says so as it would for a ZIP member."""
+    report = analyse(write("a.one", build_onenote([(".pdf", build_pe())])))
+    assert set(_one_keys(report)) == {"onenote_embedded_file"}
+    assert "extension_mismatch" in {f["key"] for f in report.children[0].findings}
+
+
+def test_each_file_keeps_its_own_extension(write):
+    report = analyse(write("a.one", build_onenote([(".png", b"\x89PNG\r\n\x1a\n" + b"\0" * 64),
+                                                   (".bat", b"@echo off\r\nstart notepad\r\n"),
+                                                   (".docx", b"PK\x03\x04" + b"\0" * 64)])))
+    assert [c.filename for c in report.children] == [
+        "embedded file 1.png", "embedded file 2.bat", "embedded file 3.docx"]
+    assert _one_keys(report)["onenote_runnable_file"]["evidence"][0]["value"] == 1
+
+
+@pytest.mark.parametrize("stp_format", range(4))
+@pytest.mark.parametrize("cb_format", range(4))
+def test_the_reference_is_read_in_every_format(stp_format, cb_format):
+    data = build_onenote([(".hta", _HTA), (".pdf", b"%PDF")], stp_format=stp_format,
+                         cb_format=cb_format)
+    problems = []
+    found = onenote_module.files(data, problems)
+    assert [f.extensions for f in found] == [[".hta"], [".pdf"]] and problems == []
+    assert data[found[0].offset:found[0].offset + found[0].length] == _HTA
+
+
+def test_a_node_that_is_not_a_reference_names_nothing():
+    """The GUID alone is not enough: the node before it must say 0x094."""
+    data = build_onenote([(".hta", _HTA)], node_id=0x095)
+    found = onenote_module.files(data, [])
+    assert found[0].extensions == [] and onenote_module.member_name(found[0]) == "embedded file 1"
+
+
+def test_a_file_with_no_declaration_is_still_staged(write):
+    report = analyse(write("a.one", build_onenote([(".hta", _HTA)], reference=False)))
+    assert report.children[0].filename == "embedded file 1"
+    assert set(_one_keys(report)) == {"onenote_embedded_file"}
+
+
+def test_a_missing_footer_is_said_and_the_file_still_read():
+    problems = []
+    found = onenote_module.files(build_onenote([(".hta", _HTA)], footer=False), problems)
+    assert found[0].length == len(_HTA) and not found[0].footer
+    assert any("no footer" in p for p in problems)
+
+
+def test_a_length_past_the_end_is_cut_to_the_section():
+    data = build_onenote([(".exe", build_pe())], lengths={0: 1 << 40})
+    problems = []
+    found = onenote_module.files(data, problems)
+    assert found[0].offset + found[0].length == len(data)
+    assert any("past the end" in p for p in problems)
+
+
+def test_a_section_inside_a_section_is_the_members_to_read(write):
+    """The inner section's structures are inside the outer one's file, and
+    are read when that member is analysed, not as the outer's own."""
+    inner = build_onenote([(".exe", build_pe())])
+    data = build_onenote([(".one", inner), (".pdf", b"%PDF")])
+    found = onenote_module.files(data, [])
+    assert [f.extensions for f in found] == [[".one"], [".pdf"]]
+    report = analyse(write("a.one", data))
+    assert report.children[0].data["filetype"]["family"] == "onenote"
+    assert "onenote_runnable_file" in _one_keys(report.children[0])
+    assert "onenote_runnable_file" not in _one_keys(report)
+
+
+def test_a_declaration_hidden_in_a_file_cannot_rename_it():
+    """Bytes inside an embedded file are that file's, not the section's:
+    a decoy declaring `.txt` for the same GUID is not read."""
+    decoy = (struct.pack("<I", 45) + f"<ifndf>{onenote_guid(1)}".encode("utf-16-le")
+             + struct.pack("<I", 4) + ".txt".encode("utf-16-le"))
+    data = build_onenote([(".hta", _HTA + decoy)])
+    assert onenote_module.files(data, [])[0].extensions == [".hta"]
+
+
+def test_two_extensions_for_one_file_are_both_kept(write):
+    data = build_onenote([(".txt", b"hello")])
+    extra = (struct.pack("<I", 45) + f"<ifndf>{onenote_guid(1)}".encode("utf-16-le")
+             + struct.pack("<I", 4) + ".hta".encode("utf-16-le"))
+    problems = []
+    found = onenote_module.files(data + extra, problems)
+    assert found[0].extensions == [".txt", ".hta"]
+    assert onenote_module.member_name(found[0]) == "embedded file 1.txt"
+    assert any("more than one extension" in p for p in problems)
+    # Whichever OneNote believes, the runnable one is at the gate.
+    assert "onenote_runnable_file" in _one_keys(analyse(write("a.one", data + extra)))
+
+
+@pytest.mark.parametrize("extension", ["../../x.exe", ".h‮at", ".exe\0", "a" * 70, ""])
+def test_an_extension_that_is_not_one_is_dropped(extension):
+    found = onenote_module.files(build_onenote([(extension, b"data")]), [])
+    assert found[0].extensions in ([], [""])
+    assert onenote_module.member_name(found[0]) == "embedded file 1"
+
+
+def test_the_number_of_files_is_bounded():
+    problems = []
+    found = onenote_module.files(build_onenote([(".txt", b"x")] * 300), problems)
+    assert len(found) == onenote_module._MAX_FILES
+    assert any("more than" in p for p in problems)
+
+
+def test_a_section_longer_than_the_cap_is_read_to_it(write):
+    data = build_onenote([(".hta", _HTA)]) + b"\0" * 5000
+    report = analyse(write("a.one", data), config={**DEFAULT_CONFIG, "onenote_max_bytes": 2048})
+    assert any("read the first 2048" in p for p in report.data["archive"]["parse_errors"])
+    assert "onenote_runnable_file" in _one_keys(report)
+
+
+def test_every_truncation_and_mutation_of_a_section_is_read_without_raising():
+    whole = build_onenote([(".hta", _HTA), (".exe", build_pe()), (".pdf", b"%PDF")],
+                          stp_format=2, cb_format=3)
+    rng = random.Random(11)
+    started = time.perf_counter()
+    for end in range(0, len(whole), 53):
+        onenote_module.files(whole[:end], [])
+    for _ in range(1500):
+        data = bytearray(whole)
+        for _ in range(rng.randint(1, 8)):
+            data[rng.randrange(len(data))] = rng.randrange(256)
+        for item in onenote_module.files(bytes(data), []):
+            assert 0 <= item.offset and item.offset + item.length <= len(data)
+            onenote_module.member_name(item)
+    assert time.perf_counter() - started < 60
+
+
+def test_many_declarations_are_read_in_bounded_time_and_cannot_crowd_one_out():
+    """Filler declarations before the real one: every declaration is read,
+    and only those naming a file that was found are kept."""
+    filler = b"".join(onenote_declaration(1000 + i, ".txt") for i in range(50_000))
+    data = build_onenote([(".hta", _HTA)])
+    started = time.perf_counter()
+    found = onenote_module.files(data + filler, [])
+    assert time.perf_counter() - started < 10
+    assert found[0].extensions == [".hta"]
+
+
+def _offset_of_first_store(data):
+    return data.index(onenote_module.STORE_HEADER)
+
+
+@pytest.mark.parametrize("claimed", [(1, 0), (0, 1), (3, 2)])
+def test_a_node_whose_header_disagrees_with_its_layout_is_not_believed(claimed):
+    data = build_onenote([(".hta", _HTA)], header_formats=claimed)
+    assert onenote_module.files(data, [])[0].extensions == []
+
+
+def test_a_reference_hidden_in_a_file_cannot_rename_another():
+    """A node inside file 2's bytes, pointing file 2 at file 1's GUID and so
+    at `.txt`, is file 2's content and not the section's."""
+    plain = build_onenote([(".txt", b"x" * 8), (".hta", _HTA)])
+    second = onenote_module.files(plain, [])[1].offset - 36
+    decoy = onenote_reference(second, 100, 1)
+    data = build_onenote([(".txt", b"x" * 8), (".hta", _HTA + decoy)])
+    problems = []
+    assert onenote_module.files(data, problems)[1].extensions == [".hta"]
+    assert problems == []
+
+
+def _named_twice(first, second):
+    """File 1 declared once as `first`, and a second GUID, declared as
+    `second`, referencing the same data store object."""
+    data = build_onenote([(first, b"hello")])
+    at = _offset_of_first_store(data)
+    return data + onenote_reference(at, 100, 2) + onenote_declaration(2, second)
+
+
+def test_one_file_under_two_names_takes_both_names_extensions():
+    found = onenote_module.files(_named_twice(".txt", ".hta"), [])
+    assert found[0].extensions == [".txt", ".hta"]
+
+
+def test_one_file_under_two_names_with_one_extension_has_it_once():
+    problems = []
+    found = onenote_module.files(_named_twice(".hta", ".hta"), problems)
+    assert found[0].extensions == [".hta"] and problems == []
+
+
+def test_the_names_one_file_is_referenced_under_are_bounded():
+    data = build_onenote([(".txt", b"hello")])
+    at = _offset_of_first_store(data)
+    data += b"".join(onenote_reference(at, 100, 10 + i) + onenote_declaration(10 + i, ".hta")
+                     for i in range(20))
+    problems = []
+    found = onenote_module.files(data, problems)
+    assert found[0].extensions == [".txt", ".hta"]
+    assert any("more than 8 names" in p for p in problems)
+
+
+def test_a_reference_to_where_no_file_is_names_nothing():
+    data = build_onenote([(".txt", b"hello")], reference=False)
+    data += onenote_reference(_offset_of_first_store(data) + 8, 100, 1)
+    assert onenote_module.files(data, [])[0].extensions == []
+
+
+def test_a_files_bytes_are_published_as_a_member_extent(write):
+    """The section's bytes past its files' are the YARA extractor's; a match
+    wholly inside an embedded file is that member's."""
+    data = build_onenote([(".exe", build_pe())])
+    ctx = {"family": "onenote"}
+    archives_module.ArchiveExtractor().parse(write("a.one", data), ctx, DEFAULT_CONFIG)
+    assert ctx["member_extents"] == [(data.index(b"MZ"), len(build_pe()))]
+
+
+def test_a_node_whose_size_disagrees_with_its_formats_is_not_believed():
+    """Written as formats (1, 0), 28 bytes, with a size field saying 32. Read
+    by its formats it is a good reference; its size says it is not one."""
+    data = build_onenote([(".hta", _HTA)], reference=False)
+    body = (struct.pack("<II", _offset_of_first_store(data), 100)
+            + uuid.UUID(onenote_guid(1)).bytes_le)
+    header = 0x094 | (32 << 10) | (1 << 23) | (0 << 25) | (1 << 27)
+    lying = data + struct.pack("<I", header) + body
+    assert onenote_module.files(lying, [])[0].extensions == []
+    honest = data + onenote_reference(_offset_of_first_store(data), 100, 1, stp_format=1)
+    assert onenote_module.files(honest, [])[0].extensions == [".hta"]
+
+
+def test_only_references_to_found_files_are_kept():
+    data = build_onenote([(".txt", b"hello")])
+    at = _offset_of_first_store(data)
+    data += onenote_reference(at + 4096, 100, 5)
+    assert set(onenote_module._references(data, {at})) == {at}
+
+
+def test_one_file_referenced_by_many_revisions_is_one_name():
+    """A section that has been edited references one object from each
+    revision; the same GUID many times is one name, not many."""
+    data = build_onenote([(".txt", b"hello")])
+    data += onenote_reference(_offset_of_first_store(data), 100, 1) * 20
+    problems = []
+    assert onenote_module.files(data, problems)[0].extensions == [".txt"]
+    assert problems == []
+
+
+def test_only_declarations_for_wanted_files_are_kept_and_each_once():
+    one = uuid.UUID(onenote_guid(1)).bytes_le
+    data = (onenote_declaration(1, ".hta") * 3 + onenote_declaration(2, ".txt"))
+    assert onenote_module.declarations(data, {one}) == {one: [".hta"]}

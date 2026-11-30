@@ -54,13 +54,13 @@ from typing import Any
 from .base import RandomAccessExtractor
 from .config import config_bool, config_int, config_list
 from .models import mk_finding
-from . import disk, rtf, xlm
+from . import disk, onenote, rtf, xlm
 
 #: Families this extractor will open. RAR and 7z are recognised by the
 #: signature table and deliberately not opened: both need a third-party
 #: decompressor, and an optional dependency that unpacks hostile input is a
 #: larger decision than an optional dependency that parses it.
-ARCHIVE_FAMILIES = ("zip", "gzip", "tar", "iso", "fat", "rtf")
+ARCHIVE_FAMILIES = ("zip", "gzip", "tar", "iso", "fat", "rtf", "onenote")
 
 #: Recognised, not opened. Reported so the absence of member analysis has a
 #: reason attached rather than looking like an archive with nothing in it.
@@ -372,6 +372,8 @@ class ArchiveExtractor(RandomAccessExtractor):
                 self._gzip(path, Path(staging) if staging else None, budget, data)
             elif family == "rtf":
                 self._rtf(path, Path(staging) if staging else None, budget, data, config)
+            elif family == "onenote":
+                self._onenote(path, Path(staging) if staging else None, budget, data, config)
             elif family in disk.READERS:
                 self._disk(path, family, Path(staging) if staging else None, budget, data)
             else:
@@ -598,6 +600,43 @@ class ArchiveExtractor(RandomAccessExtractor):
             if data["truncated"]:
                 return
 
+    def _onenote(self, path: Path, staging: Path | None, budget: Budget,
+                 data: dict[str, Any], config: dict[str, Any]) -> None:
+        """The files embedded in a OneNote section, each staged as a member.
+
+        `onenote.py` finds where each file's bytes are and what extension the
+        section gives it; the member is named for both, so a child analysis
+        and `extension_mismatch` see the name Windows would open it by.
+        """
+        cap = config_int(config, "onenote_max_bytes", 268435456)
+        with path.open("rb") as handle:
+            body = handle.read(cap + 1)
+        if len(body) > cap:
+            data["parse_errors"].append(f"onenote: read the first {cap} bytes of a longer section")
+            body = body[:cap]
+        found = onenote.files(body, data["parse_errors"])
+        # Extension and size only. What the content is, a child analysis
+        # says: a program filed as `report.pdf` is that member's
+        # `extension_mismatch`, as it would be in a ZIP.
+        data["onenote"] = {"files": [{"extensions": [e for e in item.extensions if e],
+                                      "bytes": item.length,
+                                      "runnable": any(_runnable(e) for e in item.extensions)}
+                                     for item in found]}
+        extents = data.setdefault("_member_extents", [])
+        for item in found:
+            if budget.out_of_time() or not budget.take_listing():
+                data["truncated"] = True
+                return
+            data["member_count"] += 1
+            name = onenote.member_name(item)
+            entry = {"name": _display(name), "declared_size": item.length,
+                     "compressed_size": None, "encrypted": False}
+            extents.append((item.offset, item.length))
+            self._stage(io.BytesIO(body[item.offset:item.offset + item.length]),
+                        name, entry, staging, budget, data)
+            if data["truncated"]:
+                return
+
     def _stage(self, handle, raw_name: str, entry: dict[str, Any],
                staging: Path | None, budget: Budget, data: dict[str, Any]) -> None:
         if not budget.take_entry():
@@ -773,6 +812,7 @@ class ArchiveExtractor(RandomAccessExtractor):
 
         out.extend(_disk_findings(self.name, data))
         out.extend(_rtf_findings(self.name, data))
+        out.extend(_onenote_findings(self.name, data))
 
         ratio = _expansion_ratio(data)
         floor = config_int(config, "archive_ratio_floor_bytes", 1048576)
@@ -889,6 +929,44 @@ def _rtf_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, Any]]:
             f"{len(updating)} object(s) marked to update when the document opens, so "
             "they load without a click", "low",
             evidence=[{"name": "count", "value": len(updating)}]))
+    return out
+
+
+def _runnable(extension: str) -> bool:
+    """Whether Windows runs a file with this extension when it is opened."""
+    return str(extension or "").lower() in _RUNNABLE_EXTENSIONS
+
+
+def _onenote_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, Any]]:
+    """What a OneNote section carries, by the extension it gives each file.
+
+    A notebook with attachments is ordinary: a PDF or a spreadsheet filed on
+    a page is what the feature is for, and those are `low`. The lure in
+    every write-up of 2023's campaigns is a file Windows runs, placed under
+    a picture of a button, and OneNote opens an embedded file by its
+    extension, so one Windows runs is at the gate.
+    """
+    if data.get("format") != "onenote":
+        return []
+    found = (data.get("onenote") or {}).get("files") or []
+    out = []
+    runnable = [f for f in found if f.get("runnable")]
+    if runnable:
+        kinds = sorted({e for f in runnable for e in f.get("extensions") or []
+                        if _runnable(e)})
+        out.append(mk_finding(
+            extractor, "onenote_runnable_file",
+            f"{len(runnable)} embedded file(s) Windows runs when opened from the page "
+            f"({', '.join(kinds[:6])})", "medium",
+            evidence=[{"name": "count", "value": len(runnable)}]))
+    rest = [f for f in found if f not in runnable]
+    if rest:
+        kinds = sorted({e for f in rest for e in f.get("extensions") or []}
+                       or {"no extension"})
+        out.append(mk_finding(
+            extractor, "onenote_embedded_file",
+            f"{len(rest)} embedded file(s) ({', '.join(kinds[:6])})", "low",
+            evidence=[{"name": "count", "value": len(rest)}]))
     return out
 
 

@@ -1,5 +1,81 @@
 # Changelog
 
+## Version 0.7.11 - files in OneNote
+
+### Why
+
+Early in 2023, with macros blocked in documents from the internet and disk
+images marked, OneNote became a delivery format for a season: a page with
+a picture of a button saying "double-click to view", and under the picture
+an embedded `.hta`, `.bat`, `.vbs`, `.wsf`, shortcut or program. OneNote
+opens an embedded file with whatever Windows associates with its
+extension, after one warning. A `.one` file was not recognised at all.
+
+### What is read
+
+A section file (MS-ONESTORE) is a revision store, and reading all of it is
+a large job. Two small structures say what matters, and `onenote.py` reads
+only those:
+
+- each embedded file's bytes are a `FileDataStoreObject`: a fixed header
+  GUID, a 64-bit length, the data, padding to 8 bytes, and a fixed footer
+  GUID. Each is found by its header and checked by its footer; a length
+  past the end of the section is cut to it and said, and a missing footer
+  is said;
+- each file's extension is in a declaration, `<ifndf>{GUID}` followed by
+  the extension, and the GUID is tied to the bytes by a 0x094 node: a
+  reference to the object's offset, in one of sixteen formats, and the same
+  GUID.
+
+The 0x094 nodes are found by their header in one pass, and believed only
+if the size the header gives is the size its own formats make and the
+offset is one where a file was found. Declarations are read wherever they
+are and kept only for a GUID such a node gave, so filler declarations
+cannot crowd out the real one. Nothing inside an embedded file's bytes is
+read as either structure: a section embedded in a section is that member's
+to read, and a decoy declaration inside a file cannot rename it. An
+extension is kept only if it is one (a dot and up to sixteen letters and
+digits), because it reaches member names and findings. A file declared with
+two extensions keeps both, and whichever OneNote believes, a runnable one
+is reported.
+
+### Files are members
+
+Each file is staged under the same budget as a ZIP's members, named
+`embedded file N` with its extension, and analysed as a child. So an
+embedded program is read by the PE reader, a script by the script reader,
+a shortcut by the shortcut reader, and a program filed as `.pdf` is that
+member's `extension_mismatch`, as it would be in a ZIP. The section's
+files are published as member extents, so a YARA match wholly inside one
+is the member's, and `onenote` joins `member_analysed_families` so a hot
+window inside an embedded image is `low` at the section.
+
+### What it says
+
+| key | severity | what it says |
+|---|---|---|
+| `onenote_runnable_file` | medium | an embedded file whose extension Windows runs when it is opened (the list `rtf_embedded_executable` uses) |
+| `onenote_embedded_file` | low | any other embedded file, by extension |
+
+### Not done
+
+The page text, the picture over the file, and the revision history are not
+read. A section is read whole up to `onenote_max_bytes` (256 MiB), and at
+most 256 files are taken from it.
+
+### Measured
+
+Nothing yet. A section exported from OneNote's desktop app is the benign
+corpus this needs: notebooks with attachments say how often an ordinary
+page carries a file Windows runs.
+
+### Tests
+
+1,167 pass. The fixture writes only the structures the reader reads, in
+every reference format; mutation testing left two survivors, both
+equivalent (the node id check, which the header scan already enforces,
+and the findings' format guard).
+
 ## Version 0.7.10 - a sample that stays put
 
 ### What the Program Files runs showed

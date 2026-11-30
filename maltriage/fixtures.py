@@ -14,6 +14,7 @@ or dynamic entry resolves to anything at runtime.
 
 import os
 import struct
+import uuid
 from pathlib import Path
 
 # Synthetic PE construction
@@ -1062,6 +1063,84 @@ def build_rtf(objects: list[tuple[str, bytes]], header: bytes = b"{\\rtf1\\ansi"
             body += b"{\\*\\objclass " + class_name.encode() + b"}"
         body += b"\\objw380\\objh260{\\*\\objdata " + text + b"}}"
     return body + b"}"
+
+
+def onenote_guid(number: int) -> str:
+    """A data store GUID for a fixture's embedded file, fixed by its place."""
+    return f"{{{number:08X}-1111-2222-3333-444455556666}}"
+
+
+def _onenote_string(text: str) -> bytes:
+    """A StringInStorageBuffer: a character count, then UTF-16."""
+    return struct.pack("<I", len(text)) + text.encode("utf-16-le")
+
+
+_ONENOTE_STP = {0: ("<Q", 1), 1: ("<I", 1), 2: ("<H", 8), 3: ("<I", 8)}
+_ONENOTE_CB = {0: ("<I", 1), 1: ("<Q", 1), 2: ("<B", 8), 3: ("<H", 8)}
+
+
+def onenote_declaration(number: int, extension: str) -> bytes:
+    """An ObjectDeclarationFileData3RefCountFND's body: an object id, a jcid,
+    a reference count, then `<ifndf>{GUID}` and the extension as strings."""
+    return (struct.pack("<IIB", 0x00020000 + number, 0x00060035, 1)
+            + _onenote_string(f"<ifndf>{onenote_guid(number)}")
+            + _onenote_string(extension))
+
+
+def onenote_reference(offset: int, length: int, number: int, stp_format: int = 0,
+                      cb_format: int = 0, node_id: int = 0x094,
+                      header_formats: tuple[int, int] | None = None) -> bytes:
+    """A FileDataStoreObjectReferenceFND: a node header, a chunk reference to
+    the data store object at `offset`, and the GUID of file `number`.
+
+    `header_formats` makes the header claim formats other than the ones the
+    reference is written in, for a node that lies about its own layout.
+    """
+    stp_code, stp_scale = _ONENOTE_STP[stp_format]
+    cb_code, cb_scale = _ONENOTE_CB[cb_format]
+    body = (struct.pack(stp_code, offset // stp_scale) + struct.pack(cb_code, length // cb_scale)
+            + uuid.UUID(onenote_guid(number)).bytes_le)
+    claimed_stp, claimed_cb = header_formats or (stp_format, cb_format)
+    header = (node_id | ((4 + len(body)) << 10) | (claimed_stp << 23)
+              | (claimed_cb << 25) | (1 << 27))
+    return struct.pack("<I", header) + body
+
+
+def build_onenote(files: list[tuple[str, bytes]], stp_format: int = 0, cb_format: int = 0,
+                  footer: bool = True, reference: bool = True, node_id: int = 0x094,
+                  lengths: dict[int, int] | None = None,
+                  header_formats: tuple[int, int] | None = None) -> bytes:
+    """A OneNote section holding embedded files, given as (extension, data).
+
+    Only the structures `onenote.py` reads: the file format GUID, each file's
+    `FileDataStoreObject`, its `<ifndf>` declaration with the extension, and
+    the 0x094 node tying the declaration's GUID to the object's offset, in
+    the reference formats asked for. `lengths` overrides a file's declared
+    length by its index, for a section that lies.
+    """
+    def nodes_for(offsets: list[int]) -> bytes:
+        if not reference:
+            return b""
+        return b"".join(onenote_reference(offsets[i], len(files[i][1]) + 60, i + 1, stp_format,
+                                          cb_format, node_id, header_formats)
+                        for i in range(len(files)))
+
+    head = bytes.fromhex("e4525c7b8cd8a74daeb15378d02996d3") + b"\0" * 1008
+    decls = b"".join(onenote_declaration(i + 1, ext) for i, (ext, _) in enumerate(files))
+    stores_at = len(head) + len(decls) + len(nodes_for([0] * len(files)))
+    stores_at += (-stores_at) % 8
+    stores, offsets = b"", []
+    for index, (_, data) in enumerate(files):
+        offsets.append(stores_at + len(stores))
+        declared = (lengths or {}).get(index, len(data))
+        store = (uuid.UUID("BDE316E7-2665-4511-A4C4-8D4D0B7A9EAC").bytes_le
+                 + struct.pack("<QIQ", declared, 0, 0) + data)
+        store += b"\0" * ((-len(store)) % 8)
+        if footer:
+            store += uuid.UUID("71FBA722-0F79-4A0B-BB13-899256426B24").bytes_le
+        stores += store
+    body = head + decls + nodes_for(offsets)
+    return body + b"\0" * (stores_at - len(body)) + stores
 
 
 # Sample files

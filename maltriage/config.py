@@ -57,6 +57,10 @@ DEFAULT_CONFIG = {
         # A shortcut's header size and class identifier, which every one
         # starts with and nothing else does.
         [0, "4c0000000114020000000000c000000000000046", "Windows shortcut", "lnk"],
+        # A OneNote section's file format GUID, which every `.one` starts
+        # with. The 2023 lure format: a page, a picture of a button, and an
+        # embedded file under the picture.
+        [0, "e4525c7b8cd8a74daeb15378d02996d3", "OneNote section", "onenote"],
         # Disk images. Last, so a polyglot cannot hide a PE behind "CD001"
         # at 32 KiB: the first match wins, and the PE's comes first. An ISO's
         # mark is past the first 4 KiB, so the pipeline reads as far as the
@@ -103,7 +107,7 @@ DEFAULT_CONFIG = {
     # analysed as children. A hot window in one is a member's, and is that
     # member's finding; at the container it is `low`. Added in v0.7.5 with
     # disk images, whose members are usually compressed installers.
-    "member_analysed_families": ["tar", "iso", "fat"],
+    "member_analysed_families": ["tar", "iso", "fat", "onenote"],
     # Extensions whose name promises the file may carry macros. The point of
     # the list is the disagreement: a `.docx` holding a compiled VBA project
     # is a document whose name says it cannot run code and whose content says
@@ -348,6 +352,8 @@ DEFAULT_CONFIG = {
     # decoded data, all together, up to the second.
     "rtf_max_bytes": 67108864,
     "rtf_max_object_bytes": 67108864,
+    # A OneNote section is read whole to find its embedded files, up to this.
+    "onenote_max_bytes": 268435456,
     "archive_max_member_bytes": 67108864,
 
     # Wall-clock seconds for the recursion. The known gap `architecture.md`
@@ -647,6 +653,7 @@ def validate_config(config):
     check_int("lnk_max_bytes")
     check_int("rtf_max_bytes")
     check_int("rtf_max_object_bytes")
+    check_int("onenote_max_bytes")
 
     check_int("header_bytes")
     check_int("read_chunk_bytes")
