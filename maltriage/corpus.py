@@ -90,9 +90,18 @@ class KeyOutcome:
     """How one finding key behaved, per label."""
 
     key: str
+    #: The worst severity the key reached on any file. Not the severity it
+    #: fires at: `secret_candidate` is medium for a vendor format and low
+    #: for a random token, and `entropy_hotspot` is low inside a container
+    #: whose members were analysed. `by_severity` is what it fired at.
     severity: str = "info"
     #: Files of each label on which this key fired at least once.
     fired: dict[str, int] = field(default_factory=dict)
+    #: The same files, by the key's worst severity on each: label, then
+    #: severity, then count. Until v0.7.12 a key was reported at its worst
+    #: severity over the whole corpus, and Program Files read "medium
+    #: secret_candidate 7.5%" when 148 of its 150 files were low.
+    by_severity: dict[str, dict[str, int]] = field(default_factory=dict)
     #: Benign files where this key fired and nothing already flagged the file.
     #: The marginal cost of promoting it: a key that only ever fires on files
     #: some other key already flags would cost nothing to raise.
@@ -107,6 +116,15 @@ class KeyOutcome:
         if not total:
             return None
         return round(self.fired.get(label, 0) / total, 4)
+
+    def at(self, label: str, severity: str) -> int:
+        """Files of `label` on which this key's worst severity was `severity`."""
+        return self.by_severity.get(label, {}).get(severity, 0)
+
+    def at_gate(self, label: str) -> int:
+        """Files of `label` this key would hold at the gate by itself."""
+        return sum(count for severity, count in self.by_severity.get(label, {}).items()
+                   if SEVERITY_RANK[severity] >= SEVERITY_RANK[GATE_SEVERITY])
 
 
 @dataclass
@@ -252,6 +270,8 @@ class CorpusResult:
                     "fired": dict(sorted(outcome.fired.items())),
                     "rates": {label: outcome.rate(label, self.files)
                               for label in sorted(self.files)},
+                    "by_severity": {label: _by_rank(counts)
+                                    for label, counts in sorted(outcome.by_severity.items())},
                 }
                 for key, outcome in sorted(self.keys.items())
             },
@@ -569,6 +589,8 @@ def _record(result: CorpusResult, label: str, report: Report,
         outcome = result.keys.setdefault(key, KeyOutcome(key=key))
         outcome.fired[label] = outcome.fired.get(label, 0) + 1
         outcome.severity = _worst(outcome.severity, severity)
+        counts = outcome.by_severity.setdefault(label, {})
+        counts[severity] = counts.get(severity, 0) + 1
 
         # The two marginal counts, accumulated here rather than derived later,
         # because deriving them would need every file's key set kept in memory
@@ -589,6 +611,9 @@ def _record(result: CorpusResult, label: str, report: Report,
             "size_bytes": report.size_bytes,
             "severity": report.severity,
             "keys": sorted(worst_by_key),
+            # Which of them reach the gate on this file. The key list alone
+            # cannot say: a key's severity depends on what it found.
+            "gate_keys": sorted(at_gate),
             "members": members,
             # The family, deliberately not the extension. An extension comes
             # from the name, and the one rule this record follows is that it
@@ -638,6 +663,11 @@ def _family(report: Report) -> str:
     return (report.data.get("filetype") or {}).get("family") or "unknown"
 
 
+def _by_rank(counts: dict[str, int]) -> dict[str, int]:
+    """Severity counts, worst first."""
+    return dict(sorted(counts.items(), key=lambda kv: -SEVERITY_RANK[kv[0]]))
+
+
 def _worst(left: str, right: str) -> str:
     return left if SEVERITY_RANK[left] >= SEVERITY_RANK[right] else right
 
@@ -663,6 +693,13 @@ def counterfactual(result: CorpusResult) -> dict[str, Any]:
 
     `lowering`, for keys at or above it: benign files that would stop being
     flagged, counting only those where this key is the sole cause.
+
+    A key whose severity depends on what it found is on both sides, each
+    counted over the files where it fired on that side. Until v0.7.12 a key
+    was placed by its worst severity anywhere, so `secret_candidate`, medium
+    on 2 Program Files binaries and low on 148, was listed only as a key to
+    lower, "firing on 150", and what promoting its low tiers would cost was
+    not reported at all.
     """
     benign = result.files.get("benign", 0)
     if not benign:
@@ -670,22 +707,23 @@ def counterfactual(result: CorpusResult) -> dict[str, Any]:
                 "reason": "no benign files, so there is no cost to state"}
 
     raising, lowering = {}, {}
+    gate = SEVERITY_RANK[GATE_SEVERITY]
     for key, outcome in sorted(result.keys.items()):
-        fired = outcome.fired.get("benign", 0)
-        if not fired:
-            continue
-        if SEVERITY_RANK[outcome.severity] >= SEVERITY_RANK[GATE_SEVERITY]:
+        counts = outcome.by_severity.get("benign", {})
+        above = {s: n for s, n in counts.items() if SEVERITY_RANK[s] >= gate}
+        below = {s: n for s, n in counts.items() if SEVERITY_RANK[s] < gate}
+        if above:
             lowering[key] = {
-                "severity": outcome.severity,
-                "benign_files_fired_on": fired,
+                "severity": max(above, key=SEVERITY_RANK.__getitem__),
+                "benign_files_fired_on": sum(above.values()),
                 "benign_files_it_alone_flags": outcome.sole_cause,
                 "false_positive_rate_after": round(
                     (result.flagged.get("benign", 0) - outcome.sole_cause) / benign, 4),
             }
-        else:
+        if below:
             raising[key] = {
-                "severity": outcome.severity,
-                "benign_files_fired_on": fired,
+                "severity": max(below, key=SEVERITY_RANK.__getitem__),
+                "benign_files_fired_on": sum(below.values()),
                 "benign_files_it_would_newly_flag": outcome.would_newly_flag,
                 "false_positive_rate_after": round(
                     (result.flagged.get("benign", 0) + outcome.would_newly_flag)
@@ -797,13 +835,21 @@ def render(result: CorpusResult) -> str:
 
     lines.append("")
     lines.append("  findings, by share of each label")
-    for key, outcome in sorted(result.keys.items(),
-                               key=lambda kv: -kv[1].fired.get("benign", 0)):
-        rates = "  ".join(
-            f"{label} {outcome.rate(label, result.files):.1%}"
-            for label in sorted(result.files)
-            if outcome.rate(label, result.files) is not None)
-        lines.append(f"    {outcome.severity:>6}  {key:<34} {rates}")
+    # One row per key and severity it fired at, each file counted at the
+    # key's worst on that file. A key with one severity is one row, as it
+    # always was.
+    rows = []
+    for key, outcome in result.keys.items():
+        severities = {s for counts in outcome.by_severity.values() for s in counts}
+        for severity in severities:
+            rates = "  ".join(
+                f"{label} {outcome.at(label, severity) / result.files[label]:.1%}"
+                for label in sorted(result.files) if result.files[label])
+            rows.append((-outcome.at("benign", severity), -sum(
+                outcome.at(label, severity) for label in result.files),
+                -SEVERITY_RANK[severity], key, severity, rates))
+    for *_, key, severity, rates in sorted(rows):
+        lines.append(f"    {severity:>6}  {key:<34} {rates}")
     return "\n".join(lines)
 
 

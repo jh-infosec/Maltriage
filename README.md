@@ -287,6 +287,10 @@ you supplied comes back as `null` rather than as a zero.
 the gate, how many ordinary files promoting it would newly flag, and for every
 key at or above it, how many demoting it would stop flagging. Both marginal - 
 counting only the files where nothing else already decides the outcome.
+A key whose severity depends on what it found, such as `secret_candidate`
+(medium for a vendor format, low for a random token), is counted at the
+severity it reached on each file: one row per severity in the table, and on
+both sides of the counterfactual.
 
 For a corpus you already have rather than one you assembled, name the label
 instead of building the directory

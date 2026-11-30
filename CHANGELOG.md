@@ -1,5 +1,53 @@
 # Changelog
 
+## Version 0.7.12 - a key at the severity it fired at
+
+### What the Program Files baseline showed
+
+The first PE baseline on v0.7.10's stable sample read, among its rows,
+`medium secret_candidate 7.5%`, and in the counterfactual a key to lower,
+"fires on 150, unflags 0". A drill re-analysed those 150 files: 148
+carried `secret_candidate` at low (a random token, or a name beside a
+value) and 2 at medium (a Google API key, in two signed binaries that
+`entropy_hotspot` holds anyway). The real medium rate was 0.1%.
+
+The corpus harness kept one severity per key, the worst it reached on any
+file, and reported every file the key fired on under it. That is right for
+a key whose severity is fixed, and wrong for the keys whose severity
+depends on what they found: `secret_candidate` by rule, `entropy_hotspot`
+low inside a container whose members were analysed, `yara_match` by rule.
+The per-file gate was never affected; what was wrong was the description
+of why files were held, which is what a severity decision is read from.
+
+### At the severity it fired at
+
+Each file now counts toward a key at the key's worst severity on that
+file, and the result keeps the counts by severity:
+
+- the findings table has one row per key and severity. A key with one
+  severity is one row, as before;
+- the counterfactual puts a key on each side where it fired: lowering
+  counts the files where it reached the gate, raising the files where it
+  did not. Each side's marginal count was already right, file by file;
+  only the placing and the "fires on" figure were not;
+- the JSON keeps `severity` (the worst) and `fired`, so `maltriage diff`
+  and older results read as before, and adds `by_severity`, worst first;
+- each `--per-file` record adds `gate_keys`: which of its keys reach the
+  gate on that file. The key list alone could not say, for the same
+  reason.
+
+### Not changed
+
+No finding's severity. The two Google API keys are in signed Chromium
+builds, where such keys are public by design; at 0.1% and always co-held
+they do not justify a rule change yet.
+
+### Tests
+
+1,172 pass. Three of the five new tests fail on v0.7.11: the table, the
+counterfactual and the per-file record each reported a mixed key at its
+worst.
+
 ## Version 0.7.11 - files in OneNote
 
 ### Why
