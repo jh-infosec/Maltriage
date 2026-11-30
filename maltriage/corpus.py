@@ -63,8 +63,8 @@ that, and it is off unless asked for.
 
 from __future__ import annotations
 
+import hashlib
 import json
-import random
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -407,25 +407,39 @@ def _normalise_extensions(extensions: list[str]) -> list[str]:
 
 def sample(items: list[tuple[str, Path]], limit: int,
            seed: int = 0) -> list[tuple[str, Path]]:
-    """At most `limit` files of each label, drawn at random and reproducibly.
+    """At most `limit` files of each label, chosen reproducibly and stably.
 
-    Random rather than the first `limit`, because the first files of a sorted
-    system directory all begin with the same letter, and on Windows that is a
-    coherent group rather than an arbitrary one - `api-ms-win-*` alone is
+    Not the first `limit`, because the first files of a sorted system
+    directory all begin with the same letter, and on Windows that is a
+    coherent group rather than an arbitrary one: `api-ms-win-*` alone is
     hundreds of stub DLLs that are nothing like the rest.
 
-    Seeded, because a sample nobody can redraw is a measurement nobody can
-    check.
+    Each file is ranked by a hash of its path, and the lowest `limit` are
+    taken. Until v0.7.10 the sample was drawn with a seeded random choice,
+    which is reproducible on an unchanged directory and nothing else: 66
+    files added to a Program Files of 13,111 between two runs replaced more
+    than half of a 2,000 file sample, so a diff between the runs compared
+    mostly different files. Ranked this way, a file added to the directory
+    either ranks inside the sample and displaces one file, or does not, and
+    a file removed frees one place. The rest of the sample stays put.
+
+    The path is compared without case and with either slash, the way
+    Windows compares it, so the same directory named two ways is one sample.
     """
     if limit <= 0:
         raise ValueError(f"limit must be positive, got {limit}")
     chosen: list[tuple[str, Path]] = []
-    picker = random.Random(seed)
     for label in LABELS:
         group = [item for item in items if item[0] == label]
-        chosen.extend(group if len(group) <= limit
-                      else sorted(picker.sample(group, limit)))
+        if len(group) > limit:
+            group = sorted(group, key=lambda item: _rank(item[1], seed))[:limit]
+        chosen.extend(sorted(group))
     return chosen
+
+
+def _rank(path: Path, seed: int) -> bytes:
+    key = str(path).replace("\\", "/").casefold()
+    return hashlib.sha256(f"{seed}\0{key}".encode("utf-8", "surrogatepass")).digest()
 
 
 def scan_corpus(root: Path | str, config: dict[str, Any] | None = None,

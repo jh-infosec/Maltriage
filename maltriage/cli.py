@@ -515,10 +515,11 @@ def build_parser() -> argparse.ArgumentParser:
                                  f"and the alternative to copying a corpus you "
                                  f"already have into one")
     corpus.add_argument("--limit", type=int, metavar="N",
-                        help="scan at most N files of each label, drawn at "
-                             "random with a fixed seed so the sample can be "
-                             "redrawn. The result records what it was sampled "
-                             "from")
+                        help="scan at most N files of each label, chosen by a "
+                             "hash of each path, so the same directory gives the "
+                             "same sample and a changed one changes it only by "
+                             "the files that changed. The result records what "
+                             "it was sampled from")
     corpus.add_argument("--json", type=Path, metavar="PATH",
                         help="write the full result here, including the "
                              "counterfactual")
