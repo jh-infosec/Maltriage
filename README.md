@@ -297,9 +297,12 @@ maltriage corpus --benign /usr/bin --benign /usr/lib --limit 500
 
 `--benign` and `--malicious` are repeatable and take the label as given, so a
 system directory can be measured in place. `--limit` scans at most that many
-files of each label, drawn at random with a fixed seed - the first files of a
-sorted system directory are a coherent group rather than an arbitrary one, and
-a sample nobody can redraw is a measurement nobody can check. A sampled result
+files of each label, chosen by a hash of each path. Not the first files: those
+of a sorted system directory are a coherent group rather than an arbitrary one.
+And not a seeded random draw, which v0.7.9 used: that redraws the same sample
+only while the directory is unchanged, and a few dozen files added by a
+software update replaced most of it. Ranked by path, a file added or removed
+moves at most one place in the sample. A sampled result
 says what it was sampled from, in the output and in the JSON.
 
 Every rate is per file, counted over the whole file: a key fires once for the

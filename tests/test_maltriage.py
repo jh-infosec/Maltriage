@@ -11858,3 +11858,40 @@ def test_what_follows_a_linked_objects_header_is_not_native_data():
     found = rtf_module.objects(b"{\\rtf1{\\object\\objlink{\\*\\objdata "
                                + payload.hex().encode() + b"}}}", 1 << 20, [])
     assert found[0].native == b"" and found[0].problems == []
+
+
+# v0.7.10: a sample that stays put when its directory changes.
+
+def test_files_added_to_a_directory_displace_at_most_as_many_from_the_sample(tmp_path):
+    """66 files added to 13,111 replaced more than half of a 2,000 file
+    sample under the seeded random draw. Ranked by path, each new file
+    either takes one place or none."""
+    before = [("benign", tmp_path / f"f{i:05d}.dll") for i in range(1000)]
+    added = [("benign", tmp_path / f"new{i:03d}.dll") for i in range(30)]
+    first = set(corpus_module.sample(before, limit=200))
+    second = set(corpus_module.sample(before + added, limit=200))
+    assert len(first - second) <= 30
+    assert len(first & second) >= 170
+
+
+def test_files_removed_from_a_directory_free_only_their_places(tmp_path):
+    items = [("benign", tmp_path / f"f{i:05d}.dll") for i in range(1000)]
+    first = corpus_module.sample(items, limit=200)
+    gone = set(first[:15])
+    second = set(corpus_module.sample([i for i in items if i not in gone], limit=200))
+    assert set(first) - gone <= second
+    assert len(second) == 200
+
+
+def test_the_order_files_are_listed_in_does_not_change_the_sample(tmp_path):
+    items = [("benign", tmp_path / f"f{i:05d}.dll") for i in range(500)]
+    shuffled = list(items)
+    random.Random(3).shuffle(shuffled)
+    assert corpus_module.sample(items, limit=50) == corpus_module.sample(shuffled, limit=50)
+
+
+def test_one_directory_spelled_two_ways_is_one_sample():
+    upper = [("benign", Path(f"C:\\Program Files\\App\\F{i:04d}.DLL")) for i in range(300)]
+    lower = [("benign", Path(f"c:/program files/app/f{i:04d}.dll")) for i in range(300)]
+    pick = lambda items: [str(p).replace("\\", "/").casefold() for _, p in corpus_module.sample(items, limit=40)]
+    assert sorted(pick(upper)) == sorted(pick(lower))

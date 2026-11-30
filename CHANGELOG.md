@@ -1,5 +1,45 @@
 # Changelog
 
+## Version 0.7.10 - a sample that stays put
+
+### What the Program Files runs showed
+
+v0.7.8 took the Program Files gate from 47.1% to 19.1%, and the diff said
+so file by file. The next run, on a release that changed nothing in the PE
+reader, said 18.6%, and its diff against the first shared only 867 of the
+2,000 files. Between the runs, 66 files had been added to a directory of
+13,111: software updates. `--limit` drew its sample with a seeded random
+choice, which redraws the same sample only while the directory is
+unchanged, so those 66 files replaced more than half of it. A before and
+after comparison was mostly a comparison of different files, and the half
+point between the two runs was that churn and nothing else.
+
+### Ranked by path
+
+Each file is now ranked by a hash of its path, and the lowest `--limit` of
+each label are taken. A file added to the directory either ranks inside the
+sample and displaces one file, or does not; a file removed frees one place.
+The rest of the sample stays where it was, so a diff between two runs
+compares the same files except for the ones that changed. The order files
+are listed in makes no difference, and the path is compared without case
+and with either slash, the way Windows compares it, so one directory named
+two ways is one sample.
+
+It is still not the first `--limit` files, for the reason it never was: the
+first files of a sorted system directory are a coherent group, not an
+arbitrary one.
+
+### One reshuffle
+
+A sample drawn by this release differs from one drawn by an earlier one, so
+the first diff across the change compares mostly different files, once.
+Take a new baseline with this release and compare later runs against it.
+
+### Tests
+
+1,116 pass. Two of the four new tests fail on the seeded draw: a few files
+added to the directory, and the same files listed in a different order.
+
 ## Version 0.7.9 - objects in RTF
 
 ### Why
