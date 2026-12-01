@@ -73,7 +73,14 @@ TIER_SEVERITY = {KNOWN: "medium", CONTEXT: "low", ENTROPY: "low"}
 #: - so at `medium` it would gate a build on the presence of OpenSSL.
 #: Correlating the header with a body needs to read a region rather than a
 #: string, which is v0.5's business.
-RULE_SEVERITY = {"private_key_block": "low"}
+#:
+#: `google_api_key` is a browser or client key: Google issues them to be
+#: embedded in pages and apps and restricts them by referrer or package
+#: rather than by secrecy. Measured on 2,000 Program Files binaries in
+#: v0.7.14, the only two medium secrets were such keys in signed
+#: Chromium-based programs, and with `entropy_hotspot` settled they became
+#: the only thing holding those two files at the gate.
+RULE_SEVERITY = {"private_key_block": "low", "google_api_key": "low"}
 
 
 def severity_of(rule: str, tier: str) -> str:

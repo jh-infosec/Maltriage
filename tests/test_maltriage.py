@@ -12434,3 +12434,46 @@ def test_a_file_that_is_not_a_program_is_scored_as_before(write):
 def test_a_mode_that_is_not_one_is_reported():
     assert any("entropy_hotspot_pe_mode" in p
                for p in validate_config({**DEFAULT_CONFIG, "entropy_hotspot_pe_mode": "off"}))
+
+
+# v0.7.15: what still held Program Files after entropy_hotspot.
+
+_DLL = 0x2102
+
+
+def _no_import_severity(report):
+    return next(f["severity"] for f in report.findings if f["key"] == "no_imports")
+
+
+@needs_pefile
+def test_a_dll_with_no_entry_point_and_no_imports_is_low(write):
+    """All 20 files `no_imports` held alone on Program Files: signed DLLs
+    with code, no entry point, no imports. Nothing in them runs on load."""
+    body = build_pe(sections=[(".text", SECTION_CODE, b"\x90" * 0x180)],
+                    entry_point=0, characteristics=_DLL)
+    report = analyse(write("maths.dll", body))
+    assert _no_import_severity(report) == "low"
+    assert "nothing in it runs when it is loaded" in next(
+        f["detail"] for f in report.findings if f["key"] == "no_imports")
+
+
+@pytest.mark.parametrize("change", [
+    {"entry_point": None},
+    {"tls_callbacks": [0x401000]},
+    {"characteristics": 0x0102},
+])
+@needs_pefile
+def test_code_that_runs_on_load_keeps_no_imports_at_the_gate(write, change):
+    """An entry point, a TLS callback, or an executable rather than a DLL:
+    each is code that runs without a host calling it, which is the stub."""
+    options = {"entry_point": 0, "characteristics": _DLL, **change}
+    if options["entry_point"] is None:
+        del options["entry_point"]
+    body = build_pe(sections=[(".text", SECTION_CODE, b"\x90" * 0x180)], **options)
+    assert _no_import_severity(analyse(write("x.dll", body))) == "medium"
+
+
+def test_a_google_api_key_is_low_and_other_vendor_keys_stay_medium():
+    assert secrets_module.severity_of("google_api_key", secrets_module.KNOWN) == "low"
+    assert secrets_module.severity_of("aws_access_key_id", secrets_module.KNOWN) == "medium"
+    assert secrets_module.severity_of("github_token", secrets_module.KNOWN) == "medium"
