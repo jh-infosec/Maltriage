@@ -1,5 +1,85 @@
 # Changelog
 
+## Version 0.7.14 - a hot window, by where it is in a program
+
+### What was measured
+
+On 2,000 programs from Program Files, `entropy_hotspot` held 318 at the
+gate and 289 by itself; lowering it would take the rate from 19.0% to 4.5%.
+A drill that recomputed every hot window (agreeing with the extractor on
+all 312 distinct contents) found that in 188 of them no hot window was in a
+resource at all: they were in `.rdata`, `.text` and `.data`, constant data
+compiled into signed programs. In the overlay, the headers or a section no
+toolchain names, they were rare: about a dozen programs.
+
+The other side came from packed controls, built on the measuring machine:
+ten ordinary Windows programs, each packed with UPX 5.3.1 twice, and five
+synthetic stubs that hide 96 KiB of random bytes in `.data`, `.rsrc`,
+`.rdata`, the overlay, or in place of the code. Recall was 25 of 25. Every
+UPX copy was held by `known_packer_section`, `writable_executable_section`
+and `entry_point_in_writable_section`, most by `section_entropy_high` too,
+and `entropy_hotspot` was never the only reason. It alone held two stubs:
+the block in `.rdata` and the block in the overlay.
+
+### The rule
+
+In a PE, `entropy_hotspot` is now scored by where its hot windows are:
+
+- every one wholly inside the program's standard sections
+  (`pe_standard_sections`): `low`, "every one inside the program's
+  standard sections, where compilers put constant data";
+- any one outside them (the overlay, the headers, a section whose name no
+  toolchain uses, a window crossing into one of those): `medium`, as
+  before.
+
+`entropy_hotspot_pe_mode` sets it: `location` (the default), `medium` (the
+rule before this release) or `low`. Anything else is reported by
+`validate_config` and read as `location`. Files that are not PEs are scored
+exactly as before. The finding carries `outside_standard_sections` as
+evidence, and the entropy data `hot_outside_standard_sections`.
+
+What this gives up, stated plainly: a program whose only oddity is a random
+block in a standard section. On the controls that is one stub of 25 (the
+`.rdata` block; the `.data` and `.rsrc` blocks fill their sections and are
+held by `section_entropy_high`). A block in a section that is mostly
+something else would be missed the same way. No labelled malware has
+priced it.
+
+### How the sections are known
+
+The entropy pass runs in the stream phase and cannot ask pefile, so the
+file type extractor reads the section table from the header, as it already
+did for the signature's range, and publishes each section's name and raw
+range, clipped to the file. A section that claims the overlay as its raw
+data has made it part of the image, as the loader would.
+
+`_RDATA` joins `pe_standard_sections`: MSVC writes it for read-only CRT
+data, and it was in 4 of the 312 held programs.
+
+### A region fix on the way
+
+With the Authenticode signature cut out of the scan, window positions past
+it are short by its length, and until now any regions a format declared
+were dropped on such a file rather than mapped. Each window is now mapped
+back to file ranges across the cut, and the regions and the section spans
+are both checked against those.
+
+### Expected
+
+On the same 2,000 programs, about 5% held instead of 19.0%: the 4.5% that
+lowering the key outright would leave, plus the dozen or so programs with a
+hot window outside their standard sections. To be confirmed by the next run
+and its diff against `progfiles-v0712.json`.
+
+### Tests
+
+1,192 pass. The new tests build quiet programs with a random block in each
+place, signed and unsigned, and every mode; one older test that pinned the
+dropped regions now checks the mapping. Mutation testing: ten mutants, nine
+killed; the survivor drops the second half of a window split by the
+signature in the region check, which no format can reach today (only icons
+declare regions, and an icon is not signed).
+
 ## Version 0.7.13 - the other half of the counterfactual
 
 ### Why

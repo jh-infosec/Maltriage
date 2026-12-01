@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .base import StreamExtractor
-from .config import config_int, config_list, config_ratio
+from .config import config_int, config_list, config_ratio, config_str
 from .entropy import BYTE_VALUES, byte_counts, entropy_from_counts, ratio as _ratio
 from .models import mk_finding
 
@@ -100,9 +100,20 @@ class EntropyExtractor(StreamExtractor):
             # a sample can aim is an evasion rather than a refinement.
             start, length = found
             self._exclude = (start, start + length)
-            # With a span cut out, window positions are no longer file
-            # offsets, so no region can be trusted to line up with them.
-            self._regions = []
+        # A PE's standard sections, merged: where a compiler and linker put
+        # code, constants, data and resources. Measured on 2,000 programs
+        # from Program Files in v0.7.13, 283 were held at the gate by this
+        # finding alone, and the hot windows of 188 of them were in `.rdata`,
+        # `.text` and `.data`: constants compiled into signed programs. A hot
+        # window anywhere else (the overlay, the headers, a section no
+        # toolchain names) is counted apart, because that is where those
+        # programs almost never had one and where a payload is appended.
+        sections = ctx.get("pe_sections")
+        standard = {name.lower() for name in config_list(config, "pe_standard_sections", [])}
+        self._standard: list[tuple[int, int]] | None = (
+            _merged([(start, end - start) for name, start, end in sections
+                     if name in standard]) if sections is not None else None)
+        self._hot_unusual = 0
 
     def _add_to_totals(self, data: bytes) -> None:
         for value, count in enumerate(byte_counts(data)):
@@ -123,9 +134,31 @@ class EntropyExtractor(StreamExtractor):
         self._scored += len(window)
         if _ratio(entropy, self._window) >= self._threshold:
             self._hot += 1
-            if not any(low <= start and start + len(window) <= high
-                       for low, high in self._regions):
+            pieces = self._in_file(start, len(window))
+            if not all(_inside(piece, self._regions) for piece in pieces):
                 self._hot_outside += 1
+            if self._standard is not None and not all(
+                    _inside(piece, self._standard) for piece in pieces):
+                self._hot_unusual += 1
+
+    def _in_file(self, start: int, length: int) -> list[tuple[int, int]]:
+        """A window's bytes as file ranges, across the cut-out signature.
+
+        Windows are cut from what is left once the signature is removed, so
+        past it their positions are short by its length. Until v0.7.14 that
+        made every region unusable on a signed file, and an icon's frames
+        were ignored whenever the icon was inside a signed program's scan.
+        """
+        end = start + length
+        if self._exclude is None:
+            return [(start, end)]
+        low, high = self._exclude
+        gap = high - low
+        if end <= low:
+            return [(start, end)]
+        if start >= low:
+            return [(start + gap, end + gap)]
+        return [(start, low), (high, end + gap)]
 
     def feed(self, chunk: bytes) -> None:
         start = self._fed
@@ -185,6 +218,10 @@ class EntropyExtractor(StreamExtractor):
             #: Hot windows outside every region the format declares, or
             #: `None` when it declares none.
             "hot_outside_format_regions": self._hot_outside if self._regions else None,
+            #: Hot windows not wholly inside a PE's standard sections, or
+            #: `None` when this is not a PE whose section table was read.
+            "hot_outside_standard_sections": (
+                self._hot_unusual if self._standard is not None else None),
             "excluded": (
                 {"reason": "authenticode_certificate",
                  "offset": self._exclude[0],
@@ -212,19 +249,35 @@ class EntropyExtractor(StreamExtractor):
         if data["overall_ratio"] < file_ratio and data["high_entropy_windows"] > 0:
             members = data.get("members_analysed")
             framed = data.get("hot_outside_format_regions") == 0
+            mode = config_str(config, "entropy_hotspot_pe_mode", "location")
+            if mode not in ("location", "medium", "low"):
+                mode = "location"
+            unusual = data.get("hot_outside_standard_sections")
+            compiled = unusual is not None and (
+                mode == "low" or (mode == "location" and unusual == 0))
             out.append(mk_finding(self.name, "entropy_hotspot",
                 f"{data['high_entropy_windows']} of {data['window_count']} window(s) at or "
                 f"above {window_ratio} of random, in an otherwise low-entropy file, "
                 + ("inside a container whose members are analysed on their own" if members
                    else "every one inside an image frame the file declares" if framed
+                   else "every one inside the program's standard sections, where compilers "
+                        "put constant data" if compiled and unusual == 0
+                   else "in a program, held low by entropy_hotspot_pe_mode" if compiled
                    else "possible embedded packed or encrypted payload"),
-                "low" if members or framed else "medium",
+                "low" if members or framed or compiled else "medium",
                 evidence=[{"name": "high_entropy_windows",
                            "value": data["high_entropy_windows"]},
                           {"name": "window_count", "value": data["window_count"]},
                           {"name": "window_bytes", "value": data.get("window_bytes")},
-                          {"name": "threshold", "value": window_ratio}]))
+                          {"name": "threshold", "value": window_ratio}]
+                         + ([{"name": "outside_standard_sections", "value": unusual}]
+                            if unusual is not None else [])))
         return out
+
+
+def _inside(piece: tuple[int, int], spans: list[tuple[int, int]]) -> bool:
+    low, high = piece
+    return any(start <= low and high <= end for start, end in spans)
 
 
 def _merged(regions: list[tuple[int, int]]) -> list[tuple[int, int]]:

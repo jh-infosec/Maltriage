@@ -436,6 +436,14 @@ and an encrypted payload. Pulling it trades a measured false positive rate
 for an unmeasured false negative rate, and only a labelled malicious corpus
 can price the second.
 
+*Partly settled in v0.7.14, for programs.* A hot window inside a PE's
+standard sections is now `low` and one anywhere else stays `medium`
+(`entropy_hotspot_pe_mode`, default `location`). Priced on 2,000 Program
+Files binaries and on packed controls: UPX is held by three or four other
+findings either way, and the shape given up is a quiet program with a random
+block in `.rdata` and nothing else odd. Every other file type is unchanged,
+and the price on real malware is still unmeasured.
+
 **Every Windows figure in the changelog describes a tool without YARA.** The
 last document run reported `yara on 2886 file(s)`, meaning zero rules
 executed, because Python 3.14 has no yara-python wheel. This is cheap to fix

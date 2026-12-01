@@ -11558,14 +11558,17 @@ def test_a_compiled_help_file_is_identified(write):
     assert analyse(write("x.bin", other)).data["filetype"]["family"] == "unknown"
 
 
-def test_regions_are_dropped_when_a_span_is_cut_from_the_stream():
-    """With a span excluded, window positions stop being file offsets. No
-    format publishes both today; this keeps it that way if one ever does."""
+def test_regions_line_up_with_the_file_across_a_cut_out_span():
+    """With a span excluded, window positions past it are short by its
+    length. Until v0.7.14 the regions were dropped instead, which made them
+    unusable on every signed program; now each window is mapped back."""
     extractor = EntropyExtractor()
     extractor.begin(Path("x"), {"size": 100000, "certificate_range": (1000, 500),
                                 "format_regions": [(0, 50000)]}, DEFAULT_CONFIG)
-    assert extractor._regions == []
-
+    assert extractor._regions == [(0, 50000)]
+    assert extractor._in_file(0, 800) == [(0, 800)]
+    assert extractor._in_file(900, 200) == [(900, 1000), (1500, 1600)]
+    assert extractor._in_file(1000, 300) == [(1500, 1800)]
 
 
 # v0.7.8: what held 2,000 Program Files binaries at the gate.
@@ -12329,3 +12332,105 @@ def test_the_malicious_counts_never_reach_the_benign_ones(tmp_path):
     for name in ("sole_cause", "would_newly_flag"):
         assert getattr(alone.keys["mixed"], name) == getattr(both.keys["mixed"], name)
     assert both.keys["mixed"].catches_alone == 4 and both.keys["mixed"].would_newly_catch == 5
+
+
+# v0.7.14: entropy_hotspot in a program, by where its hot windows are.
+
+from maltriage.pe import section_spans
+from maltriage.fixtures import SECTION_DATA
+
+
+def _quiet(size):
+    pattern = bytes(range(32, 96)) + b"\x00" * 64
+    return (pattern * (size // len(pattern) + 1))[:size]
+
+
+def _blob_pe(where, certificate=None, name=".xyz"):
+    """A quiet program with 96 KiB of random bytes in one place."""
+    hot = random.Random(7).randbytes(96 * 1024)
+    code = (".text", SECTION_CODE, b"\x90" * 0x400 + _quiet(0x2000))
+    filler = _quiet(256 * 1024)
+    sections = {
+        "rdata": [code, (".rdata", SECTION_RDATA, filler + hot)],
+        "data": [code, (".rdata", SECTION_RDATA, filler), (".data", SECTION_DATA, hot)],
+        "named": [code, (".rdata", SECTION_RDATA, filler), (name, SECTION_RDATA, hot)],
+        "overlay": [code, (".rdata", SECTION_RDATA, filler)],
+    }[where]
+    return build_pe(sections=sections, overlay=hot if where == "overlay" else b"",
+                    certificate=certificate)
+
+
+def _pe_hotspot(report):
+    return next(f for f in report.findings if f["key"] == "entropy_hotspot")
+
+
+def test_the_section_table_is_read_from_the_header():
+    pe = _blob_pe("data")
+    spans = section_spans(pe[:4096], len(pe))
+    assert [name for name, _, _ in spans] == [".text", ".rdata", ".data"]
+    assert all(0 < start < end <= len(pe) for _, start, end in spans)
+    assert section_spans(pe[:0x100], len(pe)) is None
+    assert section_spans(b"\x7fELF" + b"\x00" * 4000, 4004) is None
+
+
+def test_a_claimed_range_past_the_end_is_clipped_to_the_file():
+    pe = bytearray(_blob_pe("data"))
+    spans = section_spans(bytes(pe[:4096]), len(pe))
+    assert spans[-1][2] <= len(pe)
+    assert section_spans(bytes(pe[:4096]), 0x1000) == [
+        (n, min(s, 0x1000), min(e, 0x1000)) for n, s, e in spans if min(e, 0x1000) > min(s, 0x1000)]
+
+
+@pytest.mark.parametrize("where", ["rdata", "data"])
+def test_a_hot_block_inside_the_standard_sections_is_low(write, where):
+    """The shape of 188 of the 283 Program Files programs this finding held
+    alone: dense constants compiled into `.rdata`, `.text` or `.data`."""
+    report = analyse(write("a.exe", _blob_pe(where)))
+    finding = _pe_hotspot(report)
+    assert finding["severity"] == "low" and "standard sections" in finding["detail"]
+    assert report.data["entropy"]["hot_outside_standard_sections"] == 0
+
+
+@pytest.mark.parametrize("where", ["overlay", "named"])
+def test_a_hot_block_outside_them_is_at_the_gate(write, where):
+    report = analyse(write("a.exe", _blob_pe(where)))
+    assert _pe_hotspot(report)["severity"] == "medium"
+    assert report.data["entropy"]["hot_outside_standard_sections"] > 0
+
+
+def test_a_long_coff_section_name_is_not_a_standard_one(write):
+    assert _pe_hotspot(analyse(write("a.exe", _blob_pe("named", name="/4"))))["severity"] == "medium"
+
+
+def test_the_signature_does_not_move_a_block_into_a_section(write):
+    """A signed program is read the same way: the signature is cut out of
+    the scan and the windows still line up with the section table."""
+    certificate = random.Random(3).randbytes(4096)
+    signed = analyse(write("a.exe", _blob_pe("overlay", certificate)))
+    assert signed.data["entropy"]["excluded"] is not None
+    assert _pe_hotspot(signed)["severity"] == "medium"
+    assert _pe_hotspot(analyse(write("b.exe", _blob_pe("rdata", certificate))))["severity"] == "low"
+
+
+@pytest.mark.parametrize("mode,where,severity", [
+    ("medium", "rdata", "medium"), ("low", "overlay", "low"),
+    ("location", "rdata", "low"), ("nonsense", "overlay", "medium"),
+    ("nonsense", "rdata", "low"),
+])
+def test_the_mode_decides_in_a_program(write, mode, where, severity):
+    config = {**DEFAULT_CONFIG, "entropy_hotspot_pe_mode": mode}
+    report = analyse(write("a.exe", _blob_pe(where)), config=config)
+    assert _pe_hotspot(report)["severity"] == severity
+
+
+def test_a_file_that_is_not_a_program_is_scored_as_before(write):
+    data = _quiet(150_000) + random.Random(1).randbytes(50_000) + _quiet(150_000)
+    report = analyse(write("packed.bin", data), config={**DEFAULT_CONFIG,
+                                                        "entropy_hotspot_pe_mode": "low"})
+    assert _pe_hotspot(report)["severity"] == "medium"
+    assert report.data["entropy"]["hot_outside_standard_sections"] is None
+
+
+def test_a_mode_that_is_not_one_is_reported():
+    assert any("entropy_hotspot_pe_mode" in p
+               for p in validate_config({**DEFAULT_CONFIG, "entropy_hotspot_pe_mode": "off"}))
