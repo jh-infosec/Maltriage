@@ -12205,7 +12205,7 @@ class _Mixed(_Probe):
 
 def _mixed_corpus(tmp_path, tails):
     benign = tmp_path / "benign"
-    benign.mkdir()
+    benign.mkdir(parents=True)
     for index, tail in enumerate(tails):
         (benign / f"f{index:03d}.bin").write_bytes(b"x" * 20 + str(index).encode() + tail)
     return corpus_module.scan_corpus(tmp_path, extractors=[HashExtractor(), _Mixed()],
@@ -12265,3 +12265,67 @@ def test_a_file_record_says_which_keys_hold_it(tmp_path):
     result = _mixed_corpus(tmp_path, [b"MEDI", b"LOWW", b"BOTH"])
     held = sorted(tuple(r["gate_keys"]) for r in result.per_file)
     assert held == [(), ("mixed",), ("mixed", "other")]
+
+
+# v0.7.13: what a severity change would do to recall.
+
+def _labelled_mixed_corpus(tmp_path, benign_tails, malicious_tails):
+    for label, tails in (("benign", benign_tails), ("malicious", malicious_tails)):
+        directory = tmp_path / label
+        directory.mkdir(parents=True)
+        for index, tail in enumerate(tails):
+            (directory / f"f{index:03d}.bin").write_bytes(
+                label.encode() + b"x" * 20 + str(index).encode() + tail)
+    return corpus_module.scan_corpus(tmp_path, extractors=[HashExtractor(), _Mixed()],
+                                     per_file=True)
+
+
+def test_lowering_a_key_says_which_malicious_files_it_alone_catches(tmp_path):
+    """The question entropy_hotspot is waiting on: demoting it frees 289 of
+    2,000 benign programs, and what it would miss needs the other label."""
+    result = _labelled_mixed_corpus(tmp_path, [b"MEDI"] * 2 + [b"PLAN"] * 8,
+                                    [b"MEDI"] * 3 + [b"BOTH"] * 2 + [b"PLAN"] * 5)
+    row = corpus_module.counterfactual(result)["lowering"]["mixed"]
+    assert row["benign_files_it_alone_flags"] == 2 and row["false_positive_rate_after"] == 0.0
+    assert row["malicious_files_fired_on"] == 5
+    assert row["malicious_files_it_alone_catches"] == 3
+    assert row["recall_after"] == round((5 - 3) / 10, 4)
+    text = corpus_module.render_counterfactual(result)
+    assert "10 benign and 10 malicious" in text and "catching 50.0% of malicious" in text
+    assert re.search(r"mixed .*unflags 2 -> 0\.0%; malicious: fires on 5, misses 3 -> recall 20\.0%",
+                     text)
+
+
+def test_raising_a_key_says_which_malicious_files_it_would_newly_catch(tmp_path):
+    result = _labelled_mixed_corpus(tmp_path, [b"LOWW"] * 2 + [b"PLAN"] * 3,
+                                    [b"LOWW"] * 4 + [b"BOTH"] + [b"PLAN"] * 3)
+    analysis = corpus_module.counterfactual(result)
+    row = analysis["raising"]["mixed"]
+    assert row["benign_files_it_would_newly_flag"] == 2
+    assert row["malicious_files_fired_on"] == 4
+    assert row["malicious_files_it_would_newly_catch"] == 4
+    assert row["recall_after"] == round((1 + 4) / 8, 4)
+
+
+def test_a_key_firing_only_on_malicious_files_is_still_a_row(tmp_path):
+    result = _labelled_mixed_corpus(tmp_path, [b"PLAN"] * 4, [b"MEDI"] * 2)
+    row = corpus_module.counterfactual(result)["lowering"]["mixed"]
+    assert row["benign_files_fired_on"] == 0 and row["malicious_files_it_alone_catches"] == 2
+    assert row["recall_after"] == 0.0
+
+
+def test_a_benign_only_counterfactual_reads_as_before(tmp_path):
+    result = _mixed_corpus(tmp_path, [b"MEDI"] * 2 + [b"PLAN"] * 2)
+    analysis = corpus_module.counterfactual(result)
+    assert "recall_after" not in analysis["lowering"]["mixed"]
+    text = corpus_module.render_counterfactual(result)
+    assert "malicious" not in text and "counterfactual over 4 benign file(s)" in text
+
+
+def test_the_malicious_counts_never_reach_the_benign_ones(tmp_path):
+    alone = _mixed_corpus(tmp_path / "a", [b"MEDI"] * 2 + [b"LOWW"] * 3 + [b"PLAN"])
+    both = _labelled_mixed_corpus(tmp_path / "b", [b"MEDI"] * 2 + [b"LOWW"] * 3 + [b"PLAN"],
+                                  [b"MEDI"] * 4 + [b"LOWW"] * 5)
+    for name in ("sole_cause", "would_newly_flag"):
+        assert getattr(alone.keys["mixed"], name) == getattr(both.keys["mixed"], name)
+    assert both.keys["mixed"].catches_alone == 4 and both.keys["mixed"].would_newly_catch == 5

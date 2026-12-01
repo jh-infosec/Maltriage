@@ -291,6 +291,9 @@ A key whose severity depends on what it found, such as `secret_candidate`
 (medium for a vendor format, low for a random token), is counted at the
 severity it reached on each file: one row per severity in the table, and on
 both sides of the counterfactual.
+With malicious files in the corpus, each row also says what the change
+would do to recall: lowering a key misses the malicious files it alone
+holds, raising one catches the malicious files nothing else holds.
 
 For a corpus you already have rather than one you assembled, name the label
 instead of building the directory
