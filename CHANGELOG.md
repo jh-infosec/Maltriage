@@ -1,5 +1,66 @@
 # Changelog
 
+## Version 0.7.13 - the other half of the counterfactual
+
+### Why
+
+`entropy_hotspot` is the largest lever this project has measured. On
+2,000 programs from Program Files it alone holds 289 at the gate, and
+lowering it would take the rate from 19.0% to 4.5%. A drill placed every
+hot window in those programs: only 11 had all of theirs inside a resource
+of a known format (PNG, ZIP, a font), so explaining resources the way
+v0.7.7 explained icon frames would move the rate about half a point. In
+188 no hot window was in a resource at all; they were in `.rdata`, `.text`
+and `.data`, constant data compiled into signed programs, which nothing in
+the file format declares.
+
+So the decision is the one it always was: what lowering the key would
+miss. The counterfactual could not say. It counted benign files only, by
+design (a caught malicious file must never make a key look expensive), and
+offered nothing for the malicious side even when a corpus had one.
+
+### What it says now
+
+With malicious files in the corpus, each row also states the change's
+effect on recall, counted the same marginal way:
+
+- lowering a key: the malicious files it fired on at the gate, the ones it
+  alone holds, and recall after;
+- raising a key: the malicious files it fired on below the gate, the ones
+  nothing else holds, and recall after.
+
+On five synthetic stubs alone (random bytes in `.data`, `.rsrc`, `.rdata`,
+the overlay, or in place of the code), beside one ordinary program:
+
+```
+    medium  entropy_hotspot     fires on 0, unflags 0 -> 100.0%; malicious: fires on 5, misses 2 -> recall 60.0%
+```
+
+The two it alone holds are the blob in `.rdata` and the blob in the
+overlay; the other three also have a section whose own entropy is high.
+
+The benign counts are kept apart and unchanged, a key that fires only on
+malicious files is now a row too, and a benign-only corpus reads exactly
+as before. The JSON adds `malicious_files_fired_on`,
+`malicious_files_it_alone_catches` or `malicious_files_it_would_newly_catch`,
+and `recall_after` to each row, and `malicious_files` and `current_recall`
+to the analysis.
+
+### What it is for next
+
+A corpus of packed controls: ordinary programs packed with real packers,
+and synthetic stubs in the shapes packers leave, labelled `malicious` in
+the sense "the gate should hold this". Nothing in it is malware. It cannot
+give recall on real threats; it can say which packing shapes reach the gate
+only through `entropy_hotspot`, which is the part of the decision a benign
+corpus cannot reach.
+
+### Tests
+
+1,177 pass. The five new tests build corpora of both labels and check
+each side of each row, and that the malicious counts never reach the
+benign ones.
+
 ## Version 0.7.12 - a key at the severity it fired at
 
 ### What the Program Files baseline showed

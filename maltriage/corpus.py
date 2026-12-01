@@ -109,6 +109,13 @@ class KeyOutcome:
     #: Benign files this key alone flags. The marginal benefit of demoting it:
     #: anything else at the gate on the same file would keep it flagged.
     sole_cause: int = 0
+    #: The malicious side of the same two counts, since v0.7.13: malicious
+    #: files nothing else holds where this key fired below the gate (what
+    #: raising it would newly catch), and malicious files this key alone
+    #: holds (what lowering it would miss). Kept apart from the benign
+    #: counts above, which a caught malicious file must never inflate.
+    would_newly_catch: int = 0
+    catches_alone: int = 0
 
     def rate(self, label: str, totals: dict[str, int]) -> float | None:
         """Share of `label` files this key fired on, or None if there were none."""
@@ -595,14 +602,21 @@ def _record(result: CorpusResult, label: str, report: Report,
         # The two marginal counts, accumulated here rather than derived later,
         # because deriving them would need every file's key set kept in memory
         # and the answer is a running total either way.
-        if label != "benign" or vouched:
+        if vouched or label not in LABELS:
             continue
+        malicious = label == "malicious"
         if not flagged:
             # Raising this key would newly flag this file: nothing else does.
-            outcome.would_newly_flag += 1
+            if malicious:
+                outcome.would_newly_catch += 1
+            else:
+                outcome.would_newly_flag += 1
         elif at_gate == [key]:
             # Demoting this key would unflag this file: nothing else holds it.
-            outcome.sole_cause += 1
+            if malicious:
+                outcome.catches_alone += 1
+            else:
+                outcome.sole_cause += 1
 
     if per_file:
         result.per_file.append({
@@ -700,40 +714,67 @@ def counterfactual(result: CorpusResult) -> dict[str, Any]:
     on 2 Program Files binaries and low on 148, was listed only as a key to
     lower, "firing on 150", and what promoting its low tiers would cost was
     not reported at all.
+
+    With malicious files, each row also says what the change would do to
+    recall, counted the same marginal way: lowering a key misses the
+    malicious files it alone holds, and raising one catches the malicious
+    files nothing else holds. The cost of a severity is two numbers, and a
+    benign corpus can only ever supply the first.
     """
     benign = result.files.get("benign", 0)
+    malicious = result.files.get("malicious", 0)
     if not benign:
         return {"available": False,
                 "reason": "no benign files, so there is no cost to state"}
 
     raising, lowering = {}, {}
     gate = SEVERITY_RANK[GATE_SEVERITY]
+    caught = result.flagged.get("malicious", 0)
     for key, outcome in sorted(result.keys.items()):
-        counts = outcome.by_severity.get("benign", {})
-        above = {s: n for s, n in counts.items() if SEVERITY_RANK[s] >= gate}
-        below = {s: n for s, n in counts.items() if SEVERITY_RANK[s] < gate}
+        sides = {}
+        for label in LABELS:
+            counts = outcome.by_severity.get(label, {})
+            sides[label] = (
+                {s: n for s, n in counts.items() if SEVERITY_RANK[s] >= gate},
+                {s: n for s, n in counts.items() if SEVERITY_RANK[s] < gate})
+        above = {**sides["malicious"][0], **sides["benign"][0]}
+        below = {**sides["malicious"][1], **sides["benign"][1]}
         if above:
             lowering[key] = {
                 "severity": max(above, key=SEVERITY_RANK.__getitem__),
-                "benign_files_fired_on": sum(above.values()),
+                "benign_files_fired_on": sum(sides["benign"][0].values()),
                 "benign_files_it_alone_flags": outcome.sole_cause,
                 "false_positive_rate_after": round(
                     (result.flagged.get("benign", 0) - outcome.sole_cause) / benign, 4),
             }
+            if malicious:
+                lowering[key].update({
+                    "malicious_files_fired_on": sum(sides["malicious"][0].values()),
+                    "malicious_files_it_alone_catches": outcome.catches_alone,
+                    "recall_after": round((caught - outcome.catches_alone) / malicious, 4),
+                })
         if below:
             raising[key] = {
                 "severity": max(below, key=SEVERITY_RANK.__getitem__),
-                "benign_files_fired_on": sum(below.values()),
+                "benign_files_fired_on": sum(sides["benign"][1].values()),
                 "benign_files_it_would_newly_flag": outcome.would_newly_flag,
                 "false_positive_rate_after": round(
                     (result.flagged.get("benign", 0) + outcome.would_newly_flag)
                     / benign, 4),
             }
+            if malicious:
+                raising[key].update({
+                    "malicious_files_fired_on": sum(sides["malicious"][1].values()),
+                    "malicious_files_it_would_newly_catch": outcome.would_newly_catch,
+                    "recall_after": round((caught + outcome.would_newly_catch) / malicious, 4),
+                })
 
     return {
         "available": True,
         "benign_files": benign,
         "current_false_positive_rate": result.false_positive_rate(),
+        "malicious_files": malicious,
+        "current_recall": result.recall(),
         # Keys below the gate, worst first: the ones it would cost most to
         # promote.
         "raising": dict(sorted(raising.items(),
@@ -864,14 +905,20 @@ def render_counterfactual(result: CorpusResult) -> str:
 
     benign = analysis["benign_files"]
     current = analysis["current_false_positive_rate"]
-    lines = [f"counterfactual over {benign:,} benign file(s), "
-             f"currently flagging {current:.1%}"]
+    malicious = analysis.get("malicious_files") or 0
+    if malicious:
+        lines = [f"counterfactual over {benign:,} benign and {malicious:,} malicious "
+                 f"file(s), currently flagging {current:.1%} of benign and catching "
+                 f"{analysis['current_recall']:.1%} of malicious"]
+    else:
+        lines = [f"counterfactual over {benign:,} benign file(s), "
+                 f"currently flagging {current:.1%}"]
 
-    for heading, section, marginal, verb in (
+    for heading, section, marginal, verb, caught, effect in (
         ("raising to the gate", "raising", "benign_files_it_would_newly_flag",
-         "newly flags"),
+         "newly flags", "malicious_files_it_would_newly_catch", "newly catches"),
         ("lowering below the gate", "lowering", "benign_files_it_alone_flags",
-         "unflags"),
+         "unflags", "malicious_files_it_alone_catches", "misses"),
     ):
         entries = analysis[section]
         lines.append("")
@@ -880,9 +927,12 @@ def render_counterfactual(result: CorpusResult) -> str:
             continue
         lines.append(f"  {heading}:")
         for key, row in entries.items():
-            lines.append(
-                f"    {row['severity']:>6}  {key:<34} "
-                f"fires on {row['benign_files_fired_on']:,}, "
-                f"{verb} {row[marginal]:,} "
-                f"-> {row['false_positive_rate_after']:.1%}")
+            line = (f"    {row['severity']:>6}  {key:<34} "
+                    f"fires on {row['benign_files_fired_on']:,}, "
+                    f"{verb} {row[marginal]:,} "
+                    f"-> {row['false_positive_rate_after']:.1%}")
+            if caught in row:
+                line += (f"; malicious: fires on {row['malicious_files_fired_on']:,}, "
+                         f"{effect} {row[caught]:,} -> recall {row['recall_after']:.1%}")
+            lines.append(line)
     return "\n".join(lines)
