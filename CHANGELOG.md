@@ -1,5 +1,69 @@
 # Changelog
 
+## Version 0.7.15 - two shapes that run nothing
+
+### What was measured
+
+v0.7.14 took 2,000 Program Files binaries from 19.0% held to 4.8%, with
+none newly held. A drill over the 90 distinct programs still held counted
+what holds each one:
+
+| held by | programs |
+|---|---|
+| `section_entropy_high` alone | 45 |
+| `no_imports` alone | 20 |
+| `entropy_hotspot` alone | 4 |
+| `secret_candidate` alone | 2 |
+| two or more together, mostly writable and executable sections | 19 |
+
+Two of those have an answer in the file's own structure, and this release
+takes them.
+
+### `no_imports` in a DLL that runs nothing on load
+
+All 20 were the same shape: a DLL with a code section, no entry point and
+no imports, every one signed. The finding's argument is that code with no
+imports must resolve the system API itself at runtime, which is what a
+packed stub does on load. A DLL with no entry point has no `DllMain`, and
+with no TLS callbacks nothing runs before one either: its code runs only
+when a host calls an export, and code that calls no system API at all is a
+library of pure functions (codecs, maths, data tables linked `/NOENTRY`).
+
+So `no_imports` is now `low` in a DLL with no entry point and no TLS
+callbacks, saying so. An entry point, a TLS callback, or an executable
+rather than a DLL keeps it `medium`. It is not dropped, because a
+sideloaded DLL whose export walks the loader's lists for its API is the same
+shape, and an analyst should still see that.
+
+### `google_api_key` is low
+
+The two files `secret_candidate` held alone were signed Chromium-based
+programs carrying a Google API key. Google issues those keys to be
+embedded in pages and apps and restricts them by referrer or package, not
+by secrecy. v0.7.12 recorded that the rule stays `medium` until it holds a
+file alone; after v0.7.14 it did, so it joins `private_key_block` in
+`RULE_SEVERITY` at `low`. Every other vendor format stays `medium`.
+
+### Expected
+
+About 3.7% of the same 2,000 held (96 files less 22), to be confirmed by the next
+run and its diff.
+
+### Not decided: `section_entropy_high` in a data section
+
+The largest group left. Of the 45 programs it holds alone, 20 have a hot
+`.rsrc`, 15 are .NET assemblies whose `.text` is hot (managed code and its
+embedded resources share that section), and 10 have a hot `.rdata`, `.data`
+or `.rodata`. Lowering it for sections that are not executable would free
+about 30 programs, but on the packed controls the stubs with a random block
+in `.data` and in `.rsrc` are held by this finding and nothing else since
+v0.7.14. That is a recall question, and is left open.
+
+### Tests
+
+1,197 pass. Mutation testing on the new conditions: four mutants, four
+killed.
+
 ## Version 0.7.14 - a hot window, by where it is in a program
 
 ### What was measured

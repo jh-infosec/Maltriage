@@ -860,12 +860,31 @@ class PEExtractor(RandomAccessExtractor):
                 "a .NET assembly: its code is IL that the runtime loads and "
                 "compiles, so the native import findings do not apply", "info"))
 
+        # A DLL with no entry point and no TLS callbacks runs nothing when it
+        # is loaded: no `DllMain`, nothing before it. Its code runs only when
+        # a host calls an export, and code that calls no system API at all is
+        # what a library of pure functions is (codecs, maths, data tables
+        # built with `/NOENTRY`). The packed-stub argument needs code that
+        # runs on load to resolve its own imports, and here none does.
+        # Measured on 2,000 Program Files binaries in v0.7.14: all 20 files
+        # `no_imports` held alone were such DLLs, every one signed. Kept at
+        # `low` rather than dropped, because a sideloaded DLL whose export
+        # walks the loader's lists is the same shape, and an analyst should
+        # still see it.
+        inert = (data.get("is_dll") and not data.get("entry_point")
+                 and not data.get("tls_callbacks"))
         if (not count and data.get("imports_parsed") and not data.get("managed")
                 and not data.get("is_driver") and not resource_only):
-            out.append(mk_finding(self.name, "no_imports",
-                "no imports at all, so this cannot reach the API it needs "
-                "without resolving it at runtime, the usual mark of a packed "
-                "or self-loading binary", "medium"))
+            if inert:
+                out.append(mk_finding(self.name, "no_imports",
+                    "no imports, in a DLL with no entry point and no TLS "
+                    "callbacks, so nothing in it runs when it is loaded: a "
+                    "library of functions that call no system API", "low"))
+            else:
+                out.append(mk_finding(self.name, "no_imports",
+                    "no imports at all, so this cannot reach the API it needs "
+                    "without resolving it at runtime, the usual mark of a packed "
+                    "or self-loading binary", "medium"))
         elif 0 < count < few:
             names = sorted({d for d in (data.get("imports") or {})})
             out.append(mk_finding(self.name, "few_imports",
