@@ -13,7 +13,7 @@ from . import attack
 from .base import HeaderExtractor
 from .config import config_list
 from .models import mk_finding
-from .pe import certificate_range
+from .pe import certificate_range, section_spans
 from . import icon
 
 #: Families whose magic number is too weak to name a file on. The signature
@@ -104,6 +104,11 @@ class FileTypeExtractor(HeaderExtractor):
             found = certificate_range(header, size)
             if found:
                 ctx["certificate_range"] = found
+            # Where each section's bytes are, for the entropy pass to say
+            # whether a hot window is in the program's own sections.
+            spans = section_spans(header, size)
+            if spans is not None:
+                ctx["pe_sections"] = spans
         return {
             "magic_label": label,
             "family": family,

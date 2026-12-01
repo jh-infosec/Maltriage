@@ -130,6 +130,45 @@ def certificate_range(header: bytes, size: int) -> tuple[int, int] | None:
 
 
 
+def section_spans(header: bytes, size: int) -> list[tuple[str, int, int]] | None:
+    """Each section's name and raw data range, from the header alone.
+
+    For the entropy pass, which runs in the stream phase and cannot ask
+    pefile: whether a hot window lies in the program's own sections, and in
+    which. Names are lowercased, NUL padding dropped, and ranges clipped to
+    the file; an empty range is left out. `None` when this is not a PE or
+    the section table was cut off by the header read, so a caller can tell
+    "no sections" from "could not say".
+
+    The table is the sample's, and nothing here trusts it for more than it
+    states: a section that claims the overlay as its raw data has made the
+    overlay part of the mapped image, which is what the loader would do too.
+    """
+    try:
+        if header[:2] != b"MZ":
+            return None
+        pe_at = int.from_bytes(header[0x3C:0x40], "little")
+        if not pe_at or header[pe_at:pe_at + 4] != b"PE\x00\x00":
+            return None
+        section_count = int.from_bytes(header[pe_at + 6:pe_at + 8], "little")
+        optional_size = int.from_bytes(header[pe_at + 20:pe_at + 22], "little")
+        sections_at = pe_at + 24 + optional_size
+        out = []
+        for index in range(section_count):
+            record = header[sections_at + index * 40:sections_at + index * 40 + 40]
+            if len(record) < 40:
+                return None
+            name = record[:8].split(b"\x00", 1)[0].decode("latin-1").lower()
+            raw_size = int.from_bytes(record[16:20], "little")
+            raw_pointer = int.from_bytes(record[20:24], "little")
+            start, end = min(raw_pointer, size), min(raw_pointer + raw_size, size)
+            if end > start:
+                out.append((name, start, end))
+        return out
+    except (IndexError, ValueError):
+        return None
+
+
 try:  # optional, and staying that way: see architecture.md, "Dependencies"
     import pefile as _pefile
 

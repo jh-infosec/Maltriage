@@ -525,6 +525,10 @@ over precision. A legitimate compressed installer will trip
 deflate-compressed data inside a low-entropy container. This is intended:
 triage decides what deserves a human, not what is malicious.
 
+In a program, since v0.7.14, where the hot window is decides: inside the
+standard sections, where compilers put constant data, it is `low`; in the
+overlay, the headers or a section no toolchain names, `medium`.
+
 ### Entropy is not reported below roughly 128 bytes
 
 A sample that short has too few observations to say anything about 256
