@@ -415,7 +415,7 @@ precision and recall, so it comes before the classifier rather than after.
 - [ ] Precision and recall, which need a labelled malicious corpus
 - [ ] False negatives introduced by known-good filtering (needs a corpus)
 - [x] Report diff between two runs *(v0.7.0)*
-- [ ] A Program Files corpus, for the findings System32 cannot exercise
+- [x] A Program Files corpus, for the findings System32 cannot exercise *(v0.7.7 to v0.7.15: 47.1% held to 3.4%)*
 - [x] YARA measured on Windows, in a 3.13 virtual environment *(v0.5.12)*
 - [x] A corpus of ordinary documents *(v0.5.7, v0.5.8)*
 - [x] A corpus manifest, so a sample set cannot shrink quietly *(v0.5.9; counts copies since v0.5.17)*
@@ -426,6 +426,7 @@ precision and recall, so it comes before the classifier rather than after.
 - [ ] UDF-only images, and VHD/VHDX (recognised since v0.7.5, not opened: they need UDF and NTFS readers)
 - [x] Objects embedded in RTF *(v0.7.9)*
 - [x] Files embedded in OneNote sections *(v0.7.11)*
+- [x] Compiled HTML Help opened, with an LZX decoder *(v0.7.16)*
 
 **Two severity decisions are now waiting on this release rather than on an
 argument.** `entropy_hotspot` is the largest lever ever measured here:

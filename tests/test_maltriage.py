@@ -12477,3 +12477,370 @@ def test_a_google_api_key_is_low_and_other_vendor_keys_stay_medium():
     assert secrets_module.severity_of("google_api_key", secrets_module.KNOWN) == "low"
     assert secrets_module.severity_of("aws_access_key_id", secrets_module.KNOWN) == "medium"
     assert secrets_module.severity_of("github_token", secrets_module.KNOWN) == "medium"
+
+
+# v0.7.16: Compiled HTML Help. Every help file here is built from harmless
+# bytes: the "shortcut" runs `cmd.exe /c echo control`, the program is
+# `build_pe()`, and nothing is opened by anything.
+
+import shutil
+import subprocess
+
+from maltriage import chm as chm_module
+from maltriage import lzx as lzx_module
+from maltriage.fixtures import build_chm, lzx_stored
+
+_HHCTRL = ('<OBJECT id=x classid="clsid:adb880a6-d8ff-11cf-9377-00aa003b7a11" width=1 height=1>'
+           '<PARAM name="Command" value="{command}"><PARAM name="Button" value="Bitmap::shortcut">'
+           '<PARAM name="Item1" value=",{program},/c echo control"><PARAM name="Item2" value="273,1,1">'
+           '</OBJECT>')
+
+
+def _page(text="Hello.", script=False, control=None):
+    body = "<html><body><p>" + text + "</p>"
+    if control:
+        body += _HHCTRL.format(command=control[0], program=control[1])
+    if script:
+        body += "<script>document.title = 'help';</script>"
+    return (body + "</body></html>").encode()
+
+
+def _chm_keys(report):
+    return {f["key"]: f for f in report.findings if f["key"].startswith("chm_")}
+
+
+def _help(*files, **options):
+    return build_chm([("/index.html", _page("Contents."))] + list(files), **options)
+
+
+def test_a_help_file_is_opened_and_its_pages_are_members(write):
+    report = analyse(write("a.chm", _help(("/topics/b.htm", _page("Topic.")))))
+    assert report.data["filetype"]["family"] == "chm"
+    assert sorted(c.filename for c in report.children) == ["b.htm", "index.html"]
+    assert report.data["archive"]["chm"]["pages"] == 2
+    assert not _chm_keys(report) and not at_gate(report, "medium")
+
+
+@pytest.mark.parametrize("compressed", [True, False])
+def test_both_sections_are_read(compressed):
+    blob = bytes(range(256)) * 300 + b"tail"
+    problems = []
+    found = chm_module.members(_help(("/data.bin", blob), compressed=compressed), 1 << 24, problems)
+    assert {m.name: m.data for m in found}["data.bin"] == blob and problems == []
+
+
+@pytest.mark.parametrize("reset_frames", [1, 2, 4])
+def test_the_compressed_section_is_read_across_resets(reset_frames):
+    blob = random.Random(4).randbytes(5 * 32768 + 1234)
+    found = chm_module.members(_help(("/big.bin", blob), reset_frames=reset_frames), 1 << 24, [])
+    assert {m.name: m.data for m in found}["big.bin"] == blob
+
+
+def test_an_html_help_control_told_to_run_a_program_is_at_the_gate(write):
+    report = analyse(write("a.chm", _help(("/run.htm", _page(control=("ShortCut", "cmd.exe"))))))
+    finding = _chm_keys(report)["chm_shortcut_command"]
+    assert finding["severity"] == "medium" and "cmd.exe" in finding["detail"]
+
+
+def test_a_program_the_reader_does_not_know_is_not_named(write):
+    report = analyse(write("a.chm", _help(("/run.htm", _page(control=("ShortCut", "C:\\x\\tool.exe"))))))
+    finding = _chm_keys(report)["chm_shortcut_command"]
+    assert "tool.exe" not in finding["detail"] and finding["severity"] == "medium"
+
+
+@pytest.mark.parametrize("command", ["WinHelp", "Close", "Related Topics"])
+def test_a_control_doing_anything_else_is_not_a_command(write, command):
+    report = analyse(write("a.chm", _help(("/run.htm", _page(control=(command, "cmd.exe"))))))
+    assert "chm_shortcut_command" not in _chm_keys(report)
+
+
+def test_a_program_inside_a_help_file_is_at_the_gate(write):
+    report = analyse(write("a.chm", _help(("/setup.exe", build_pe()))))
+    assert _chm_keys(report)["chm_embedded_program"]["severity"] == "medium"
+    assert any(c.data["filetype"]["family"] == "pe" for c in report.children)
+
+
+def test_a_scripted_page_is_low_and_left_to_the_page(write):
+    report = analyse(write("a.chm", _help(("/s.htm", _page(script=True)))))
+    keys = _chm_keys(report)
+    assert set(keys) == {"chm_scripted_page"} and keys["chm_scripted_page"]["severity"] == "low"
+
+
+def test_internal_files_are_not_members():
+    found = chm_module.members(_help(("/#SYSTEM", b"x" * 10), ("/$OBJINST", b"y" * 10)), 1 << 24, [])
+    assert [m.name for m in found] == ["index.html"]
+
+
+def test_decompression_stops_at_the_limit():
+    blob = random.Random(5).randbytes(4 * 32768)
+    problems = []
+    found = chm_module.members(_help(("/big.bin", blob)), 65536, problems)
+    assert any("decompressed the first 65536" in p for p in problems)
+    assert len(b"".join(m.data for m in found)) <= 65536
+
+
+def _stored(blocks, intel=None):
+    """An LZX stream of uncompressed blocks of the given contents, no resets."""
+    out = bytearray()
+    for index, block in enumerate(blocks):
+        bits, count = 0, 0
+        if index == 0:
+            if intel is None:
+                bits, count = 0, 1
+            else:
+                bits, count = (1 << 32) | intel, 33
+        bits = (bits << 27) | (3 << 24) | len(block)
+        count += 27
+        pad = (-count) % 16 or 16
+        bits <<= pad
+        count += pad
+        for shift in range(count - 16, -1, -16):
+            out += ((bits >> shift) & 0xFFFF).to_bytes(2, "little")
+        out += struct.pack("<III", 1, 1, 1) + block + (b"\x00" if len(block) & 1 else b"")
+    return bytes(out)
+
+
+def test_an_odd_uncompressed_block_is_padded_before_the_next():
+    blocks = [b"abcde", b"f" * 32763]
+    out, problems = lzx_module.decompress(_stored(blocks), 32768, 16, 0, 1 << 20)
+    assert out == b"".join(blocks) and problems == []
+
+
+def test_calls_are_translated_back_when_the_stream_says_so():
+    """The encoder turned each call's relative target into an absolute one;
+    reading undoes it inside the translation size and leaves the rest."""
+    def call(value):
+        return b"\xe8" + value.to_bytes(4, "little", signed=True)
+
+    frame = b"\x90" * 10 + call(100) + call(-5) + call(5000) + b"\x90" * 20
+    out, _ = lzx_module.decompress(_stored([frame]), len(frame), 16, 0, 1 << 20)
+    assert out == frame
+    back, _ = lzx_module.decompress(_stored([frame], intel=1000), len(frame), 16, 0, 1 << 20)
+    assert int.from_bytes(back[11:15], "little", signed=True) == 100 - 10
+    assert int.from_bytes(back[16:20], "little", signed=True) == -5 + 1000
+    assert int.from_bytes(back[21:25], "little", signed=True) == 5000
+
+
+class _LzxWriter:
+    """A small LZX encoder for the tests: flat main and length trees (every
+    main symbol nine bits, every length eight), an aligned tree that is not
+    flat (so its codes are not the bits they stand for), and tokens chosen
+    by the test. It writes what the format allows, not what a compressor would
+    choose, so each path of the decoder can be reached on purpose."""
+
+    MAIN = 256 + 32 * 8           # a 64 KiB window: 32 position slots
+    ALIGNED = [1, 2, 3, 4, 5, 6, 7, 7]
+    ALIGNED_CODES = [(0b0, 1), (0b10, 2), (0b110, 3), (0b1110, 4), (0b11110, 5),
+                     (0b111110, 6), (0b1111110, 7), (0b1111111, 7)]
+
+    def __init__(self):
+        self.words = bytearray()
+        self.acc = 0
+        self.count = 0
+        self.intel_done = False
+
+    def bits(self, value, n):
+        self.acc = (self.acc << n) | (value & ((1 << n) - 1))
+        self.count += n
+        while self.count >= 16:
+            self.count -= 16
+            self.words += ((self.acc >> self.count) & 0xFFFF).to_bytes(2, "little")
+        self.acc &= (1 << self.count) - 1
+
+    def _lengths(self, n, length):
+        for _ in range(20):
+            self.bits(5, 4)
+        for _ in range(n):
+            self.bits((0 - length) % 17, 5)
+
+    def header(self):
+        if not self.intel_done:
+            self.bits(0, 1)
+            self.intel_done = True
+
+    def block(self, tokens, aligned=False):
+        self.header()
+        size = sum(1 if isinstance(t, int) else t[0] for t in tokens)
+        self.bits(2 if aligned else 1, 3)
+        self.bits(size >> 8, 16)
+        self.bits(size & 0xFF, 8)
+        if aligned:
+            for length in self.ALIGNED:
+                self.bits(length, 3)
+        self._lengths(256, 9)
+        self._lengths(self.MAIN - 256, 9)
+        self._lengths(249, 8)
+        for token in tokens:
+            if isinstance(token, int):
+                self.bits(token, 9)
+                continue
+            length, slot, footer = token
+            header = min(length - 2, 7)
+            self.bits(256 + slot * 8 + header, 9)
+            if header == 7:
+                self.bits(length - 9, 8)
+            if slot < 3:
+                continue
+            extra = lzx_module._EXTRA[slot]
+            if aligned and extra >= 3:
+                self.bits(footer >> 3, extra - 3)
+                self.bits(*self.ALIGNED_CODES[footer & 7])
+            else:
+                self.bits(footer, extra)
+
+    def stored(self, data):
+        self.header()
+        self.bits(3, 3)
+        self.bits(len(data) >> 8, 16)
+        self.bits(len(data) & 0xFF, 8)
+        self.bits(0, (-self.count) % 16 or 16)
+        self.words += struct.pack("<III", 1, 1, 1) + data + (b"\x00" if len(data) & 1 else b"")
+
+    def done(self):
+        if self.count:
+            self.bits(0, 16 - self.count)
+        return bytes(self.words)
+
+
+def _lzx_match(offset):
+    """The slot and footer that encode a match `offset` bytes back."""
+    formatted = offset + 2
+    slot = max(s for s in range(3, 32) if lzx_module._BASE[s] <= formatted)
+    return slot, formatted - lzx_module._BASE[slot]
+
+
+@pytest.mark.parametrize("aligned", [False, True])
+def test_matches_decode_in_verbatim_and_aligned_blocks(aligned):
+    text = b"the quick brown fox jumps over the lazy dog. "
+    tokens = list(text)
+    tokens.append((len(text), *_lzx_match(len(text))))              # repeat the sentence
+    tokens.append((20, *_lzx_match(13)))                            # an overlapping copy
+    tokens.append((5, 0, 0))                                    # repeat offset R0
+    tokens.append((257, *_lzx_match(len(text) * 2 + 20)))           # the longest match
+    writer = _LzxWriter()
+    writer.block(tokens, aligned=aligned)
+    stream = writer.done()
+    expected = bytearray(text)
+    for length, offset in ((len(text), len(text)), (20, 13), (5, 13), (257, len(text) * 2 + 20)):
+        for _ in range(length):
+            expected.append(expected[-offset])
+    out, problems = lzx_module.decompress(stream, len(expected), 16, 0, 1 << 20)
+    assert problems == [] and out == bytes(expected)
+
+
+def test_a_stored_block_after_a_compressed_one_starting_on_a_word_boundary():
+    """The format reads one to sixteen bits of padding before stored data,
+    never none: when the header ends exactly on a word, a whole word is
+    padding. Literal counts are chosen until the header lands there."""
+    for literals in range(1, 40):
+        writer = _LzxWriter()
+        writer.block([ord("a")] * literals)
+        if (writer.count + 27) % 16 == 0:
+            break
+    assert (writer.count + 27) % 16 == 0
+    writer.stored(b"STORED")
+    stream = writer.done()
+    out, problems = lzx_module.decompress(stream, literals + 6, 16, 0, 1 << 20)
+    assert problems == [] and out == b"a" * literals + b"STORED"
+
+
+@pytest.mark.parametrize("bits", [14, 22])
+def test_a_window_lzx_does_not_have_is_refused(bits):
+    with pytest.raises(lzx_module.LzxError):
+        lzx_module.decompress(b"", 10, bits, 0, 100)
+
+
+def test_a_stream_that_ends_early_says_so():
+    stream = _stored([b"x" * 1000])[:200]
+    out, problems = lzx_module.decompress(stream, 1000, 16, 0, 1 << 20)
+    assert problems and len(out) < 1000
+
+
+def test_every_truncation_and_mutation_of_a_help_file_is_read_without_raising():
+    whole = _help(("/a.htm", _page(script=True, control=("ShortCut", "cmd.exe"))),
+                  ("/b.bin", random.Random(6).randbytes(40000)))
+    rng = random.Random(7)
+    started = time.perf_counter()
+    for end in range(0, len(whole), 911):
+        try:
+            chm_module.members(whole[:end], 1 << 20, [])
+        except chm_module.ChmError:
+            pass
+    for _ in range(600):
+        data = bytearray(whole)
+        for _ in range(rng.randint(1, 8)):
+            data[rng.randrange(len(data))] = rng.randrange(256)
+        try:
+            for member in chm_module.members(bytes(data), 1 << 20, []):
+                chm_module.shortcut_commands(member.data)
+        except chm_module.ChmError:
+            pass
+    assert time.perf_counter() - started < 60
+
+
+def test_random_bytes_as_lzx_stop_with_a_reason_and_in_bounded_time():
+    rng = random.Random(8)
+    started = time.perf_counter()
+    for _ in range(300):
+        out, problems = lzx_module.decompress(rng.randbytes(rng.randrange(1, 4000)), 65536,
+                                              16, 2, 1 << 20)
+        assert len(out) <= 65536
+    assert time.perf_counter() - started < 60
+
+
+def test_a_directory_entry_that_runs_off_its_chunk_is_said():
+    data = bytearray(_help())
+    at = data.index(b"PMGL")
+    struct.pack_into("<I", data, at + 4, 0)          # no free space: entries run to the end
+    problems = []
+    chm_module.directory(bytes(data), problems)
+    assert problems
+
+
+def test_not_a_help_file_is_refused():
+    with pytest.raises(chm_module.ChmError):
+        chm_module.members(b"ITSF" + b"\x00" * 200, 1 << 20, [])
+
+
+@pytest.mark.skipif(not (shutil.which("chmcmd") and shutil.which("extract_chmLib")),
+                    reason="needs chmcmd (Free Pascal) and chmlib's extract_chmLib")
+def test_the_reader_agrees_with_chmlib_on_files_chmcmd_compiles(tmp_path):
+    """chmcmd compresses with LZX verbatim blocks; chmlib is an independent
+    decoder. Every file, byte for byte."""
+    project = tmp_path / "p"
+    project.mkdir()
+    rng = random.Random(9)
+    words = ["alpha", "beta", "gamma", "help", "topic", "index", "page", "file"]
+    contents = {
+        "index.html": _page(" ".join(rng.choice(words) for _ in range(60000))),
+        "run.htm": _page(control=("ShortCut", "cmd.exe")),
+        "noise.bin": rng.randbytes(70000),
+        "a.js": b"var x = 1;\n" * 3000,
+    }
+    for name, blob in contents.items():
+        (project / name).write_bytes(blob)
+    (project / "t.hhp").write_text("[OPTIONS]\nCompiled file=t.chm\nDefault topic=index.html\n\n"
+                                   "[FILES]\n" + "\n".join(contents) + "\n",
+                                   encoding="utf-8")
+    subprocess.run(["chmcmd", "t.hhp"], cwd=project, capture_output=True, check=True)
+    reference = tmp_path / "ref"
+    reference.mkdir()
+    subprocess.run(["extract_chmLib", str(project / "t.chm"), str(reference)], capture_output=True)
+    problems = []
+    found = {m.name: m.data for m in chm_module.members((project / "t.chm").read_bytes(), 1 << 26,
+                                                         problems)}
+    assert problems == []
+    for name, blob in contents.items():
+        assert found[name] == blob == (reference / name).read_bytes(), name
+
+
+@pytest.mark.skipif(not shutil.which("extract_chmLib"), reason="needs chmlib's extract_chmLib")
+def test_chmlib_reads_the_fixture_as_the_reader_does(tmp_path):
+    """The fixture writer is checked against an independent reader too."""
+    blob = random.Random(10).randbytes(3 * 32768 + 77)
+    path = tmp_path / "f.chm"
+    path.write_bytes(_help(("/big.bin", blob)))
+    reference = tmp_path / "ref"
+    reference.mkdir()
+    subprocess.run(["extract_chmLib", str(path), str(reference)], capture_output=True)
+    assert (reference / "big.bin").read_bytes() == blob

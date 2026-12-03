@@ -202,6 +202,8 @@ plus the names everything imports:
 | `icon.py` | 49 | the frames a Windows icon declares, checked against the file before its weak magic counts |
 | `rtf.py` | 361 | objects embedded in RTF: the hex read through what Word skips, the OLE1 header, Packager's file |
 | `onenote.py` | 240 | files embedded in a OneNote section: each data store object, and the extension its declaration gives it |
+| `chm.py` | 214 | Compiled HTML Help: the ITSF directory, both content sections, and HTML Help controls told to run a program |
+| `lzx.py` | 357 | an LZX decoder for the compressed section of a help file, checked against chmlib |
 | `disk.py` | 399 | ISO 9660 and FAT images: the directory trees, the hidden flags, and a reader that cannot leave a member's extents |
 | `ole.py` | 553 | OLE2 compound file structure: the chain walker, the directory tree, and stream reads |
 | `msdoc.py` | 209 | Word 97-2003 text through the piece table, and the fields in it |

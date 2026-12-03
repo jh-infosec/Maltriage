@@ -1,5 +1,75 @@
 # Changelog
 
+## Version 0.7.16 - help files, opened
+
+### Why
+
+A `.chm` has been recognised since v0.7.7 and never opened. Windows opens
+one with hh.exe, which renders its pages with the browser engine and lets
+them script ActiveX, and it has been a delivery format for as long as it
+has existed (ATT&CK T1218.001): a page of VBScript, or an HTML Help control
+told to open a "shortcut" that is `cmd.exe` with arguments, which needs no
+script at all.
+
+### What is read
+
+`chm.py` reads the ITSF header, the ITSP directory and its PMGL chunks
+(index chunks are skipped, the listing chunks hold every name), and both
+content sections. Section 0 is stored as is. Section 1, where a compiler
+puts the pages, is one LZX stream, so this release brings `lzx.py`: an LZX
+decoder for that stream, following the format as libmspack implements it,
+with 32 KiB frames, the reset interval from the help file's control data,
+verbatim, aligned and uncompressed blocks, repeat offsets, and the x86 call
+translation.
+
+Everything in it is hostile input: every Huffman table is checked before
+use, a match may not reach before the start of the output, a block may not
+run across a reset point, and the output stops at
+`chm_max_decompressed_bytes`. A stream that goes wrong part way returns what
+was decoded before it did, with the reason.
+
+### Checked against chmlib
+
+chmlib is an independent decoder, and three sources were read by both:
+
+- help files compiled by Free Pascal's `chmcmd`, which writes verbatim
+  blocks: every file identical;
+- the help file WinRAR ships, 276 files with a directory index chunk and
+  an aligned block: every file identical;
+- the test suite's own fixture writer, which stores frames as uncompressed
+  blocks: every file identical.
+
+Two tests repeat the first and third on any machine with `chmcmd` and
+`extract_chmLib` installed, and skip elsewhere. A small encoder in the
+tests reaches the paths real files rarely do: aligned offsets through a
+tree that is not flat, a stored block whose header ends on a word
+boundary, an odd stored block's padding, repeat offsets, the longest
+match, and call translation both ways.
+
+### Members and findings
+
+Every user file is staged under the archive budget and analysed as a child
+under its own name: pages go to the script reader, images and programs to
+theirs. Internal files (`::DataSpace/...`, `/#SYSTEM`, `/$OBJINST`) are not.
+`chm` joins `member_analysed_families`, so a hot window at the container is
+a member's.
+
+| key | severity | what it says |
+|---|---|---|
+| `chm_shortcut_command` | medium | an HTML Help control (`adb880a6-...`) whose `Command` is `ShortCut`, naming the program only if it is a known interpreter |
+| `chm_embedded_program` | medium | a program inside the help file |
+| `chm_scripted_page` | low | pages carrying script; what the script does is each page's own analysis |
+
+On the WinRAR help file: 276 members, no container finding, nothing at the
+gate.
+
+### Tests
+
+1,226 pass. Mutation testing: 23 mutants of the decoder, the reader and
+the findings, all killed. Four survived the first round (the aligned path,
+the stored-block padding word, and both halves of the call translation),
+and the tests above were written to kill them.
+
 ## Version 0.7.15 - two shapes that run nothing
 
 ### What was measured
