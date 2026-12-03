@@ -1143,6 +1143,112 @@ def build_onenote(files: list[tuple[str, bytes]], stp_format: int = 0, cb_format
     return body + b"\0" * (stores_at - len(body)) + stores
 
 
+def _chm_encint(value: int) -> bytes:
+    """A CHM variable-length integer: seven bits a byte, high bit continues."""
+    out = [value & 0x7F]
+    value >>= 7
+    while value:
+        out.append(0x80 | (value & 0x7F))
+        value >>= 7
+    return bytes(reversed(out))
+
+
+def lzx_stored(data: bytes, reset_frames: int = 2) -> tuple[bytes, list[int]]:
+    """`data` as an LZX stream of uncompressed blocks, one per 32 KiB frame,
+    and the compressed offset of each frame for a CHM reset table.
+
+    No compression: a block of type 3 is the format's own way of carrying
+    bytes as they are, and every decoder must read it. The fixture compiler
+    `chmcmd` and real help files cover the compressed block types.
+    """
+    out = bytearray()
+    offsets = []
+    frames = max(1, (len(data) + 32767) // 32768)
+    # The last frame is written whole, padded with zeros, as Microsoft's
+    # compiler writes it: chmlib asks for a full frame every time, and the
+    # reset table's length says where the real data stops.
+    data = data + b"\x00" * (frames * 32768 - len(data))
+    for frame in range(frames):
+        offsets.append(len(out))
+        chunk = data[frame * 32768:(frame + 1) * 32768]
+        bits, count = 0, 0
+        if frame % reset_frames == 0:
+            bits, count = 0, 1                      # no x86 translation
+        bits = (bits << 3) | 3                      # an uncompressed block
+        bits = (bits << 24) | len(chunk)
+        count += 27
+        # One to sixteen bits of padding to the word boundary, never none.
+        pad = (-count) % 16 or 16
+        bits <<= pad
+        count += pad
+        for shift in range(count - 16, -1, -16):
+            out += ((bits >> shift) & 0xFFFF).to_bytes(2, "little")
+        out += struct.pack("<III", 1, 1, 1)
+        out += chunk
+        if len(chunk) & 1:
+            out += b"\x00"
+    return bytes(out), offsets
+
+
+def build_chm(files: list[tuple[str, bytes]], compressed: bool = True,
+              reset_frames: int = 2) -> bytes:
+    """A Compiled HTML Help file (ITSF version 3) holding `files`, as
+    (name, data) with names like "/index.html".
+
+    `compressed` puts the files in the MSCompressed section as LZX stored
+    blocks, with its control data and reset table; otherwise they are in the
+    uncompressed section 0.
+    """
+    section0 = bytearray()
+    entries: list[tuple[str, int, int, int]] = [("/", 0, 0, 0)]
+
+    def put0(name: str, blob: bytes) -> None:
+        entries.append((name, 0, len(section0), len(blob)))
+        section0.extend(blob)
+
+    if compressed:
+        stream = b"".join(blob for _, blob in files)
+        position = 0
+        for name, blob in files:
+            entries.append((name, 1, position, len(blob)))
+            position += len(blob)
+        packed, offsets = lzx_stored(stream, reset_frames)
+        put0("::DataSpace/Storage/MSCompressed/Content", packed)
+        put0("::DataSpace/Storage/MSCompressed/ControlData",
+             struct.pack("<I4s5I", 6, b"LZXC", 2, reset_frames, 2, 1, 0))
+        table = (struct.pack("<IIIIQQQ", 2, len(offsets), 8, 0x28, len(stream), len(packed),
+                             32768) + b"".join(struct.pack("<Q", o) for o in offsets))
+        put0("::DataSpace/Storage/MSCompressed/Transform/"
+             "{7FC28940-9D31-11D0-9B27-00A0C91E9C7C}/InstanceData/ResetTable", table)
+    else:
+        for name, blob in files:
+            put0(name, blob)
+
+    chunk_size = 4096
+    records = b"".join(_chm_encint(len(name.encode())) + name.encode() + _chm_encint(section)
+                       + _chm_encint(offset) + _chm_encint(length)
+                       for name, section, offset, length in sorted(entries, key=lambda e: e[0].lower()))
+    if len(records) > chunk_size - 0x14 - 2:
+        raise ValueError("the fixture writes one directory chunk")
+    free = chunk_size - 0x14 - len(records)
+    chunk = (b"PMGL" + struct.pack("<IIii", free, 0, -1, -1) + records
+             + b"\x00" * (free - 2) + struct.pack("<H", len(entries)))
+    itsp = (b"ITSP" + struct.pack("<IIIIIIiIIiII", 1, 0x54, 10, chunk_size, 2, 1, -1, 0, 0, -1,
+                                  1, 0x409)
+            + uuid.UUID("5D02926A-212E-11D0-9DF9-00A0C922E6EC").bytes_le
+            + struct.pack("<Iiii", 0x54, -1, -1, -1))
+    directory = itsp + chunk
+    dir_offset = 0x60 + 0x18
+    content_offset = dir_offset + len(directory)
+    total = content_offset + len(section0)
+    header = (b"ITSF" + struct.pack("<IIIII", 3, 0x60, 1, 0, 0x409)
+              + uuid.UUID("7C01FD10-7BAA-11D0-9E0C-00A0C922E6EC").bytes_le
+              + uuid.UUID("7C01FD11-7BAA-11D0-9E0C-00A0C922E6EC").bytes_le
+              + struct.pack("<QQQQQ", 0x60, 0x18, dir_offset, len(directory), content_offset))
+    header_section = struct.pack("<IIQII", 0x01FE, 0, total, 0, 0)
+    return header + header_section + directory + bytes(section0)
+
+
 # Sample files
 #
 # Every fixture is synthetic. The whole test suite runs without a single

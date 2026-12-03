@@ -73,7 +73,7 @@ DEFAULT_CONFIG = {
         [82, "4641543332", "FAT32 disk image", "fat"],
         # Compiled HTML help: `ITSF` and version 3. LZX-compressed content in
         # a plain directory, and a delivery format of its own (hh.exe runs
-        # the scripts in it). Identified, not yet opened.
+        # the scripts in it). Opened since v0.7.16, by `chm.py`.
         [0, "4954534603000000", "Compiled HTML help", "chm"],
         # An icon. Four bytes of magic, so `filetype.VALIDATORS` checks the
         # directory against the file before this counts. Last, so it can
@@ -107,7 +107,7 @@ DEFAULT_CONFIG = {
     # analysed as children. A hot window in one is a member's, and is that
     # member's finding; at the container it is `low`. Added in v0.7.5 with
     # disk images, whose members are usually compressed installers.
-    "member_analysed_families": ["tar", "iso", "fat", "onenote"],
+    "member_analysed_families": ["tar", "iso", "fat", "onenote", "chm"],
     # Extensions whose name promises the file may carry macros. The point of
     # the list is the disagreement: a `.docx` holding a compiled VBA project
     # is a document whose name says it cannot run code and whose content says
@@ -362,6 +362,11 @@ DEFAULT_CONFIG = {
     "rtf_max_object_bytes": 67108864,
     # A OneNote section is read whole to find its embedded files, up to this.
     "onenote_max_bytes": 268435456,
+    # A help file is read whole up to the first, and its compressed section
+    # decompressed up to the second. Help files are megabytes; the LZX
+    # decoder is pure Python, and this is what bounds its time.
+    "chm_max_bytes": 67108864,
+    "chm_max_decompressed_bytes": 67108864,
     "archive_max_member_bytes": 67108864,
 
     # Wall-clock seconds for the recursion. The known gap `architecture.md`
@@ -665,6 +670,8 @@ def validate_config(config):
     check_int("rtf_max_bytes")
     check_int("rtf_max_object_bytes")
     check_int("onenote_max_bytes")
+    check_int("chm_max_bytes")
+    check_int("chm_max_decompressed_bytes")
 
     check_int("header_bytes")
     check_int("read_chunk_bytes")

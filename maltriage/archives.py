@@ -54,13 +54,13 @@ from typing import Any
 from .base import RandomAccessExtractor
 from .config import config_bool, config_int, config_list
 from .models import mk_finding
-from . import disk, onenote, rtf, xlm
+from . import chm, disk, onenote, rtf, xlm
 
 #: Families this extractor will open. RAR and 7z are recognised by the
 #: signature table and deliberately not opened: both need a third-party
 #: decompressor, and an optional dependency that unpacks hostile input is a
 #: larger decision than an optional dependency that parses it.
-ARCHIVE_FAMILIES = ("zip", "gzip", "tar", "iso", "fat", "rtf", "onenote")
+ARCHIVE_FAMILIES = ("zip", "gzip", "tar", "iso", "fat", "rtf", "onenote", "chm")
 
 #: Recognised, not opened. Reported so the absence of member analysis has a
 #: reason attached rather than looking like an archive with nothing in it.
@@ -374,6 +374,8 @@ class ArchiveExtractor(RandomAccessExtractor):
                 self._rtf(path, Path(staging) if staging else None, budget, data, config)
             elif family == "onenote":
                 self._onenote(path, Path(staging) if staging else None, budget, data, config)
+            elif family == "chm":
+                self._chm(path, Path(staging) if staging else None, budget, data, config)
             elif family in disk.READERS:
                 self._disk(path, family, Path(staging) if staging else None, budget, data)
             else:
@@ -637,6 +639,44 @@ class ArchiveExtractor(RandomAccessExtractor):
             if data["truncated"]:
                 return
 
+    def _chm(self, path: Path, staging: Path | None, budget: Budget,
+             data: dict[str, Any], config: dict[str, Any]) -> None:
+        """The files in a Compiled HTML Help file, each staged as a member.
+
+        `chm.py` reads the directory and decompresses the LZX section; each
+        page, script and image is then analysed as a child under its own
+        name. The two shapes only the container sees, an HTML Help control
+        told to run a program and a program carried inside, are counted
+        here for `_chm_findings`.
+        """
+        cap = config_int(config, "chm_max_bytes", 67108864)
+        with path.open("rb") as handle:
+            body = handle.read(cap + 1)
+        if len(body) > cap:
+            data["parse_errors"].append(f"chm: read the first {cap} bytes of a longer help file")
+            body = body[:cap]
+        found = chm.members(body, config_int(config, "chm_max_decompressed_bytes", 67108864),
+                            data["parse_errors"])
+        pages = [m for m in found if m.name.lower().endswith((".htm", ".html", ".xhtml"))]
+        commands = [program for m in pages for program in chm.shortcut_commands(m.data)]
+        data["chm"] = {
+            "files": len(found),
+            "pages": len(pages),
+            "scripted_pages": sum(1 for m in pages if _SCRIPT_TAG.search(m.data[:4 << 20])),
+            "shortcut_commands": commands,
+            "programs": sum(1 for m in found if m.data[:2] == b"MZ"),
+        }
+        for member in found:
+            if budget.out_of_time() or not budget.take_listing():
+                data["truncated"] = True
+                return
+            data["member_count"] += 1
+            entry = {"name": _display(member.name), "declared_size": len(member.data),
+                     "compressed_size": None, "encrypted": False}
+            self._stage(io.BytesIO(member.data), member.name, entry, staging, budget, data)
+            if data["truncated"]:
+                return
+
     def _stage(self, handle, raw_name: str, entry: dict[str, Any],
                staging: Path | None, budget: Budget, data: dict[str, Any]) -> None:
         if not budget.take_entry():
@@ -813,6 +853,7 @@ class ArchiveExtractor(RandomAccessExtractor):
         out.extend(_disk_findings(self.name, data))
         out.extend(_rtf_findings(self.name, data))
         out.extend(_onenote_findings(self.name, data))
+        out.extend(_chm_findings(self.name, data))
 
         ratio = _expansion_ratio(data)
         floor = config_int(config, "archive_ratio_floor_bytes", 1048576)
@@ -967,6 +1008,47 @@ def _onenote_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, An
             extractor, "onenote_embedded_file",
             f"{len(rest)} embedded file(s) ({', '.join(kinds[:6])})", "low",
             evidence=[{"name": "count", "value": len(rest)}]))
+    return out
+
+
+_SCRIPT_TAG = re.compile(rb"(?i)<script\b")
+
+
+def _chm_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, Any]]:
+    """What a help file's pages ask hh.exe to do, and what it carries.
+
+    hh.exe renders pages with the browser engine and lets them script, so a
+    scripted page is ordinary in a help file and `low`; the child analysis
+    of the page says what the script does. Two shapes have no use in a help
+    file and are at the gate: an HTML Help control told to run a shortcut,
+    which starts the program its first item names with no script at all
+    (T1218.001), and a program carried inside the help file.
+    """
+    if data.get("format") != "chm":
+        return []
+    info = data.get("chm") or {}
+    out = []
+    commands = info.get("shortcut_commands") or []
+    if commands:
+        named = sorted({c for c in commands if c != "a program"})
+        out.append(mk_finding(
+            extractor, "chm_shortcut_command",
+            f"{len(commands)} HTML Help control(s) told to run a program"
+            + (f" ({', '.join(named[:4])})" if named else "")
+            + ", which hh.exe does when the page opens or is clicked", "medium",
+            evidence=[{"name": "count", "value": len(commands)}]))
+    if info.get("programs"):
+        out.append(mk_finding(
+            extractor, "chm_embedded_program",
+            f"{info['programs']} program(s) inside the help file, which a page can "
+            "reach and a help file has no use for", "medium",
+            evidence=[{"name": "count", "value": info["programs"]}]))
+    if info.get("scripted_pages"):
+        out.append(mk_finding(
+            extractor, "chm_scripted_page",
+            f"{info['scripted_pages']} of {info.get('pages', 0)} page(s) carry script, "
+            "which hh.exe runs; each page's own analysis says what it does", "low",
+            evidence=[{"name": "count", "value": info["scripted_pages"]}]))
     return out
 
 
