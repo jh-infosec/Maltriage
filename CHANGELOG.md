@@ -1,5 +1,65 @@
 # Changelog
 
+## Version 0.7.17 - an image's data is the image's
+
+### What the help files showed
+
+The first run over ordinary help files (94 `.chm` files under Program
+Files and `C:\Windows\Help`) held 40.4% at the gate, every one by
+`entropy_hotspot` and nothing else. A drill named the members: 406 GIFs and
+4 JPEGs, almost all a few kilobytes, "1 of 4 windows" hot in a file whose
+whole entropy was 0.6 to 0.9 of random. That is what a small image is: a
+quiet header and palette, then a few hundred bytes of LZW or Huffman-coded
+pixels. The finding said "possible embedded packed or encrypted payload"
+about the picture itself.
+
+The help file reader was not involved: those members would have said the
+same as loose files, and the all-files Program Files run in v0.7.10 had
+217 PNGs, 51 JPEGs and 6 GIFs among the files `entropy_hotspot` could reach.
+
+### Where an image ends
+
+`images.py` walks each format to its end by its own structure: a PNG's
+chunks to IEND (the first must be IHDR), a GIF's extension and image blocks
+and their sub-block chains to the trailer, a JPEG's segments and the
+entropy-coded data after each scan (stuffed bytes, restart markers and fill
+bytes skipped) to the end-of-image marker. The file type extractor
+publishes `(0, end)` as the region the format declares, exactly as v0.7.7
+did for an icon's frames, and the entropy pass already knows what to do
+with one:
+
+- every hot window inside it: `low`, "every one inside the image data the
+  file declares";
+- any hot window past it, which is data appended to a picture: `medium`, as
+  before.
+
+A structure that does not hold (a truncated image, an unknown GIF block, a
+PNG whose first chunk is not IHDR) gives no region, and the image is scored
+exactly as before. So does one larger than `image_max_walk_bytes` (64 MiB).
+The walk reads the image once more in the header phase; images are small.
+
+The walkers agree with Pillow, where it is installed, on a PNG, a baseline
+and a progressive JPEG, and a still and an animated GIF, each with bytes
+appended after it.
+
+### Expected
+
+The 38 help files held should be released, and loose images in a
+directory should stop reaching the gate. Both to be confirmed by a run.
+
+### Not changed
+
+`archive_max_entries` (1,000) stopped the listing on 6 of the help files,
+which hold thousands of pages; those files say so ("came back short"). Of
+the 16 `.chm` files not identified, 14 were empty and 2 did not start
+with a help file's header at all.
+
+### Tests
+
+1,241 pass. Mutation testing: ten mutants, nine killed; the survivor lets
+the GIF walker skip a block it does not know, which then runs out its
+iteration limit and returns the same `None`.
+
 ## Version 0.7.16 - help files, opened
 
 ### Why

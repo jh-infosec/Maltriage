@@ -1249,6 +1249,64 @@ def build_chm(files: list[tuple[str, bytes]], compressed: bool = True,
     return header + header_section + directory + bytes(section0)
 
 
+def build_gif(pixels: bytes, palette: bytes = b"\x00" * 768, trailer: bool = True) -> bytes:
+    """A GIF89a whose one image's data sub-blocks hold `pixels` as given.
+
+    The bytes are not valid LZW: nothing here decodes them, and the
+    structure, which is what `images.py` walks, is exact.
+    """
+    out = bytearray(b"GIF89a" + struct.pack("<HH", 32, 32) + bytes([0xF7, 0, 0]) + palette)
+    out += b"\x2c" + struct.pack("<HHHH", 0, 0, 32, 32) + b"\x00" + b"\x08"
+    for at in range(0, len(pixels), 255):
+        chunk = pixels[at:at + 255]
+        out += bytes([len(chunk)]) + chunk
+    out += b"\x00"
+    if trailer:
+        out += b"\x3b"
+    return bytes(out)
+
+
+def build_png(idat: bytes, text: bytes = b"") -> bytes:
+    """A PNG with an IHDR, an optional tEXt of `text`, one IDAT holding
+    `idat` as given (not valid deflate), and IEND, each with its CRC."""
+    import zlib
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return (struct.pack(">I", len(body)) + kind + body
+                + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF))
+
+    out = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 32, 32, 8, 2, 0, 0, 0))
+    if text:
+        out += chunk(b"tEXt", b"Comment\x00" + text)
+    return out + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+
+def build_jpeg(scan: bytes, comment: bytes = b"", restart_every: int = 0) -> bytes:
+    """A baseline JPEG's marker structure around `scan` as its entropy-coded
+    data, with every 0xFF stuffed as the format requires and, if asked, a
+    restart marker every `restart_every` bytes. Not decodable as a picture."""
+    def segment(marker: int, body: bytes) -> bytes:
+        return bytes([0xFF, marker]) + struct.pack(">H", len(body) + 2) + body
+
+    coded = bytearray()
+    restarts = 0
+    for index, byte in enumerate(scan):
+        if restart_every and index and index % restart_every == 0:
+            coded += bytes([0xFF, 0xD0 + restarts % 8])
+            restarts += 1
+        coded.append(byte)
+        if byte == 0xFF:
+            coded.append(0x00)
+    out = b"\xff\xd8" + segment(0xE0, b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00")
+    if comment:
+        out += segment(0xFE, comment)
+    out += segment(0xDB, b"\x00" + bytes(range(1, 65)))
+    out += segment(0xC0, b"\x08" + struct.pack(">HH", 32, 32) + b"\x01\x01\x11\x00")
+    out += segment(0xC4, b"\x00" + b"\x01" + b"\x00" * 15 + b"\x00")
+    out += segment(0xDA, b"\x01\x01\x00\x00\x3f\x00")
+    return out + bytes(coded) + b"\xff\xd9"
+
+
 # Sample files
 #
 # Every fixture is synthetic. The whole test suite runs without a single
