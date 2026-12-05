@@ -72,6 +72,7 @@ class EntropyExtractor(StreamExtractor):
         # now, merged so a window spanning two adjacent frames still counts
         # as inside. A hot window outside all of them is counted apart.
         self._regions = _merged(ctx.get("format_regions") or [])
+        self._regions_kind = ctx.get("format_regions_kind") or "a region"
         self._hot_outside = 0
         self._scored = 0
         self._size = 0
@@ -218,6 +219,7 @@ class EntropyExtractor(StreamExtractor):
             #: Hot windows outside every region the format declares, or
             #: `None` when it declares none.
             "hot_outside_format_regions": self._hot_outside if self._regions else None,
+            "format_regions_kind": self._regions_kind if self._regions else None,
             #: Hot windows not wholly inside a PE's standard sections, or
             #: `None` when this is not a PE whose section table was read.
             "hot_outside_standard_sections": (
@@ -259,7 +261,8 @@ class EntropyExtractor(StreamExtractor):
                 f"{data['high_entropy_windows']} of {data['window_count']} window(s) at or "
                 f"above {window_ratio} of random, in an otherwise low-entropy file, "
                 + ("inside a container whose members are analysed on their own" if members
-                   else "every one inside an image frame the file declares" if framed
+                   else f"every one inside {data.get('format_regions_kind') or 'a region'} "
+                        "the file declares" if framed
                    else "every one inside the program's standard sections, where compilers "
                         "put constant data" if compiled and unusual == 0
                    else "in a program, held low by entropy_hotspot_pe_mode" if compiled

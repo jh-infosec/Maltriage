@@ -12844,3 +12844,116 @@ def test_chmlib_reads_the_fixture_as_the_reader_does(tmp_path):
     reference.mkdir()
     subprocess.run(["extract_chmLib", str(path), str(reference)], capture_output=True)
     assert (reference / "big.bin").read_bytes() == blob
+
+
+# v0.7.17: an image's own compressed data is the image's.
+
+from maltriage import images as images_module
+from maltriage.fixtures import build_gif, build_jpeg, build_png
+
+
+def _hot_image(family, payload=None):
+    """The shape that held 38 of 94 help files: a quiet header or palette,
+    a few hundred bytes of compressed image data, and nothing else."""
+    noise = random.Random(11).randbytes(700) if payload is None else payload
+    return {"gif": lambda: build_gif(noise),
+            "png": lambda: build_png(noise, text=b"\x00" * 800),
+            "jpeg": lambda: build_jpeg(noise, comment=b"\x00" * 800)}[family]()
+
+
+def _image_hotspot(report):
+    return next((f for f in report.findings if f["key"] == "entropy_hotspot"), None)
+
+
+@pytest.mark.parametrize("family", ["gif", "png", "jpeg"])
+def test_an_images_compressed_data_is_the_image(write, family):
+    report = analyse(write(f"a.{family}", _hot_image(family)))
+    finding = _image_hotspot(report)
+    assert finding["severity"] == "low" and "the image data" in finding["detail"]
+    assert report.data["entropy"]["hot_outside_format_regions"] == 0
+
+
+@pytest.mark.parametrize("family", ["gif", "png", "jpeg"])
+def test_bytes_appended_after_the_image_still_count(write, family):
+    appended = _hot_image(family) + b"\x00" * 4000 + random.Random(12).randbytes(3000) + b"\x00" * 4000
+    report = analyse(write(f"a.{family}", appended))
+    assert _image_hotspot(report)["severity"] == "medium"
+    assert report.data["entropy"]["hot_outside_format_regions"] > 0
+
+
+@pytest.mark.parametrize("family", ["gif", "png", "jpeg"])
+def test_an_image_whose_structure_does_not_hold_is_scored_as_before(write, family):
+    whole = _hot_image(family)
+    cut = whole[:-1] if family != "png" else whole[:-14]
+    report = analyse(write(f"a.{family}", cut))
+    assert report.data["entropy"]["hot_outside_format_regions"] is None
+    assert _image_hotspot(report)["severity"] == "medium"
+
+
+def test_an_image_larger_than_the_walk_limit_is_scored_as_before(write):
+    path = write("a.gif", _hot_image("gif"))
+    report = analyse(path, config={**DEFAULT_CONFIG, "image_max_walk_bytes": 1000})
+    assert _image_hotspot(report)["severity"] == "medium"
+
+
+def test_the_walkers_find_the_end_and_nothing_past_it(tmp_path):
+    cases = {"gif": build_gif(b"\x01" * 600), "png": build_png(b"\x02" * 600),
+             "jpeg": build_jpeg(bytes(range(256)) * 3, restart_every=100)}
+    for family, data in cases.items():
+        path = tmp_path / family
+        path.write_bytes(data + b"\xff\xd9GIF89a;IEND" * 3)
+        assert images_module.end(path, family, len(data) + 36, 1 << 20) == len(data), family
+
+
+def test_a_png_that_does_not_start_with_its_header_is_not_walked(tmp_path):
+    data = bytearray(build_png(b"\x00" * 10))
+    data[12:16] = b"IDAT"
+    path = tmp_path / "a.png"
+    path.write_bytes(bytes(data))
+    assert images_module.end(path, "png", len(data), 1 << 20) is None
+
+
+def test_a_gif_with_a_block_it_does_not_know_is_not_walked(tmp_path):
+    data = build_gif(b"\x00" * 10, trailer=False) + b"\x99"
+    path = tmp_path / "a.gif"
+    path.write_bytes(data)
+    assert images_module.end(path, "gif", len(data), 1 << 20) is None
+
+
+def test_every_truncation_and_mutation_of_an_image_is_walked_without_raising(tmp_path):
+    rng = random.Random(13)
+    path = tmp_path / "x"
+    for family in ("gif", "png", "jpeg"):
+        whole = _hot_image(family)
+        for end in range(0, len(whole), 37):
+            path.write_bytes(whole[:end])
+            images_module.end(path, family, end, 1 << 20)
+        for _ in range(300):
+            data = bytearray(whole)
+            for _ in range(rng.randint(1, 6)):
+                data[rng.randrange(len(data))] = rng.randrange(256)
+            path.write_bytes(bytes(data))
+            found = images_module.end(path, family, len(data), 1 << 20)
+            assert found is None or 0 < found <= len(data)
+
+
+def test_the_walkers_agree_with_pillow_on_real_images(tmp_path):
+    """Pillow, where it is installed, writes each format for real: a
+    baseline and a progressive JPEG, an animated GIF, a PNG."""
+    pil = pytest.importorskip("PIL.Image")
+    rng = random.Random(14)
+    picture = pil.new("RGB", (80, 50), (255, 255, 255))
+    pixels = picture.load()
+    for _ in range(1500):
+        pixels[rng.randrange(80), rng.randrange(50)] = (rng.randrange(256), rng.randrange(256), 0)
+    for family, fmt, options in (("png", "PNG", {}), ("gif", "GIF", {}),
+                                 ("gif", "GIF", {"save_all": True,
+                                                 "append_images": [picture.rotate(90)]}),
+                                 ("jpeg", "JPEG", {"quality": 80}),
+                                 ("jpeg", "JPEG", {"progressive": True})):
+        buffer = io.BytesIO()
+        picture.save(buffer, fmt, **options)
+        data = buffer.getvalue()
+        path = tmp_path / f"p.{family}"
+        path.write_bytes(data + b"appended")
+        assert images_module.end(path, family, len(data) + 8, 1 << 26) == len(data), (fmt, options)

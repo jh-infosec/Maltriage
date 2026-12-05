@@ -11,10 +11,10 @@ from typing import Any
 
 from . import attack
 from .base import HeaderExtractor
-from .config import config_list
+from .config import config_int, config_list
 from .models import mk_finding
 from .pe import certificate_range, section_spans
-from . import icon
+from . import icon, images
 
 #: Families whose magic number is too weak to name a file on. The signature
 #: counts only if the structure behind it checks out against the file; if it
@@ -100,6 +100,16 @@ class FileTypeExtractor(HeaderExtractor):
             # compression. Published here, in phase 1, so the stream phase
             # has it from its first byte.
             ctx["format_regions"] = icon.frames(header, size or 0) or []
+            ctx["format_regions_kind"] = "an image frame"
+        if family in ("png", "gif", "jpeg") and size:
+            # The image itself, walked to where its own structure ends. A
+            # hot window inside is the image's compression; one past the
+            # end is appended data, and the entropy pass still says so.
+            image_end = images.end(path, family, size,
+                                   config_int(config, "image_max_walk_bytes", 67108864))
+            if image_end:
+                ctx["format_regions"] = [(0, image_end)]
+                ctx["format_regions_kind"] = "the image data"
         if family == "pe" and size:
             found = certificate_range(header, size)
             if found:

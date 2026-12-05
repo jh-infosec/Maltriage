@@ -367,6 +367,10 @@ DEFAULT_CONFIG = {
     # decoder is pure Python, and this is what bounds its time.
     "chm_max_bytes": 67108864,
     "chm_max_decompressed_bytes": 67108864,
+    # An image is walked to where its own structure ends, up to this size,
+    # so the entropy pass can tell the image's compressed data from bytes
+    # appended after it. Larger images are scored as before.
+    "image_max_walk_bytes": 67108864,
     "archive_max_member_bytes": 67108864,
 
     # Wall-clock seconds for the recursion. The known gap `architecture.md`
@@ -672,6 +676,7 @@ def validate_config(config):
     check_int("onenote_max_bytes")
     check_int("chm_max_bytes")
     check_int("chm_max_decompressed_bytes")
+    check_int("image_max_walk_bytes")
 
     check_int("header_bytes")
     check_int("read_chunk_bytes")
