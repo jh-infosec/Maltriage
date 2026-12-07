@@ -14,6 +14,7 @@ from .base import StreamExtractor
 from .config import config_int, config_list, config_ratio, config_str
 from .entropy import BYTE_VALUES, byte_counts, entropy_from_counts, ratio as _ratio
 from .models import mk_finding
+from .scripts import decode
 
 
 # entropy
@@ -115,6 +116,10 @@ class EntropyExtractor(StreamExtractor):
             _merged([(start, end - start) for name, start, end in sections
                      if name in standard]) if sections is not None else None)
         self._hot_unusual = 0
+        # What the file is, for a hot window in a file nothing identified:
+        # its family, and its first bytes, to tell text from binary data.
+        self._family = ctx.get("family") or "unknown"
+        self._head = bytearray()
 
     def _add_to_totals(self, data: bytes) -> None:
         for value, count in enumerate(byte_counts(data)):
@@ -162,6 +167,8 @@ class EntropyExtractor(StreamExtractor):
         return [(start, low), (high, end + gap)]
 
     def feed(self, chunk: bytes) -> None:
+        if len(self._head) < _HEAD_BYTES:
+            self._head += chunk[:_HEAD_BYTES - len(self._head)]
         start = self._fed
         self._fed += len(chunk)
         if self._exclude is not None:
@@ -220,6 +227,11 @@ class EntropyExtractor(StreamExtractor):
             #: `None` when it declares none.
             "hot_outside_format_regions": self._hot_outside if self._regions else None,
             "format_regions_kind": self._regions_kind if self._regions else None,
+            "family": self._family,
+            #: Whether the file's first bytes read as text. A binary blob in
+            #: a text file is a shape of its own; in binary data of no known
+            #: format it is the format's business.
+            "reads_as_text": decode(bytes(self._head)) is not None,
             #: Hot windows not wholly inside a PE's standard sections, or
             #: `None` when this is not a PE whose section table was read.
             "hot_outside_standard_sections": (
@@ -257,6 +269,9 @@ class EntropyExtractor(StreamExtractor):
             unusual = data.get("hot_outside_standard_sections")
             compiled = unusual is not None and (
                 mode == "low" or (mode == "location" and unusual == 0))
+            unknown_mode = config_str(config, "entropy_hotspot_unknown_mode", "low")
+            unidentified = (unknown_mode != "medium" and data.get("family") == "unknown"
+                            and data.get("reads_as_text") is False)
             out.append(mk_finding(self.name, "entropy_hotspot",
                 f"{data['high_entropy_windows']} of {data['window_count']} window(s) at or "
                 f"above {window_ratio} of random, in an otherwise low-entropy file, "
@@ -266,8 +281,10 @@ class EntropyExtractor(StreamExtractor):
                    else "every one inside the program's standard sections, where compilers "
                         "put constant data" if compiled and unusual == 0
                    else "in a program, held low by entropy_hotspot_pe_mode" if compiled
+                   else "in binary data of no format this tool knows, where nothing says "
+                        "what its bytes should look like" if unidentified
                    else "possible embedded packed or encrypted payload"),
-                "low" if members or framed or compiled else "medium",
+                "low" if members or framed or compiled or unidentified else "medium",
                 evidence=[{"name": "high_entropy_windows",
                            "value": data["high_entropy_windows"]},
                           {"name": "window_count", "value": data["window_count"]},
@@ -276,6 +293,10 @@ class EntropyExtractor(StreamExtractor):
                          + ([{"name": "outside_standard_sections", "value": unusual}]
                             if unusual is not None else [])))
         return out
+
+
+#: How much of the start of a file is kept to tell text from binary data.
+_HEAD_BYTES = 4096
 
 
 def _inside(piece: tuple[int, int], spans: list[tuple[int, int]]) -> bool:
