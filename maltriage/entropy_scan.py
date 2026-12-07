@@ -141,7 +141,7 @@ class EntropyExtractor(StreamExtractor):
         if _ratio(entropy, self._window) >= self._threshold:
             self._hot += 1
             pieces = self._in_file(start, len(window))
-            if not _mostly_inside(pieces, self._regions, len(window)):
+            if not _mostly_inside(window, pieces, self._regions, self._threshold):
                 self._hot_outside += 1
             if self._standard is not None and not all(
                     _inside(piece, self._standard) for piece in pieces):
@@ -299,24 +299,44 @@ class EntropyExtractor(StreamExtractor):
 _HEAD_BYTES = 4096
 
 
-def _mostly_inside(pieces: list[tuple[int, int]], spans: list[tuple[int, int]],
-                   window: int) -> bool:
-    """Whether a window lies within the declared regions, but for an edge.
+def _mostly_inside(window: bytes, pieces: list[tuple[int, int]],
+                   spans: list[tuple[int, int]], threshold: float) -> bool:
+    """Whether a hot window is the declared regions' own, but for its edges.
 
     Windows are cut at fixed offsets and regions are wherever the format put
-    them, so a window across the start or end of a PDF stream holds a few
-    bytes of the dictionary or `endstream` beside the stream's own. Up to a
-    sixteenth of the window may lie outside; more than that is data of its
-    own, and is scored.
+    them, so a window holds the bytes between them too: a PDF's dictionaries
+    between its streams, `endstream`, an object header. Those were counted
+    as "outside" in v0.7.19 once they passed a sixteenth of the window, and
+    on 14 ordinary PDFs every such window was quiet text between small
+    streams, 513 bytes to 8 KiB of it at 0.3 to 0.7 of random.
+
+    So the bytes outside every region are judged on their own: up to a
+    sixteenth of the window is an edge whatever it holds; more than that
+    counts only if those bytes are themselves as random as a hot window,
+    for their own length. Random data appended after an image or a PDF still
+    is; the text between a PDF's streams is not.
     """
     if not spans:
         return False
-    covered = 0
+    loose = bytearray()
+    offset = 0
     for low, high in pieces:
+        cursor = low
         for start, end in spans:
-            covered += max(0, min(high, end) - max(low, start))
-    total = sum(high - low for low, high in pieces)
-    return total - covered <= window // 16
+            if end <= cursor or start >= high:
+                continue
+            if start > cursor:
+                loose += window[offset + cursor - low:offset + start - low]
+            cursor = max(cursor, end)
+            if cursor >= high:
+                break
+        if cursor < high:
+            loose += window[offset + cursor - low:offset + high - low]
+        offset += high - low
+    if len(loose) <= len(window) // 16:
+        return True
+    counts = byte_counts(bytes(loose))
+    return _ratio(entropy_from_counts(counts, len(loose)), len(loose)) < threshold
 
 
 def _inside(piece: tuple[int, int], spans: list[tuple[int, int]]) -> bool:

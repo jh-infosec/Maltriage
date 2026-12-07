@@ -13160,3 +13160,45 @@ def test_a_window_may_cross_a_regions_edge_by_a_sixteenth(region_end, outside):
     result = extractor.finish(Path("x"), ctx, DEFAULT_CONFIG)
     assert result["window_size"] == 8192 and result["high_entropy_windows"] == 1
     assert result["hot_outside_format_regions"] == outside
+
+
+# v0.7.20: the bytes between regions are judged on their own.
+
+def _window_outside(gap_bytes):
+    """One 8 KiB window: random region bytes, then a 2 KiB gap of the given
+    bytes outside every region, then random region bytes again."""
+    rng = random.Random(25)
+    window = rng.randbytes(3000) + gap_bytes + rng.randbytes(8192 - 3000 - len(gap_bytes))
+    data = b"\x00" * 16384 + window + b"\x00" * 40960
+    extractor = EntropyExtractor()
+    ctx = {"size": len(data), "format_regions": [(0, 16384 + 3000),
+                                                 (16384 + 3000 + len(gap_bytes), 60000)]}
+    extractor.begin(Path("x"), ctx, DEFAULT_CONFIG)
+    extractor.feed(data)
+    return extractor.finish(Path("x"), ctx, DEFAULT_CONFIG)
+
+
+def test_quiet_text_between_regions_does_not_make_a_window_outside():
+    """On 14 ordinary PDFs, every window v0.7.19 counted as outside held
+    dictionaries between small streams: quiet text, 0.3 to 0.7 of random."""
+    text = (b"<< /Type /XObject /Subtype /Image /Width 10 /Height 50 /BitsPerComponent 8 >>\n"
+            * 30)[:2048]
+    result = _window_outside(text)
+    assert result["high_entropy_windows"] == 1 and result["hot_outside_format_regions"] == 0
+
+
+def test_random_bytes_between_regions_still_make_it_outside():
+    result = _window_outside(random.Random(26).randbytes(2048))
+    assert result["high_entropy_windows"] == 1 and result["hot_outside_format_regions"] == 1
+
+
+def test_a_pdf_of_many_small_streams_is_the_pdfs(write):
+    """The shape the drill found: several compressed pictures to a window,
+    with their dictionaries between them adding up past a sixteenth."""
+    rng = random.Random(27)
+    entries = b"/Type /XObject /Subtype /Image /Width 10 /Height 50 /BitsPerComponent 8 " \
+              b"/ColorSpace /DeviceRGB /Decode [0 1 0 1 0 1] /Interpolate false " * 3
+    streams = [_PDF_TEXT] + [(entries, rng.randbytes(1500)) for _ in range(24)] + [_PDF_TEXT]
+    report = analyse(write("a.pdf", build_pdf(streams)))
+    finding = _pdf_hotspot(report)
+    assert finding is not None and finding["severity"] == "low"

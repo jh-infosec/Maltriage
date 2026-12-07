@@ -1,5 +1,45 @@
 # Changelog
 
+## Version 0.7.20 - the text between a PDF's streams
+
+### What v0.7.19 got wrong
+
+v0.7.19 was expected to take the documents corpus from 5.8% held to under
+1%. It took it to 5.3%: two PDFs released, fourteen still held. A drill over
+those fourteen found every stream (the streams found matched every `stream`
+keyword in every file), nothing after `%%EOF`, and no attachment holding
+any of them. What held them was the allowance this release had added: a
+hot window could lie outside the PDF's streams by a sixteenth of itself,
+and in 62 windows more than that did.
+
+Every one of those bytes was between two streams or before the first:
+dictionaries and object headers between small compressed pictures and
+fonts, 513 bytes to 8 KiB to a window, at 0.3 to 0.7 of random. Several
+small streams to a window add up their gaps past any fixed share.
+
+### Judged on their own
+
+The bytes of a hot window that lie outside every declared region are now
+taken together and judged on their own. Up to a sixteenth of the window is
+an edge whatever it holds, as before. More than that counts as outside only
+if those bytes are themselves as random as a hot window, for their own
+length. The text between a PDF's streams is not; random data appended after
+an image or a PDF, or placed between its streams outside any stream, is.
+Program sections keep the strict rule from v0.7.14.
+
+### Expected
+
+The documents corpus from 5.3% to under 1%, this time because the drill
+says what each held window holds.
+
+### Tests
+
+1,262 pass. Two of the three new tests fail on v0.7.19: quiet text between
+regions, and a PDF of many small streams; the third checks that random
+bytes in the same place still count. Mutation testing: six mutants, five
+killed; the survivor changes what an empty list of regions answers, which
+the extractor never asks.
+
 ## Version 0.7.19 - a PDF's streams are the PDF's
 
 ### What the sweep showed
