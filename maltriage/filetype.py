@@ -14,7 +14,7 @@ from .base import HeaderExtractor
 from .config import config_int, config_list
 from .models import mk_finding
 from .pe import certificate_range, section_spans
-from . import icon, images
+from . import icon, images, pdf
 
 #: Families whose magic number is too weak to name a file on. The signature
 #: counts only if the structure behind it checks out against the file; if it
@@ -110,6 +110,16 @@ class FileTypeExtractor(HeaderExtractor):
             if image_end:
                 ctx["format_regions"] = [(0, image_end)]
                 ctx["format_regions_kind"] = "the image data"
+        embedded_files = None
+        if family == "pdf" and size:
+            # Every stream but an embedded file's: page content, fonts and
+            # pictures are the PDF's own compressed data; an attachment is
+            # somebody else's file, and stays scored.
+            found = pdf.regions(path, size,
+                                config_int(config, "pdf_max_walk_bytes", 67108864))
+            if found is not None:
+                ctx["format_regions"], embedded_files = found
+                ctx["format_regions_kind"] = "a PDF stream"
         if family == "pe" and size:
             found = certificate_range(header, size)
             if found:
@@ -119,12 +129,15 @@ class FileTypeExtractor(HeaderExtractor):
             spans = section_spans(header, size)
             if spans is not None:
                 ctx["pe_sections"] = spans
-        return {
+        out = {
             "magic_label": label,
             "family": family,
             "extension": path.suffix.lower(),
             "header_hex": header[:16].hex(),
         }
+        if embedded_files is not None:
+            out["pdf_embedded_files"] = embedded_files
+        return out
 
     def findings(self, data: dict[str, Any], config: dict[str, Any]) -> list[dict[str, Any]]:
         out = []
@@ -132,6 +145,15 @@ class FileTypeExtractor(HeaderExtractor):
             detail = (f"no signature match, first bytes {data['header_hex']}"
                       if data["header_hex"] else "file is empty, nothing to identify")
             out.append(mk_finding(self.name, "unrecognised_format", detail, "info"))
+        if data.get("pdf_embedded_files"):
+            # `low`: attaching a file to a PDF is ordinary. Said because the
+            # attachment's bytes are the one kind of stream the entropy pass
+            # still scores, and an analyst should see why a PDF is held.
+            count = data["pdf_embedded_files"]
+            out.append(mk_finding(self.name, "pdf_embedded_file",
+                f"{count} file(s) embedded in the PDF as attachments, which are not "
+                "the PDF's own content and are scored as they are", "low",
+                evidence=[{"name": "count", "value": count}]))
         executable = data["family"] in config_list(config, "executable_families", [])
         masquerading = data["extension"] in config_list(config, "document_extensions", [])
         if executable and masquerading:

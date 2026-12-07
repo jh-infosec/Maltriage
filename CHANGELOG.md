@@ -1,5 +1,80 @@
 # Changelog
 
+## Version 0.7.19 - a PDF's streams are the PDF's
+
+### What the sweep showed
+
+Every corpus was run again on v0.7.18, to check that the v0.7.x changes
+had released files and held none new. They had: Program Files programs
+3.4% (no content changed), shortcuts 0.0% (none changed), disk images 75%
+to 40% (one released, by v0.7.8's section rule), documents 6.3% to 5.8%
+(one released). Nothing anywhere was newly held.
+
+What the documents still held was one thing: `entropy_hotspot`, alone, on
+16 files, 15 of them PDFs. A PDF is text structure around streams, and
+nearly every stream is compressed (page content, fonts, pictures), so a
+PDF of mostly plain text with one embedded font or picture is "a hot
+window in an otherwise low-entropy file". The sixteenth was an Office
+document whose ZIP container stored its XML and deflated the rest.
+
+### Streams as regions
+
+`pdf.py` finds every stream (the `stream` keyword after a dictionary, to
+the first `endstream` after it) and the file type extractor publishes each
+as a region the format declares, as it does for an image's data and an
+icon's frames. A hot window inside the PDF's streams is `low`, "every one
+inside a PDF stream the file declares"; bytes outside every stream, such as
+data appended after `%%EOF`, are scored as before. Searching for
+`endstream` rather than trusting `/Length` can only end a region early,
+never late, which is the safe direction.
+
+An embedded file is the one stream left out. It is somebody else's file
+carried inside, and PDF delivers attachments that way, so a hot one stays
+`medium`, and `pdf_embedded_file` (`low`) counts them. A stream is an
+embedded file if its dictionary says `/Type /EmbeddedFile` (optional in the
+format) or if a file specification's `/EF` names its object; a file
+specification inside a compressed object stream cannot be seen, which is
+the gap.
+
+The streams found agree byte for byte with qpdf's raw stream data, where
+pikepdf is installed, on a document with a page, a picture and an
+attachment, written with and without object streams.
+
+### A window across a region's edge
+
+Windows are cut at fixed offsets and a PDF's streams are wherever the
+writer put them, so a window across the start or end of a stream holds a
+few bytes of dictionary or `endstream`. Such a window was "outside" the
+regions. Up to a sixteenth of a window (512 bytes at the usual 8 KiB) may
+now lie outside; more is data of its own. Program sections keep the strict
+rule from v0.7.14.
+
+### ZIP containers
+
+A hot window in a ZIP or gzip container is its members' since this
+release, as it already was for TAR, disk images, OneNote and help files:
+`zip` and `gzip` join `member_analysed_families`. An Office document stores
+its XML and deflates the rest, and the container repeated at `medium` what
+each member says for itself.
+
+### Expected
+
+The documents corpus from 5.8% to under 1%: the 15 PDFs and the Office
+document, unless a PDF carries an attachment or appended data, which is
+what should still be held.
+
+### Not changed
+
+The 4.8 GB ISO the sweep found in Downloads was not opened: it is above
+`max_parse_bytes` (512 MiB), and the corpus says so ("incomplete: archive
+on 1 file"). A lure image is small; raising that ceiling for disk images is
+a separate decision.
+
+### Tests
+
+1,259 pass. Mutation testing: ten mutants, ten killed; the tolerance's
+bound needed a test of its own, at 400 and 2,048 bytes over an edge.
+
 ## Version 0.7.18 - binary data of no known format
 
 ### What was left

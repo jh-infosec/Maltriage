@@ -13013,3 +13013,150 @@ def test_an_identified_format_is_not_affected(write):
 def test_an_unknown_mode_that_is_not_one_is_reported():
     assert any("entropy_hotspot_unknown_mode" in p
                for p in validate_config({**DEFAULT_CONFIG, "entropy_hotspot_unknown_mode": "off"}))
+
+
+# v0.7.19: a PDF's streams are the PDF's; an attachment is not.
+
+from maltriage import pdf as pdf_module
+from maltriage.fixtures import build_pdf
+
+_PDF_TEXT = (b"/Filter /FlateDecode", b"BT /F1 12 Tf 72 720 Td (Hello, this is page text.) Tj ET\n" * 600)
+
+
+def _pdf_with(entries=b"/Filter /FlateDecode", appended=b"", catalog_extra=b"", data=None):
+    """Quiet page text, and one stream of compressed-looking bytes."""
+    data = random.Random(18).randbytes(24000) if data is None else data
+    return build_pdf([_PDF_TEXT, (entries, data)], appended=appended, catalog_extra=catalog_extra)
+
+
+def _pdf_hotspot(report):
+    return next((f for f in report.findings if f["key"] == "entropy_hotspot"), None)
+
+
+def test_a_pdfs_compressed_stream_is_the_pdfs(write):
+    """15 of 161 PDFs on the documents corpus were held for this alone."""
+    report = analyse(write("a.pdf", _pdf_with()))
+    finding = _pdf_hotspot(report)
+    assert finding["severity"] == "low" and "a PDF stream" in finding["detail"]
+    assert report.data["entropy"]["hot_outside_format_regions"] == 0
+
+
+def test_bytes_appended_after_a_pdf_still_count(write):
+    appended = b"\x00" * 30000 + random.Random(19).randbytes(20000) + b"\x00" * 30000
+    report = analyse(write("a.pdf", _pdf_with(data=b"q 1 0 0 1 0 0 cm Q\n" * 1000, appended=appended)))
+    assert _pdf_hotspot(report)["severity"] == "medium"
+
+
+def test_an_embedded_file_is_not_the_pdfs(write):
+    report = analyse(write("a.pdf", _pdf_with(entries=b"/Type /EmbeddedFile /Filter /FlateDecode")))
+    assert _pdf_hotspot(report)["severity"] == "medium"
+    finding = next(f for f in report.findings if f["key"] == "pdf_embedded_file")
+    assert finding["severity"] == "low" and finding["evidence"][0]["value"] == 1
+
+
+def test_an_embedded_file_named_only_by_a_file_specification_is_found():
+    """`/Type` is optional on an embedded file stream; the `/EF` entry that
+    names it is not."""
+    data = _pdf_with(entries=b"/Filter /FlateDecode",
+                     catalog_extra=b"/Names << /EmbeddedFiles << /Names [(x.exe) "
+                                   b"<< /Type /Filespec /F (x.exe) /EF << /F 4 0 R >> >> ] >> >>")
+    found = pdf_module.streams(data)
+    assert [s.embedded for s in found] == [False, True]
+
+
+def test_a_stream_is_exactly_its_data():
+    data = build_pdf([(b"", b"first"), (b"/Filter /X", b"second"), (b"", b"")])
+    found = pdf_module.streams(data)
+    assert [data[s.start:s.end] for s in found] == [b"first", b"second", b""]
+
+
+def test_endstream_inside_the_data_can_only_end_a_region_early(write):
+    """What a region does not cover is scored: the safe direction."""
+    hot = random.Random(20).randbytes(24000)
+    report = analyse(write("a.pdf", _pdf_with(data=b"endstream" + hot)))
+    assert report.data["entropy"]["hot_outside_format_regions"] > 0
+    assert _pdf_hotspot(report)["severity"] == "medium"
+
+
+def test_a_file_that_is_not_a_pdf_has_no_streams():
+    assert pdf_module.streams(b"%!PS-Adobe-3.0\n>> stream\nx\nendstream") is None
+
+
+def test_a_pdf_larger_than_the_walk_limit_is_scored_as_before(write):
+    report = analyse(write("a.pdf", _pdf_with()), config={**DEFAULT_CONFIG, "pdf_max_walk_bytes": 1000})
+    assert _pdf_hotspot(report)["severity"] == "medium"
+
+
+def test_every_truncation_and_mutation_of_a_pdf_is_read_without_raising():
+    whole = _pdf_with(entries=b"/Type /EmbeddedFile")
+    rng = random.Random(21)
+    for end in range(0, len(whole), 997):
+        for s in pdf_module.streams(whole[:end]) or []:
+            assert 0 <= s.start <= s.end <= end
+    for _ in range(200):
+        data = bytearray(whole)
+        for _ in range(rng.randint(1, 8)):
+            data[rng.randrange(len(data))] = rng.choice(b"<>/ \nstream0123456789")
+        for s in pdf_module.streams(bytes(data)) or []:
+            assert 0 <= s.start <= s.end <= len(data)
+
+
+def test_the_streams_agree_with_qpdf(tmp_path):
+    """pikepdf (qpdf), where it is installed, writes a page, a picture and an
+    attachment, with and without object streams; every stream's bytes are
+    the ones qpdf reads as its raw data, and the attachment is the one
+    left out."""
+    pikepdf = pytest.importorskip("pikepdf")
+    rng = random.Random(22)
+    document = pikepdf.new()
+    document.add_blank_page()
+    page = document.pages[0]
+    picture = pikepdf.Stream(document, rng.randbytes(9000))
+    picture.Type, picture.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+    picture.Width, picture.Height, picture.BitsPerComponent = 50, 60, 8
+    picture.ColorSpace = pikepdf.Name.DeviceRGB
+    page.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im0=picture))
+    page.Contents = pikepdf.Stream(document, b"q 50 0 0 60 0 0 cm /Im0 Do Q\n" * 50)
+    document.attachments["tool.exe"] = pikepdf.AttachedFileSpec(document, b"MZ" + rng.randbytes(4000))
+    for mode in (pikepdf.ObjectStreamMode.disable, pikepdf.ObjectStreamMode.generate):
+        buffer = io.BytesIO()
+        document.save(buffer, object_stream_mode=mode, compress_streams=False)
+        data = buffer.getvalue()
+        found = pdf_module.streams(data)
+        raws, embedded = [], 0
+        reread = pikepdf.open(io.BytesIO(data))  # binary API
+        for obj in reread.objects:
+            if isinstance(obj, pikepdf.Stream):
+                raws.append(bytes(obj.read_raw_bytes()))
+                embedded += obj.get("/Type") == "/EmbeddedFile"
+        assert sorted(data[s.start:s.end] for s in found) == sorted(raws)
+        assert sum(s.embedded for s in found) == embedded == 1
+
+
+def test_a_hot_window_in_a_zip_container_is_its_members(write):
+    """An Office document stores its XML and deflates the rest; the
+    container said again, at medium, what a member says for itself."""
+    path = write("a.docx", b"")
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("[Content_Types].xml", "<Types/>" * 20000, compress_type=zipfile.ZIP_STORED)
+        archive.writestr("word/document.xml", "<w:p>hello</w:p>" * 20000,
+                         compress_type=zipfile.ZIP_STORED)
+        archive.writestr("word/media/image1.bin", random.Random(23).randbytes(30000),
+                         compress_type=zipfile.ZIP_STORED)
+    report = analyse(path)
+    assert _pdf_hotspot(report)["severity"] == "low"
+    assert "members are analysed" in _pdf_hotspot(report)["detail"]
+
+
+@pytest.mark.parametrize("region_end,outside", [(24576 - 400, 0), (24576 - 2048, 1)])
+def test_a_window_may_cross_a_regions_edge_by_a_sixteenth(region_end, outside):
+    """A few bytes of a PDF's dictionary beside its stream are an edge; a
+    quarter of a window outside every region is data of its own."""
+    data = b"\x00" * 16384 + random.Random(24).randbytes(8192) + b"\x00" * 40960
+    extractor = EntropyExtractor()
+    ctx = {"size": len(data), "format_regions": [(0, region_end)]}
+    extractor.begin(Path("x"), ctx, DEFAULT_CONFIG)
+    extractor.feed(data)
+    result = extractor.finish(Path("x"), ctx, DEFAULT_CONFIG)
+    assert result["window_size"] == 8192 and result["high_entropy_windows"] == 1
+    assert result["hot_outside_format_regions"] == outside

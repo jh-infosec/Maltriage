@@ -205,6 +205,7 @@ plus the names everything imports:
 | `chm.py` | 214 | Compiled HTML Help: the ITSF directory, both content sections, and HTML Help controls told to run a program |
 | `lzx.py` | 357 | an LZX decoder for the compressed section of a help file, checked against chmlib |
 | `images.py` | 151 | where a PNG, GIF or JPEG ends by its own structure, so its compressed data is told from bytes appended after it |
+| `pdf.py` | 96 | a PDF's streams as regions the format declares, with embedded files left out and counted |
 | `disk.py` | 399 | ISO 9660 and FAT images: the directory trees, the hidden flags, and a reader that cannot leave a member's extents |
 | `ole.py` | 553 | OLE2 compound file structure: the chain walker, the directory tree, and stream reads |
 | `msdoc.py` | 209 | Word 97-2003 text through the piece table, and the fields in it |

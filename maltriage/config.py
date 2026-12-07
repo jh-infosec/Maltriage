@@ -106,8 +106,11 @@ DEFAULT_CONFIG = {
     # Containers stored, not compressed, whose members are unpacked and
     # analysed as children. A hot window in one is a member's, and is that
     # member's finding; at the container it is `low`. Added in v0.7.5 with
-    # disk images, whose members are usually compressed installers.
-    "member_analysed_families": ["tar", "iso", "fat", "onenote", "chm"],
+    # disk images, whose members are usually compressed installers. ZIP and
+    # gzip since v0.7.19: a ZIP is compressed members around stored ones (an
+    # Office document stores its XML and deflates the rest), so a hot window
+    # at the container was a member's, said again at `medium`.
+    "member_analysed_families": ["tar", "iso", "fat", "onenote", "chm", "zip", "gzip"],
     # Extensions whose name promises the file may carry macros. The point of
     # the list is the disagreement: a `.docx` holding a compiled VBA project
     # is a document whose name says it cannot run code and whose content says
@@ -378,6 +381,8 @@ DEFAULT_CONFIG = {
     # so the entropy pass can tell the image's compressed data from bytes
     # appended after it. Larger images are scored as before.
     "image_max_walk_bytes": 67108864,
+    # A PDF is read to find its streams up to this size.
+    "pdf_max_walk_bytes": 67108864,
     "archive_max_member_bytes": 67108864,
 
     # Wall-clock seconds for the recursion. The known gap `architecture.md`
@@ -684,6 +689,7 @@ def validate_config(config):
     check_int("chm_max_bytes")
     check_int("chm_max_decompressed_bytes")
     check_int("image_max_walk_bytes")
+    check_int("pdf_max_walk_bytes")
 
     check_int("header_bytes")
     check_int("read_chunk_bytes")
