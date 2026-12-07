@@ -141,7 +141,7 @@ class EntropyExtractor(StreamExtractor):
         if _ratio(entropy, self._window) >= self._threshold:
             self._hot += 1
             pieces = self._in_file(start, len(window))
-            if not all(_inside(piece, self._regions) for piece in pieces):
+            if not _mostly_inside(pieces, self._regions, len(window)):
                 self._hot_outside += 1
             if self._standard is not None and not all(
                     _inside(piece, self._standard) for piece in pieces):
@@ -297,6 +297,26 @@ class EntropyExtractor(StreamExtractor):
 
 #: How much of the start of a file is kept to tell text from binary data.
 _HEAD_BYTES = 4096
+
+
+def _mostly_inside(pieces: list[tuple[int, int]], spans: list[tuple[int, int]],
+                   window: int) -> bool:
+    """Whether a window lies within the declared regions, but for an edge.
+
+    Windows are cut at fixed offsets and regions are wherever the format put
+    them, so a window across the start or end of a PDF stream holds a few
+    bytes of the dictionary or `endstream` beside the stream's own. Up to a
+    sixteenth of the window may lie outside; more than that is data of its
+    own, and is scored.
+    """
+    if not spans:
+        return False
+    covered = 0
+    for low, high in pieces:
+        for start, end in spans:
+            covered += max(0, min(high, end) - max(low, start))
+    total = sum(high - low for low, high in pieces)
+    return total - covered <= window // 16
 
 
 def _inside(piece: tuple[int, int], spans: list[tuple[int, int]]) -> bool:

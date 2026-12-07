@@ -1307,6 +1307,32 @@ def build_jpeg(scan: bytes, comment: bytes = b"", restart_every: int = 0) -> byt
     return out + bytes(coded) + b"\xff\xd9"
 
 
+def build_pdf(streams: list[tuple[bytes, bytes]], appended: bytes = b"",
+              catalog_extra: bytes = b"") -> bytes:
+    """A PDF whose objects 3 onward are the given streams, as (dictionary
+    entries, data). `catalog_extra` goes into the catalog's dictionary, for
+    a name tree of attachments; `appended` after `%%EOF`. Not a document a
+    viewer would render: the structure is what `pdf.py` reads, and the
+    cross-reference table is real."""
+    objects = [b"<< /Type /Catalog /Pages 2 0 R " + catalog_extra + b">>",
+               b"<< /Type /Pages /Kids [] /Count 0 >>"]
+    for entries, data in streams:
+        objects.append(b"<< " + entries + b" /Length " + str(len(data)).encode() + b" >>\nstream\n"
+                       + data + b"\nendstream")
+    out = bytearray(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+    offsets = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += str(number).encode() + b" 0 obj\n" + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 " + str(len(objects) + 1).encode() + b"\n0000000000 65535 f \n"
+    for offset in offsets:
+        out += b"%010d 00000 n \n" % offset
+    out += (b"trailer\n<< /Size " + str(len(objects) + 1).encode() + b" /Root 1 0 R >>\n"
+            b"startxref\n" + str(xref).encode() + b"\n%%EOF\n")
+    return bytes(out) + appended
+
+
 # Sample files
 #
 # Every fixture is synthetic. The whole test suite runs without a single
