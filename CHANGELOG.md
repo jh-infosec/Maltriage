@@ -1,5 +1,74 @@
 # Changelog
 
+## Version 0.7.18 - binary data of no known format
+
+### What was left
+
+v0.7.17 took the help files from 40.4% held to 6.4%, and the all-files
+Program Files sample from 3.2% to 1.8%, with nothing newly held. A drill
+over what `entropy_hotspot` still held named the parts:
+
+| held part | files |
+|---|---|
+| `.nkp` (instrument presets) | 13 |
+| `.wav` | 10 |
+| `.pak` (resource packs) | 3 |
+| `.wv` (WavPack audio) | 2 |
+| `.qch` (Qt help) | 1 |
+| an icon with a hot window outside its frames | 1 |
+| a DLL with a hot window outside its standard sections | 1 |
+
+and in the help files, 8 GIFs (copies across 3 help files) whose walk
+reached the trailer with between 257 bytes and 4 KiB after it.
+
+### The inconsistency
+
+The first five are binary data in formats this tool does not identify. A
+file like that made entirely of random bytes has always been
+`high_file_entropy`, `low`. The same file with a quiet header in front of
+its compressed or sampled data was `entropy_hotspot`, `medium`, "possible
+embedded packed or encrypted payload". The second shape is the more
+ordinary one: it is what audio, presets and resource packs look like.
+
+### The rule
+
+In a file whose family is `unknown` and whose first 4 KiB do not read as
+text, `entropy_hotspot` is now `low`, "in binary data of no format this
+tool knows, where nothing says what its bytes should look like".
+
+Not changed:
+
+- a file whose first bytes read as text: a binary block in text is a shape
+  of its own and stays `medium` (the bundled `packed.bin` is one);
+- every identified format: programs keep v0.7.14's location rule, images
+  and icons their declared regions, containers their members;
+- data appended past an identified format's end, such as the 8 GIFs above,
+  which is the shape the region exists to catch.
+
+`entropy_hotspot_unknown_mode` sets it: `low` (the default) or `medium`
+(the rule before this release). The entropy data adds `family` and
+`reads_as_text`.
+
+### What it gives up
+
+A payload hidden in a quiet binary file of a format this tool cannot
+identify, in the one case where the file is not wholly random. That file
+cannot run on its own; what loads it is a program, and the program is
+scored by its own rules.
+
+### Expected
+
+On the all-files sample, about 0.4% held: the icon, the DLL, and the
+programs `section_entropy_high` holds. The help files stay at 6.4%, held by
+the GIFs with bytes after their trailer.
+
+### Tests
+
+1,246 pass. Five tests that pinned `medium` on binary data of no known
+format now pin `low`, or set the old mode; the bundled `small_dropper.bin`
+is `low` and `packed.bin`, which starts as text, is still `medium`.
+Mutation testing on the new conditions: four mutants, four killed.
+
 ## Version 0.7.17 - an image's data is the image's
 
 ### What the help files showed

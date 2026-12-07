@@ -150,6 +150,13 @@ DEFAULT_CONFIG = {
     # 4.5% at "low"; on packed controls, every UPX copy is held without this
     # finding, and "location" misses a random block placed in `.rdata`.
     "entropy_hotspot_pe_mode": "location",
+    # How `entropy_hotspot` is scored in binary data of no recognised format.
+    # "low" since v0.7.18: such a file entirely of random bytes was always
+    # `high_file_entropy` at low, and the same file with a quiet header was
+    # `medium`; on Program Files the second shape was audio, instrument
+    # presets and resource packs. "medium" is the earlier rule. A file whose
+    # first bytes read as text keeps `medium` either way.
+    "entropy_hotspot_unknown_mode": "low",
 
     # PE parsing.
     #
@@ -688,6 +695,8 @@ def validate_config(config):
     check_ratio("entropy_window_ratio")
     if config.get("entropy_hotspot_pe_mode", "location") not in ("location", "medium", "low"):
         problems.append("entropy_hotspot_pe_mode is not location, medium or low, default used")
+    if config.get("entropy_hotspot_unknown_mode", "low") not in ("medium", "low"):
+        problems.append("entropy_hotspot_unknown_mode is not medium or low, default used")
 
     check_int("pe_max_symbol_exports")
     check_int("pe_max_repeated_symbol")

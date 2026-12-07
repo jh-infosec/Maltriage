@@ -377,8 +377,11 @@ def test_bundled_samples_produce_expected_severities(tmp_path):
     write_samples(tmp_path)
     reports = {r.filename: r for r in analyse_directory(tmp_path)}
     assert reports["invoice.pdf"].severity == "high"
+    # A random block inside text (`packed.bin` starts with 150,000 `A`s)
+    # stays at the gate; one in binary data of no known format is `low`
+    # since v0.7.18, as the same file made entirely of random bytes was.
     assert reports["packed.bin"].severity == "medium"
-    assert reports["small_dropper.bin"].severity == "medium"
+    assert reports["small_dropper.bin"].severity == "low"
     assert reports["notes.txt"].severity == "info"
     assert reports["helper.elf"].data["filetype"]["family"] == "elf"
 
@@ -410,7 +413,12 @@ def test_small_packed_file_is_flagged(write):
     assert entropy["window_count"] > 0
     assert entropy["window_size"] < 8192
     assert "entropy_hotspot" in {f["key"] for f in report.findings}
-    assert report.severity == "medium"
+    # `low` in data of no known format since v0.7.18; the earlier rule is a
+    # setting away.
+    assert report.severity == "low"
+    strict = analyse(write("dropper2.bin", content),
+                     config={**DEFAULT_CONFIG, "entropy_hotspot_unknown_mode": "medium"})
+    assert strict.severity == "medium"
 
 
 def test_tiny_file_reports_no_windows_rather_than_guessing(write):
@@ -4833,8 +4841,12 @@ def test_corpus_over_the_bundled_samples(tmp_path):
         assert 0.0 < outcome.rate("benign", result.files) <= 1.0
         assert outcome.sole_cause <= outcome.fired["benign"]
         assert outcome.would_newly_flag <= outcome.fired["benign"]
-        # A key cannot be both - one side of the gate or the other.
-        assert not (outcome.sole_cause and outcome.would_newly_flag)
+        # Both only for a key that fired on both sides of the gate: since
+        # v0.7.12 a key's severity is the one it reached on each file.
+        if outcome.sole_cause and outcome.would_newly_flag:
+            counts = outcome.by_severity["benign"]
+            assert any(SEVERITY_RANK[s] >= SEVERITY_RANK["medium"] for s in counts)
+            assert any(SEVERITY_RANK[s] < SEVERITY_RANK["medium"] for s in counts)
 
 
 def test_corpus_result_carries_rates_and_not_filenames(tmp_path):
@@ -11541,7 +11553,8 @@ def test_hot_bytes_after_an_icons_frames_are_still_a_hotspot(write):
 
 
 def test_a_file_with_no_declared_regions_says_none(write):
-    report = analyse(write("a.bin", b"\x00" * 40000 + os.urandom(20000) + b"\x00" * 40000))
+    report = analyse(write("a.bin", b"\x00" * 40000 + os.urandom(20000) + b"\x00" * 40000),
+                     config={**DEFAULT_CONFIG, "entropy_hotspot_unknown_mode": "medium"})
     assert report.data["entropy"]["hot_outside_format_regions"] is None
     assert _hotspot(report)[0]["severity"] == "medium"
 
@@ -12426,7 +12439,8 @@ def test_the_mode_decides_in_a_program(write, mode, where, severity):
 def test_a_file_that_is_not_a_program_is_scored_as_before(write):
     data = _quiet(150_000) + random.Random(1).randbytes(50_000) + _quiet(150_000)
     report = analyse(write("packed.bin", data), config={**DEFAULT_CONFIG,
-                                                        "entropy_hotspot_pe_mode": "low"})
+                                                        "entropy_hotspot_pe_mode": "low",
+                                                        "entropy_hotspot_unknown_mode": "medium"})
     assert _pe_hotspot(report)["severity"] == "medium"
     assert report.data["entropy"]["hot_outside_standard_sections"] is None
 
@@ -12957,3 +12971,45 @@ def test_the_walkers_agree_with_pillow_on_real_images(tmp_path):
         path = tmp_path / f"p.{family}"
         path.write_bytes(data + b"appended")
         assert images_module.end(path, family, len(data) + 8, 1 << 26) == len(data), (fmt, options)
+
+
+# v0.7.18: a hot window in binary data of no known format.
+
+def _unknown_blob(head=b"\x00" * 4096):
+    return head + b"\x00" * 36000 + random.Random(15).randbytes(20000) + b"\x00" * 40000
+
+
+def test_a_hot_window_in_unidentified_binary_data_is_low(write):
+    """On Program Files the last files this held were audio, instrument
+    presets and resource packs; the same file all random was always low."""
+    report = analyse(write("a.nkp", _unknown_blob()))
+    finding = _hotspot(report)[0]
+    assert finding["severity"] == "low" and "no format this tool knows" in finding["detail"]
+    assert report.data["entropy"]["family"] == "unknown"
+    assert report.data["entropy"]["reads_as_text"] is False
+
+
+def test_a_binary_block_in_a_text_file_stays_at_the_gate(write):
+    text = b"Set shell = CreateObject(\"WScript.Shell\")\r\n" * 120
+    report = analyse(write("a.vbs", _unknown_blob(head=text)))
+    assert report.data["entropy"]["reads_as_text"] is True
+    assert _hotspot(report)[0]["severity"] == "medium"
+
+
+def test_the_earlier_rule_is_a_setting(write):
+    report = analyse(write("a.bin", _unknown_blob()),
+                     config={**DEFAULT_CONFIG, "entropy_hotspot_unknown_mode": "medium"})
+    assert _hotspot(report)[0]["severity"] == "medium"
+
+
+def test_an_identified_format_is_not_affected(write):
+    """A GIF with data appended past its end is still the appended shape."""
+    data = build_gif(random.Random(16).randbytes(700)) + b"\x00" * 4000 + \
+        random.Random(17).randbytes(3000) + b"\x00" * 4000
+    report = analyse(write("a.gif", data))
+    assert _hotspot(report)[0]["severity"] == "medium"
+
+
+def test_an_unknown_mode_that_is_not_one_is_reported():
+    assert any("entropy_hotspot_unknown_mode" in p
+               for p in validate_config({**DEFAULT_CONFIG, "entropy_hotspot_unknown_mode": "off"}))
