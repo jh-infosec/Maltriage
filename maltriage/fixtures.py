@@ -379,6 +379,30 @@ def build_pe(sections=None, imports=None, overlay=b"", machine=MACHINE_I386,
     return bytes(out) + overlay + (certificate or b"")
 
 
+def build_pyinstaller(members, python: int = 312, library: bytes = b"python312.dll") -> bytes:
+    """The archive PyInstaller appends to its bootloader: each member's data,
+    then the table of contents, then the 88-byte cookie, laid out as
+    PyInstaller's own `CArchiveWriter` lays them out. `members` is a list of
+    (name, type letter, data, compress). Append it to a program with
+    `build_pe(overlay=...)` to make a PyInstaller program."""
+    import zlib
+
+    body, table = bytearray(), bytearray()
+    for name, kind, data, compress in members:
+        offset = len(body)
+        stored = zlib.compress(data, 9) if compress else data
+        body += stored
+        encoded = name.encode("utf-8") + b"\x00"
+        encoded += b"\x00" * (-(18 + len(encoded)) % 16)
+        table += struct.pack("!IIIIBc", 18 + len(encoded), offset, len(stored), len(data),
+                             int(compress), kind.encode("ascii")) + encoded
+    toc_offset = len(body)
+    length = toc_offset + len(table) + 88
+    cookie = struct.pack("!8sIIII64s", b"MEI\x0c\x0b\x0a\x0b\x0e", length, toc_offset,
+                         len(table), python, library)
+    return bytes(body + table) + cookie
+
+
 def _resource_blob(rva: int, resources) -> bytes:
     """A resource tree at `rva`: a directory of types, a directory of ids
     per type, one language per resource, the data entries, then the data,

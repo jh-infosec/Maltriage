@@ -54,6 +54,7 @@ from .extractors import (
 from .archives import Budget, budget_from
 from .models import Report
 from .filetype import signature_reach
+from . import pyinstaller
 from .config import DEFAULT_CONFIG, config_int, config_str, validate_config
 
 log = logging.getLogger(__name__)
@@ -157,6 +158,17 @@ def analyse(
                 continue
             _file(report, extractor, data, config)
 
+        # A program that carries a PyInstaller archive is a container too,
+        # opened in phase 3 like any other. Asked here, through this handle,
+        # because the answer is in the file's last few KiB and the parsers
+        # are each allowed one open of their own, not two. The archive ends
+        # where the file's own content does, which in a signed program is
+        # where its signature starts.
+        if ctx.get("family") in ("pe", "elf", "macho") and size:
+            signature = ctx.get("certificate_range")
+            if pyinstaller.locate(fh, size, signature[0] if signature else None):
+                ctx["container"] = "pyinstaller"
+
         # Phase 2: gate the stream extractors on what phase 1 learned, then
         # feed them all from the one read.
         active: list[StreamExtractor] = []
@@ -207,7 +219,7 @@ def analyse(
     # them back; nothing survives the `finally`, including after a failure,
     # because the alternative is a tool that leaves unpacked malware in the
     # temporary directory of the machine that scanned it.
-    if ctx.get("family") in ARCHIVE_FAMILIES:
+    if ctx.get("family") in ARCHIVE_FAMILIES or ctx.get("container"):
         # `None` means the system temporary directory. A caller may point this
         # elsewhere; the directory is still created fresh, used once and
         # deleted, wherever it lives.

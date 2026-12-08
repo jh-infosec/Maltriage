@@ -13788,3 +13788,170 @@ def test_a_picture_below_the_third_level_is_not_a_resource():
         {"virtual_address": section.VirtualAddress, "raw_pointer": section.PointerToRawData},
         section.SizeOfRawData)
     assert spans == []
+
+
+# v0.7.23: what a PyInstaller program carries.
+
+from maltriage import pyinstaller as pyinstaller_module
+from maltriage.fixtures import build_pyinstaller
+
+
+def _bundle(members=None, certificate=None, **kwargs):
+    members = members if members is not None else [
+        ("pyiboot01_bootstrap", "s", b"\xe3" + b"boot code" * 20, True),
+        ("tool", "s", b"\xe3" + b"http://example.invalid/report " * 4, True),
+        ("pyimod01_archive", "m", b"\xe3" + b"module" * 30, True),
+        ("python312.dll", "b", build_pe(), True),
+        ("pyi-contents-directory _internal", "o", b"", False),
+        ("PYZ.pyz", "z", b"PYZ\x00" + random.Random(90).randbytes(3000), False),
+    ]
+    return build_pe(overlay=build_pyinstaller(members, **kwargs), certificate=certificate)
+
+
+def _pyi(report):
+    return report.data.get("archive", {}).get("pyinstaller")
+
+
+@needs_pefile
+def test_a_pyinstaller_program_is_opened_and_its_members_analysed(write):
+    report = analyse(write("tool.exe", _bundle()))
+    info = _pyi(report)
+    assert info["python"] == "3.12" and info["library"] == "python312.dll"
+    assert info["members"] == 6 and info["scripts"] == ["tool"]
+    assert info["kinds"] == {"script": 2, "module": 1, "binary": 1, "option": 1,
+                             "library archive": 1}
+    assert len(report.children) == 5
+    finding = next(f for f in report.findings if f["key"] == "pyinstaller_bundle")
+    assert finding["severity"] == "low" and "entry script(s) tool" in finding["detail"]
+    script = next(c for c in report.children if c.path.endswith("/tool"))
+    assert any(f["key"] == "urls_present" for f in script.findings)
+
+
+@needs_pefile
+def test_a_signed_pyinstaller_program_is_found_before_its_signature(write):
+    """A signature longer than the 4 KiB the cookie is looked for in: only
+    reading back from where the signature starts finds it."""
+    report = analyse(write("tool.exe", _bundle(certificate=b"\x30\x82" + bytes(6000))))
+    assert _pyi(report)["members"] == 6
+
+
+@needs_pefile
+def test_a_program_inside_a_bundle_named_as_a_document_holds_it(write):
+    report = analyse(write("tool.exe", _bundle([("tool", "s", b"\xe3code", True),
+                                                ("invoice.pdf", "x", build_pe(), True)])))
+    assert report.severity == "high"
+
+
+def test_a_cookie_that_does_not_describe_its_archive_is_not_believed(tmp_path):
+    whole = build_pyinstaller([("tool", "s", b"\xe3code" * 50, True)])
+    path = tmp_path / "a.bin"
+    for data in (b"\x00" * 20 + whole[-88:],                     # starts before the file
+                 whole[:-88] + whole[-88:-80] + struct.pack("!I", len(whole) - 7)
+                 + whole[-76:],                                 # length disagrees
+                 whole + b"\x00" * 5000):                       # cookie not in the last 4 KiB
+        path.write_bytes(data)
+        assert pyinstaller_module.locate(path, len(data)) is None
+    path.write_bytes(whole)
+    assert pyinstaller_module.locate(path, len(whole)) is not None
+
+
+@needs_pefile
+def test_only_a_program_is_opened_as_a_bundle(write):
+    whole = build_pyinstaller([("tool", "s", b"\xe3code" * 50, True)])
+    report = analyse(write("notes.txt", b"plain text " * 500 + whole))
+    assert _pyi(report) is None and not report.children
+
+
+@needs_pefile
+def test_a_member_that_does_not_inflate_is_counted_and_not_staged(write):
+    members = [("tool", "s", b"\xe3code" * 50, True), ("data.bin", "x", b"x" * 500, True)]
+    archive = bytearray(build_pyinstaller(members))
+    archive[len(zlib.compress(b"\xe3code" * 50, 9)) + 2] ^= 0xFF   # inside the second member
+    report = analyse(write("tool.exe", build_pe(overlay=bytes(archive))))
+    assert _pyi(report)["unreadable"] == 1 and len(report.children) == 1
+
+
+@needs_pefile
+def test_a_bundle_member_cannot_escape_the_staging_directory(write):
+    report = analyse(write("tool.exe", _bundle([("..\\..\\evil.exe", "b", build_pe(), False),
+                                                ("tool", "s", b"\xe3code", True)])))
+    assert len(report.children) == 1
+    assert report.data["archive"]["refused"][0]["reason"] == "path escapes the container"
+
+
+def test_a_hostile_table_is_read_in_bounded_time(tmp_path):
+    rng = random.Random(91)
+    path = tmp_path / "a.bin"
+    for table in (rng.randbytes(60000), struct.pack("!IIIIBc", 18, 0, 0, 0, 0, b"x") * 20000,
+                  struct.pack("!IIIIBc", 0xFFFFFFF0, 0, 0, 0, 0, b"x")):
+        cookie = struct.pack("!8sIIII64s", pyinstaller_module.MAGIC, len(table) + 88, 0,
+                             len(table), 312, b"")
+        path.write_bytes(table + cookie)
+        started = time.monotonic()
+        package = pyinstaller_module.locate(path, len(table) + 88)
+        problems = []
+        found = pyinstaller_module.members(path, package, problems)
+        assert len(found) <= 10_000 and time.monotonic() - started < 5
+    # An entry that claims no length would otherwise be read again forever.
+    table = struct.pack("!IIIIBc", 0, 0, 0, 0, 0, b"x") + bytes(14)
+    cookie = struct.pack("!8sIIII64s", pyinstaller_module.MAGIC, len(table) + 88, 0,
+                         len(table), 312, b"")
+    path.write_bytes(table + cookie)
+    problems = []
+    assert pyinstaller_module.members(path, pyinstaller_module.locate(path, len(table) + 88),
+                                      problems) == []
+    assert problems == ["pyinstaller: an entry in the table runs past its end"]
+
+
+def test_the_table_agrees_with_pyinstallers_own_writer_and_reader(tmp_path):
+    """Where PyInstaller is installed: an archive its own writer made reads
+    the same here as through its own reader."""
+    writers = pytest.importorskip("PyInstaller.archive.writers")
+    readers = pytest.importorskip("PyInstaller.archive.readers")
+    sources = []
+    for name, data in (("payload.bin", random.Random(92).randbytes(5000)),
+                       ("notes.txt", b"plain text " * 400)):
+        source = tmp_path / name
+        source.write_bytes(data)
+        sources.append((name, str(source), True, "x"))
+    sources.append(("lib/raw.dat", str(tmp_path / "notes.txt"), False, "x"))
+    archive = tmp_path / "package"
+    writers.CArchiveWriter(str(archive), sources, "python3.dll")
+    program = tmp_path / "tool.exe"
+    program.write_bytes(build_pe() + archive.read_bytes())
+    package = pyinstaller_module.locate(program, program.stat().st_size)
+    found = pyinstaller_module.members(program, package, [])
+    theirs = readers.CArchiveReader(str(program))
+    assert sorted(m.name for m in found) == sorted(theirs.toc)
+    for member in found:
+        assert pyinstaller_module.read(program, member, 1 << 20)[0] == \
+            theirs.extract(member.name)
+
+
+def test_an_entry_whose_data_is_not_in_the_archive_is_left_out(tmp_path):
+    whole = bytearray(build_pyinstaller([("tool", "s", b"\xe3code" * 50, True),
+                                         ("data.bin", "x", b"x" * 500, False)]))
+    package = pyinstaller_module.locate(_write_bytes(tmp_path, bytes(whole)), len(whole))
+    second = package.toc_offset + 32                      # each entry here is 32 bytes
+    struct.pack_into("!I", whole, second + 4, package.toc_offset + 100)
+    path = _write_bytes(tmp_path, bytes(whole))
+    problems = []
+    found = pyinstaller_module.members(path, pyinstaller_module.locate(path, len(whole)),
+                                       problems)
+    assert [m.name for m in found] == ["tool"]
+    assert problems == ["pyinstaller: an entry's data lies outside the archive"]
+
+
+def _write_bytes(tmp_path, data):
+    path = tmp_path / "bundle.bin"
+    path.write_bytes(data)
+    return path
+
+
+@needs_pefile
+def test_a_bundle_member_larger_than_its_allowance_says_so(write):
+    report = analyse(write("tool.exe", _bundle([("tool", "s", b"\xe3code", True),
+                                                ("big.dat", "x", b"x" * 50000, True)])),
+                     config={**DEFAULT_CONFIG, "archive_max_member_bytes": 4096})
+    entry = next(e for e in report.data["archive"]["entries"] if e["name"] == "big.dat")
+    assert entry["truncated"] and entry["bytes_staged"] == 4096

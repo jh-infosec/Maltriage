@@ -1,5 +1,65 @@
 # Changelog
 
+## Version 0.7.23 - what a PyInstaller program carries
+
+### Why
+
+The packed controls gained a PyInstaller program in v0.7.22's run, and it
+was one of the two maltriage did not hold. What it read was PyInstaller's
+bootloader, which is the same in every PyInstaller program, and an overlay
+of compressed bytes. Everything the author wrote is in that overlay: the
+scripts as compiled code, the Python runtime, extension modules and data
+files, in an archive PyInstaller appends to the bootloader. It is also the
+usual wrapper of Python information stealers.
+
+### What it does now
+
+The pipeline looks for PyInstaller's 88-byte cookie in the last 4 KiB of a
+PE, ELF or Mach-O file, or of the bytes before its Authenticode signature
+when it is signed, through the handle it is already reading with. The
+cookie is believed only if the archive it describes starts inside the file
+and keeps its table between its data and the cookie. Such a program is then
+a container: its archive's members are listed, inflated and staged, and
+each is analysed as a child under its own name, the way a help file's pages
+are. What a member says about itself reaches the gate on its own, so a
+program bundled under a document's name holds the bundle.
+
+`pyinstaller_bundle` (`low`) says what was found: the Python version, how
+many files of each kind, and the entry scripts the author wrote, as opposed
+to PyInstaller's own boot scripts and run-time hooks. `low`, because how
+many ordinary programs are PyInstaller programs is a number no corpus here
+has given yet; the Program Files run will.
+
+Not opened: the second archive inside, of library modules ("PYZ"), whose
+index is a marshalled Python object, and `marshal` is not safe on untrusted
+bytes. It is analysed as one member. Scripts are not decompiled; their
+strings are read like any file's. Members are bounded by the archive budget
+like every container's; an entry whose data lies outside the archive, a
+table entry that runs past the table, and a member that does not inflate
+are each reported and left out.
+
+### Checked
+
+- A real PyInstaller 6.22.3 one-file program built here (Linux, Python
+  3.13): all 12 table entries match PyInstaller's own reader by name and
+  length, and the entry script's URL is found in its child.
+- Where PyInstaller is installed, a test builds an archive with its own
+  writer and checks every member against its own reader.
+
+### Expected
+
+Packed controls: the PyInstaller control is opened, but its script only
+prints a line, so it is still not held: recall 44 of 46, unchanged. Program
+Files: `pyinstaller_bundle` gives the first count of PyInstaller programs
+there. The gate may rise a little if a bundled library was itself packed,
+which is a finding about that member, and the per-file keys will say so.
+
+### Tests
+
+1,315 pass, and one skips where PyInstaller is not installed. 11 new
+test cases. Mutation testing: 10 mutants over the reader and its wiring, all
+killed.
+
 ## Version 0.7.22 - the pictures in a program's resources
 
 ### What the drill found

@@ -54,7 +54,7 @@ from typing import Any
 from .base import RandomAccessExtractor
 from .config import config_bool, config_int, config_list
 from .models import mk_finding
-from . import chm, disk, onenote, rtf, xlm
+from . import chm, disk, onenote, pyinstaller, rtf, xlm
 
 #: Families this extractor will open. RAR and 7z are recognised by the
 #: signature table and deliberately not opened: both need a third-party
@@ -327,7 +327,8 @@ class ArchiveExtractor(RandomAccessExtractor):
         if not config_bool(config, "archive_recursion", True):
             return False
         family = ctx.get("family")
-        return family in ARCHIVE_FAMILIES or family in UNSUPPORTED_FAMILIES
+        return (family in ARCHIVE_FAMILIES or family in UNSUPPORTED_FAMILIES
+                or ctx.get("container") == "pyinstaller")
 
     def parse(self, path: Path, ctx: dict[str, Any],
               config: dict[str, Any]) -> dict[str, Any]:
@@ -376,6 +377,9 @@ class ArchiveExtractor(RandomAccessExtractor):
                 self._onenote(path, Path(staging) if staging else None, budget, data, config)
             elif family == "chm":
                 self._chm(path, Path(staging) if staging else None, budget, data, config)
+            elif ctx.get("container") == "pyinstaller":
+                data["format"] = "pyinstaller"
+                self._pyinstaller(path, ctx, Path(staging) if staging else None, budget, data)
             elif family in disk.READERS:
                 self._disk(path, family, Path(staging) if staging else None, budget, data)
             else:
@@ -677,6 +681,63 @@ class ArchiveExtractor(RandomAccessExtractor):
             if data["truncated"]:
                 return
 
+    def _pyinstaller(self, path: Path, ctx: dict[str, Any], staging: Path | None,
+                     budget: Budget, data: dict[str, Any]) -> None:
+        """The files a PyInstaller program carries, each staged as a member.
+
+        The scripts the author wrote are there as compiled code, beside the
+        Python runtime, extension modules and data files; each is analysed as
+        a child under its own name. Entries with no bytes of their own (run
+        time options, dependencies on another program's files, all stored
+        empty) are counted and not staged.
+        """
+        signature = ctx.get("certificate_range")
+        size = ctx.get("size") or path.stat().st_size
+        package = pyinstaller.locate(path, size, signature[0] if signature else None)
+        if package is None:
+            data["parse_errors"].append("pyinstaller: the archive's cookie no longer reads")
+            return
+        found = pyinstaller.members(path, package, data["parse_errors"])
+        kinds: dict[str, int] = {}
+        for member in found:
+            label = pyinstaller.KINDS.get(member.kind, "other")
+            kinds[label] = kinds.get(label, 0) + 1
+        data["pyinstaller"] = {
+            "python": package.python,
+            "library": package.library,
+            "members": len(found),
+            "kinds": kinds,
+            # What the author wrote, as opposed to PyInstaller's own boot
+            # scripts and run-time hooks, whose names it chooses.
+            "scripts": [_display(m.name) for m in found
+                        if m.kind == "s" and not m.name.startswith("pyi")][:32],
+            "unreadable": 0,
+        }
+        for member in found:
+            if member.stored == 0:
+                continue
+            if budget.out_of_time() or not budget.take_listing():
+                data["truncated"] = True
+                return
+            data["member_count"] += 1
+            entry = {"name": _display(member.name), "declared_size": member.size,
+                     "compressed_size": member.stored, "encrypted": False}
+            content = pyinstaller.read(path, member, budget.max_member_bytes)
+            if content is None:
+                data["pyinstaller"]["unreadable"] += 1
+                data["parse_errors"].append("pyinstaller: a compressed member does not inflate")
+                entry["staged"] = False
+                data["entries"].append(entry)
+                continue
+            body, longer = content
+            if longer:
+                # One byte past the allowance, so the copy below sees a member
+                # larger than it may write and says so.
+                body += b"\x00"
+            self._stage(io.BytesIO(body), member.name, entry, staging, budget, data)
+            if data["truncated"]:
+                return
+
     def _stage(self, handle, raw_name: str, entry: dict[str, Any],
                staging: Path | None, budget: Budget, data: dict[str, Any]) -> None:
         if not budget.take_entry():
@@ -854,6 +915,7 @@ class ArchiveExtractor(RandomAccessExtractor):
         out.extend(_rtf_findings(self.name, data))
         out.extend(_onenote_findings(self.name, data))
         out.extend(_chm_findings(self.name, data))
+        out.extend(_pyinstaller_findings(self.name, data))
 
         ratio = _expansion_ratio(data)
         floor = config_int(config, "archive_ratio_floor_bytes", 1048576)
@@ -1050,6 +1112,33 @@ def _chm_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, Any]]:
             "which hh.exe runs; each page's own analysis says what it does", "low",
             evidence=[{"name": "count", "value": info["scripted_pages"]}]))
     return out
+
+
+def _pyinstaller_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, Any]]:
+    """That a program is a PyInstaller bundle, and what it bundles.
+
+    `low`: PyInstaller is an ordinary way to ship a Python program, and how
+    many ordinary programs are built with it is a number a corpus has not
+    yet given. It is said because the bundle is where the program's own code
+    is, which is now analysed member by member, and because it is the usual
+    wrapper of Python information stealers. What a member says about itself
+    reaches the gate on its own.
+    """
+    if data.get("format") != "pyinstaller":
+        return []
+    info = data.get("pyinstaller") or {}
+    kinds = info.get("kinds") or {}
+    scripts = info.get("scripts") or []
+    python = info.get("python")
+    detail = (f"a PyInstaller program{' for Python ' + python if python else ''}: "
+              f"{info.get('members', 0)} bundled file(s)"
+              + (" (" + ", ".join(f"{count} {kind}" for kind, count in sorted(kinds.items()))
+                 + ")" if kinds else "")
+              + (f"; entry script(s) {', '.join(scripts[:4])}" if scripts else "")
+              + ", each analysed as a member")
+    return [mk_finding(extractor, "pyinstaller_bundle", detail, "low",
+                       evidence=[{"name": "members", "value": info.get("members", 0)},
+                                 {"name": "scripts", "value": len(scripts)}])]
 
 
 def _expansion_ratio(data: dict[str, Any]) -> float | None:
