@@ -1,5 +1,88 @@
 # Changelog
 
+## Version 0.7.21 - a PDF stream has to be the PDF's
+
+### What a review found
+
+Since v0.7.19 a hot window inside one of a PDF's streams has been `low`,
+because a stream's bytes are the PDF's own compressed data. But a stream was
+found by searching the raw bytes for `>> stream` and the next `endstream`,
+anywhere in the file: inside another stream's data, and after `%%EOF`. So a
+payload appended to a PDF with an object's worth of text either side of it
+was "a PDF stream", and its hot window went from `medium` to `low`. On 60
+real PDFs with 40 KiB of random bytes appended that way, the 29 where the
+payload stood out at all were all `low` on v0.7.20.
+
+### What a stream has to be now
+
+Its bytes are a region only when all three hold:
+
+- The PDF's cross-reference lists it. The newest `startxref` is read, then
+  every section its `/Prev` and `/XRefStm` name, classic tables and
+  cross-reference streams (with their PNG predictors) alike. The object at
+  a listed offset must carry the listed number, must not start inside
+  another stream's data, and must end before the last `%%EOF`.
+- It is a whole object: `N G obj`, a dictionary read with its strings,
+  hex strings, comments and nesting (so `>> stream` inside a string is
+  text), `stream`, data to `/Length` (direct, or through the object it
+  refers to), `endstream`, `endobj`. A missing or wrong length falls back
+  to the first `endstream`, which can only end it early.
+- Its bytes decode as the filter it declares, and the region stops where
+  they stop: `/FlateDecode` to where the deflate data ends, `/DCTDecode` to
+  the JPEG's end of image, `/JPXDecode` through its boxes and tile parts.
+  Random bytes do not inflate. A stream with no filter, one whose filter has
+  no structure to check (CCITT, JBIG2, LZW, Crypt), or any stream in an
+  encrypted document is scored.
+
+A file whose cross-reference does not read has no regions and is scored as
+before v0.7.19. Its streams are still found, by reading objects in order,
+so its attachments are still counted.
+
+Names are read with their `#xx` escapes decoded, so `/Embedded#46ile` is
+an embedded file, and a file specification inside a compressed object
+stream now names its attachment too. Every cost is bounded per file: the
+dictionary text read, the bytes inflated, the cross-reference rows undone,
+and the `endstream` search, which is shared between objects.
+
+### What it does not judge
+
+What a stream that decodes decodes to. Deflate can store bytes without
+compressing them, so a payload in stored blocks, inside an object the
+cross-reference lists, is still a region, as random bytes in a PNG's image
+data have been since v0.7.17. `filetype.pdf_streams.not_compressing` counts
+the deflate streams of 1 KiB or more that decode to no more bytes than
+they hold, so a corpus can say how often that is ordinary before a rule is
+built on it. On 501 distinct PDFs on the build machine, mostly TeX
+documentation, none has one.
+
+### Reported
+
+`filetype.pdf_streams`: streams found, regions, whether the
+cross-reference was read, whether the document is encrypted, and the count
+above.
+
+### Measured here
+
+The same 501 PDFs: the cross-reference read on all but one, and no
+severity changed against v0.7.20. The walk took 0.8 s for all of them
+(41 MB). The 29 appended payloads above are `medium` again, wrapped in an
+object or not, deflated or not.
+
+### Tests
+
+1,293 pass. 31 new test cases: appended stream syntax with and without its own
+`%%EOF`, an incremental update that is the PDF's, an unlisted object, a
+wrong number, stream syntax inside another stream even when the table
+points at it, an object listed past the last `%%EOF`, no filter, filters
+with nothing to check, deflate followed by random bytes, JPEG and JPEG 2000
+to their ends, an encrypted document, an unreadable cross-reference, name
+escapes, an attachment named in an object stream, strings and nesting in a
+dictionary, indirect and wrong lengths, free entries in a table and a
+cross-reference stream, agreement with qpdf on tables and cross-reference
+streams, the size floor on the count of streams that do not compress, and
+six hostile files read in bounded time. Mutation testing: 23 mutants over
+the new guards, all killed.
+
 ## Version 0.7.20 - the text between a PDF's streams
 
 ### What v0.7.19 got wrong
