@@ -13601,3 +13601,190 @@ def test_only_a_stream_of_a_kilobyte_or_more_is_counted_as_not_compressing():
     large = _stream(_deflated(random.Random(58).randbytes(2000)))
     found = pdf_module.streams(_pdf_document([_CATALOG, small, large]))
     assert [s.not_compressing for s in found] == [False, True]
+
+
+# v0.7.22: a resource section hot only because of the pictures it declares.
+
+from maltriage import pe as pe_module
+from maltriage.fixtures import SECTION_CODE as _CODE, SECTION_DATA as _DATA
+
+
+def _picture(seed, size=12000):
+    return build_png(random.Random(seed).randbytes(size))
+
+
+def _seh(write, data, name="a.exe"):
+    report = analyse(write(name, data))
+    found = [f for f in report.findings if f["key"] == "section_entropy_high"]
+    return (found[0] if found else None), report
+
+
+def _rsrc(report):
+    return next(s for s in report.data["pe"]["sections"] if s["name"] == ".rsrc")
+
+
+@needs_pefile
+def test_a_resource_section_hot_only_from_its_pictures_is_low(write):
+    finding, report = _seh(write, build_pe(resources=[(3, _picture(60)), (14, _picture(61)),
+                                                      (10, _picture(62))]))
+    assert finding["severity"] == "low"
+    assert "image(s) its resource directory declares" in finding["detail"]
+    section = _rsrc(report)
+    assert section["image_resources"] == 3 and section["entropy_ratio_without_images"] < 0.94
+
+
+@needs_pefile
+def test_a_payload_beside_the_pictures_keeps_it_medium(write):
+    finding, report = _seh(write, build_pe(resources=[
+        (3, _picture(63)), (10, random.Random(64).randbytes(30000))]))
+    assert finding["severity"] == "medium"
+    assert _rsrc(report)["entropy_ratio_without_images"] >= 0.94
+
+
+@needs_pefile
+def test_a_resource_section_with_no_directory_keeps_it_medium(write):
+    """The packed-controls stub: random bytes in a section called .rsrc."""
+    finding, report = _seh(write, build_pe(sections=[
+        (".text", _CODE, b"\x90" * 0x400),
+        (".rsrc", _DATA, random.Random(65).randbytes(40000))]))
+    assert finding["severity"] == "medium"
+    assert "entropy_ratio_without_images" not in _rsrc(report)
+
+
+@needs_pefile
+def test_only_a_picture_whose_structure_holds_is_one(write):
+    """Bytes after a picture's end, and random bytes behind a PNG
+    signature, are not the picture's."""
+    appended = _picture(66, 4000) + random.Random(67).randbytes(30000)
+    pretend = b"\x89PNG\r\n\x1a\n" + random.Random(68).randbytes(30000)
+    for name, blob in (("a.exe", appended), ("b.exe", pretend)):
+        finding, _ = _seh(write, build_pe(resources=[(3, _picture(69)), (10, blob)]), name)
+        assert finding["severity"] == "medium", name
+
+
+@needs_pefile
+def test_another_hot_section_keeps_it_medium(write):
+    finding, _ = _seh(write, build_pe(
+        sections=[(".text", _CODE, b"\x90" * 0x400),
+                  (".data", _DATA, random.Random(70).randbytes(30000))],
+        resources=[(3, _picture(71)), (14, _picture(72))]))
+    assert finding["severity"] == "medium"
+    assert ".data" in finding["detail"] and "without the" not in finding["detail"]
+
+
+@needs_pefile
+def test_a_picture_two_resources_share_is_taken_out_once(write):
+    """Two data entries pointing at one picture: subtracting it twice would
+    leave a histogram of negative counts."""
+    data = bytearray(build_pe(resources=[(3, _picture(73)), (3, _picture(74)),
+                                         (10, random.Random(75).randbytes(9000))]))
+    parsed = pefile.PE(data=bytes(data))
+    leaves = [leaf.data.struct for kind in parsed.DIRECTORY_ENTRY_RESOURCE.entries
+              for name in kind.directory.entries for leaf in name.directory.entries]
+    first, second = leaves[0], leaves[1]
+    at = second.get_file_offset()
+    struct.pack_into("<II", data, at, first.OffsetToData, first.Size)
+    section = next(s for s in parsed.sections if s.Name.startswith(b".rsrc"))
+    spans = pe_module.resource_images(
+        bytes(data), parsed.OPTIONAL_HEADER.DATA_DIRECTORY[2].VirtualAddress,
+        {"virtual_address": section.VirtualAddress, "raw_pointer": section.PointerToRawData},
+        section.SizeOfRawData)
+    assert len(spans) == 1
+    _, report = _seh(write, bytes(data))
+    assert 0 <= _rsrc(report)["entropy_ratio_without_images"] <= 1.0
+
+
+@needs_pefile
+@pytest.mark.parametrize("shape", ["a loop", "many entries", "leaves past the section"])
+def test_a_hostile_resource_tree_is_read_in_bounded_time(shape):
+    data = bytearray(build_pe(resources=[(3, _picture(76, 3000))]))
+    parsed = pefile.PE(data=bytes(data))
+    section = next(s for s in parsed.sections if s.Name.startswith(b".rsrc"))
+    root = section.PointerToRawData
+    if shape == "a loop":
+        # The type entry points back at the root directory.
+        struct.pack_into("<I", data, root + 16 + 4, 0x80000000)
+    elif shape == "many entries":
+        struct.pack_into("<HH", data, root + 12, 0, 0xFFFF)
+    else:
+        leaf = root + struct.unpack_from("<I", data, root + 16 + 4)[0] & 0x7FFFFFFF
+        struct.pack_into("<I", data, leaf + 16 + 4, 0x7FFFFFF0)
+    started = time.monotonic()
+    spans = pe_module.resource_images(
+        bytes(data), section.VirtualAddress,
+        {"virtual_address": section.VirtualAddress, "raw_pointer": section.PointerToRawData},
+        section.SizeOfRawData)
+    assert time.monotonic() - started < 5
+    assert all(root <= lo < hi <= root + section.SizeOfRawData for lo, hi in spans)
+
+
+@needs_pefile
+def test_a_resource_whose_data_is_in_another_section_is_not_a_picture_here(write):
+    """A data entry pointing at a picture in `.text`: taking it out of the
+    resource section's histogram would subtract bytes that were never in it."""
+    picture = _picture(77, 20000)
+    data = bytearray(build_pe(sections=[(".text", _CODE, b"\x90" * 0x200 + picture)],
+                              resources=[(3, _picture(78)),
+                                         (10, random.Random(79).randbytes(9000))]))
+    parsed = pefile.PE(data=bytes(data))
+    text = next(s for s in parsed.sections if s.Name.startswith(b".text"))
+    leaf = [leaf.data.struct for kind in parsed.DIRECTORY_ENTRY_RESOURCE.entries
+            for name in kind.directory.entries for leaf in name.directory.entries][-1]
+    section = next(s for s in parsed.sections if s.Name.startswith(b".rsrc"))
+    # An address before the section, chosen so that a reader that did not
+    # check would land its file offset exactly on the picture in `.text`.
+    picture_at = text.PointerToRawData + 0x200
+    rva = section.VirtualAddress - (section.PointerToRawData - picture_at)
+    struct.pack_into("<II", data, leaf.get_file_offset(), rva, len(picture))
+    spans = pe_module.resource_images(
+        bytes(data), section.VirtualAddress,
+        {"virtual_address": section.VirtualAddress, "raw_pointer": section.PointerToRawData},
+        section.SizeOfRawData)
+    assert len(spans) == 1
+    assert all(section.PointerToRawData <= lo for lo, _ in spans)
+
+
+@needs_pefile
+def test_a_section_scored_only_in_part_is_judged_as_before(write):
+    """The figure without the pictures is the section's histogram less
+    theirs, which is only right if the section's was taken whole."""
+    data = build_pe(resources=[(3, _picture(80 + n, 1200)) for n in range(12)])
+    whole = analyse(write("a.exe", data))
+    finding = next(f for f in whole.findings if f["key"] == "section_entropy_high")
+    assert finding["severity"] == "low"
+    report = analyse(write("b.exe", data),
+                     config={**DEFAULT_CONFIG, "pe_region_entropy_bytes": 8192})
+    finding = next(f for f in report.findings if f["key"] == "section_entropy_high")
+    assert finding["severity"] == "medium"
+
+
+@needs_pefile
+def test_a_picture_below_the_third_level_is_not_a_resource():
+    """The loader reads three levels: type, name, language. A directory
+    hung below a language entry, holding a picture no ordinary leaf points
+    at, is not one of the program's resources."""
+    picture = _picture(83, 3000)
+    # A resource whose bytes are a directory of one entry, a data entry, and
+    # a picture, laid out so their addresses can be filled in afterwards.
+    nested = bytearray(16 + 8 + 16) + picture
+    data = bytearray(build_pe(resources=[(3, _picture(84)), (10, bytes(nested))]))
+    parsed = pefile.PE(data=bytes(data))
+    section = next(s for s in parsed.sections if s.Name.startswith(b".rsrc"))
+    leaves = [(kind.id, leaf) for kind in parsed.DIRECTORY_ENTRY_RESOURCE.entries
+              for name in kind.directory.entries for leaf in name.directory.entries]
+    holder = next(leaf for kind, leaf in leaves if kind == 10)
+    blob_rva = holder.data.struct.OffsetToData
+    blob_at = section.PointerToRawData + blob_rva - section.VirtualAddress
+    struct.pack_into("<IIHHHH", data, blob_at, 0, 0, 0, 0, 0, 1)
+    struct.pack_into("<II", data, blob_at + 16, 1, blob_rva - section.VirtualAddress + 24)
+    struct.pack_into("<II", data, blob_at + 24, blob_rva + 40, len(picture))
+    # Hang it below the language entry of the first resource.
+    first = next(leaf for kind, leaf in leaves if kind == 3)
+    entry_at = first.struct.get_file_offset()
+    struct.pack_into("<I", data, entry_at + 4,
+                     0x80000000 | (blob_rva - section.VirtualAddress))
+    spans = pe_module.resource_images(
+        bytes(data), section.VirtualAddress,
+        {"virtual_address": section.VirtualAddress, "raw_pointer": section.PointerToRawData},
+        section.SizeOfRawData)
+    assert spans == []

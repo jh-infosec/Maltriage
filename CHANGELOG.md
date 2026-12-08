@@ -1,5 +1,64 @@
 # Changelog
 
+## Version 0.7.22 - the pictures in a program's resources
+
+### What the drill found
+
+`section_entropy_high` alone held 45 of 2,000 ordinary Program Files
+programs. A drill looked inside each hot section, counts only:
+
+- 19 were a native program's `.rsrc`. Across the held programs, the
+  resources were mostly pictures: 1,787 PNGs, 13 MB in named types alone. Taken out, 8 of the 19
+  sections fell below 0.80 of random. The other 11 stayed hot, held by
+  resources of no format this tool reads (a custom type 256 of 14 MB,
+  type 234, `RT_RCDATA`), which nothing in the file explains.
+- 15 were a .NET assembly's `.text`. All 15 fall below 0.80 without their
+  managed resources, and none does without only the ones whose first bytes
+  name a format. Those resources are where a .NET loader keeps an encrypted
+  payload, and there is no .NET control yet to say what releasing them
+  costs, so they are left as they are.
+- 10 were `.data`, `.rdata` and `.rodata` holding no format header at all.
+
+The same drill on the packed controls: the `.rsrc` stub has no resource
+directory, and its section stays hot whatever is taken out.
+
+### The change
+
+For the section that holds the resource directory, when it is hot, the
+directory is walked (three levels, as the loader reads it, each directory
+once, at most 65,536 entries, and at most four times the section's size in
+resource data looked at), and every PNG, GIF and JPEG it declares inside
+the section is walked to where its own structure ends. The section's
+histogram less those pictures' is scored. If every hot section in a program
+is hot only because of such pictures, `section_entropy_high` is `low`, and
+says how random the section is without them; otherwise it is `medium` as
+before.
+
+So a payload in a resource beside the pictures still holds the program,
+as do bytes after a picture's end inside its resource, random bytes behind
+a PNG signature, a resource whose data lies in another section, a picture
+hung below the third level, and a section with no directory. A section
+scored only in part (over `pe_region_entropy_bytes`) is judged as before,
+because the subtraction is exact only on a whole histogram.
+
+Reported on the section: `image_resources`, `image_resource_bytes` and
+`entropy_ratio_without_images`.
+
+### Expected
+
+Program Files from 3.4% to about 3.0%: up to 8 of the 45, fewer if some of
+the 8 were released in the drill by cabinet or other archives in their
+resources, which this rule does not take at their word. Packed controls
+unchanged.
+
+### Tests
+
+1,305 pass. 12 new test cases, nine of which fail on v0.7.21; the other
+three pin what stays `medium`. Mutation testing: 11 mutants, 9 killed. The two
+survivors are the visited-directory set and the entry cap, each a bound on
+work that the depth limit and the other bound also keep finite, so neither
+changes a result a test can see.
+
 ## Version 0.7.21 - a PDF stream has to be the PDF's
 
 ### What a review found
