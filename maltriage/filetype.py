@@ -110,15 +110,16 @@ class FileTypeExtractor(HeaderExtractor):
             if image_end:
                 ctx["format_regions"] = [(0, image_end)]
                 ctx["format_regions_kind"] = "the image data"
-        embedded_files = None
+        walk = None
         if family == "pdf" and size:
-            # Every stream but an embedded file's: page content, fonts and
-            # pictures are the PDF's own compressed data; an attachment is
-            # somebody else's file, and stays scored.
-            found = pdf.regions(path, size,
-                                config_int(config, "pdf_max_walk_bytes", 67108864))
-            if found is not None:
-                ctx["format_regions"], embedded_files = found
+            # Every stream the PDF's cross-reference lists, whose bytes
+            # decode as the filter it declares, but an embedded file's:
+            # page content, fonts and pictures are the PDF's own compressed
+            # data; an attachment is somebody else's file, and stays scored.
+            walk = pdf.regions(path, size,
+                               config_int(config, "pdf_max_walk_bytes", 67108864))
+            if walk is not None:
+                ctx["format_regions"] = walk.regions
                 ctx["format_regions_kind"] = "a PDF stream"
         if family == "pe" and size:
             found = certificate_range(header, size)
@@ -135,8 +136,18 @@ class FileTypeExtractor(HeaderExtractor):
             "extension": path.suffix.lower(),
             "header_hex": header[:16].hex(),
         }
-        if embedded_files is not None:
-            out["pdf_embedded_files"] = embedded_files
+        if walk is not None:
+            out["pdf_embedded_files"] = walk.embedded
+            # How the streams were read, so a report says why a hot stream
+            # was or was not the PDF's: a file whose cross-reference did not
+            # read has no regions at all.
+            out["pdf_streams"] = {
+                "streams": walk.streams,
+                "regions": len(walk.regions),
+                "cross_reference": walk.cross_reference,
+                "encrypted": walk.encrypted,
+                "not_compressing": walk.not_compressing,
+            }
         return out
 
     def findings(self, data: dict[str, Any], config: dict[str, Any]) -> list[dict[str, Any]]:

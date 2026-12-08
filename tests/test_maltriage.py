@@ -13020,12 +13020,18 @@ def test_an_unknown_mode_that_is_not_one_is_reported():
 from maltriage import pdf as pdf_module
 from maltriage.fixtures import build_pdf
 
-_PDF_TEXT = (b"/Filter /FlateDecode", b"BT /F1 12 Tf 72 720 Td (Hello, this is page text.) Tj ET\n" * 600)
+_PDF_TEXT = (b"", b"BT /F1 12 Tf 72 720 Td (Hello, this is page text.) Tj ET\n" * 600)
+
+
+def _deflated(data):
+    """Bytes that inflate: what a FlateDecode stream holds. Random bytes go
+    through zlib in stored blocks and stay as hot as they were."""
+    return zlib.compress(data, 9)
 
 
 def _pdf_with(entries=b"/Filter /FlateDecode", appended=b"", catalog_extra=b"", data=None):
-    """Quiet page text, and one stream of compressed-looking bytes."""
-    data = random.Random(18).randbytes(24000) if data is None else data
+    """Quiet page text, and one stream of compressed bytes."""
+    data = _deflated(random.Random(18).randbytes(24000)) if data is None else data
     return build_pdf([_PDF_TEXT, (entries, data)], appended=appended, catalog_extra=catalog_extra)
 
 
@@ -13070,12 +13076,12 @@ def test_a_stream_is_exactly_its_data():
     assert [data[s.start:s.end] for s in found] == [b"first", b"second", b""]
 
 
-def test_endstream_inside_the_data_can_only_end_a_region_early(write):
-    """What a region does not cover is scored: the safe direction."""
+def test_bytes_that_do_not_decode_as_their_filter_are_not_a_region(write):
+    """v0.7.21: saying `/FlateDecode` does not make random bytes the PDF's."""
     hot = random.Random(20).randbytes(24000)
-    report = analyse(write("a.pdf", _pdf_with(data=b"endstream" + hot)))
-    assert report.data["entropy"]["hot_outside_format_regions"] > 0
+    report = analyse(write("a.pdf", _pdf_with(data=hot)))
     assert _pdf_hotspot(report)["severity"] == "medium"
+    assert report.data["filetype"]["pdf_streams"]["regions"] == 0
 
 
 def test_a_file_that_is_not_a_pdf_has_no_streams():
@@ -13197,8 +13203,401 @@ def test_a_pdf_of_many_small_streams_is_the_pdfs(write):
     with their dictionaries between them adding up past a sixteenth."""
     rng = random.Random(27)
     entries = b"/Type /XObject /Subtype /Image /Width 10 /Height 50 /BitsPerComponent 8 " \
-              b"/ColorSpace /DeviceRGB /Decode [0 1 0 1 0 1] /Interpolate false " * 3
-    streams = [_PDF_TEXT] + [(entries, rng.randbytes(1500)) for _ in range(24)] + [_PDF_TEXT]
+              b"/ColorSpace /DeviceRGB /Decode [0 1 0 1 0 1] /Interpolate false " * 3 + \
+              b"/Filter /FlateDecode"
+    streams = [_PDF_TEXT] + [(entries, _deflated(rng.randbytes(1500))) for _ in range(24)] \
+        + [_PDF_TEXT]
     report = analyse(write("a.pdf", build_pdf(streams)))
     finding = _pdf_hotspot(report)
     assert finding is not None and finding["severity"] == "low"
+    assert "high_file_entropy" not in {f["key"] for f in report.findings}
+
+
+# v0.7.21: a stream is the PDF's when its cross-reference lists it, it is a
+# whole object, and its bytes decode as the filter it declares.
+
+from maltriage.fixtures import build_jpeg
+
+
+def _pdf_document(bodies, listed=None, numbers=None, trailer=b"", appended=b"", free=()):
+    """A PDF of the given object bodies, with a classic cross-reference
+    table listing the ones in `listed` (all by default) under the numbers in
+    `numbers` (1, 2, ... by default), so a test can leave an object out of
+    the table or give the table a number the object does not carry."""
+    out = bytearray(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+    offsets = []
+    for number, body in enumerate(bodies, start=1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % number + body + b"\nendobj\n"
+    table = len(out)
+    out += b"xref\n0 1\n0000000000 65535 f \n"
+    for index, offset in enumerate(offsets):
+        if listed is None or index in listed:
+            number = numbers[index] if numbers else index + 1
+            out += b"%d 1\n%010d 00000 %s \n" % (number, offset, b"f" if index in free else b"n")
+    out += (b"trailer\n<< /Size %d /Root 1 0 R " % (len(bodies) + 1) + trailer +
+            b">>\nstartxref\n%d\n%%%%EOF\n" % table)
+    return bytes(out) + appended
+
+
+def _stream(data, entries=b"/Filter /FlateDecode"):
+    return b"<< " + entries + b" /Length %d >>\nstream\n" % len(data) + data + b"\nendstream"
+
+
+_CATALOG = b"<< /Type /Catalog >>"
+_QUIET = _stream(_PDF_TEXT[1], b"")
+
+
+def _hot_pdf(write, data, name="a.pdf"):
+    report = analyse(write(name, data))
+    return _pdf_hotspot(report)["severity"], report
+
+
+def test_a_listed_stream_that_inflates_is_the_pdfs(write):
+    severity, report = _hot_pdf(write, _pdf_document(
+        [_CATALOG, _QUIET, _stream(_deflated(random.Random(30).randbytes(24000))), _QUIET]))
+    assert severity == "low"
+    assert report.data["filetype"]["pdf_streams"] == {
+        "streams": 3, "regions": 1, "cross_reference": True, "encrypted": False,
+        "not_compressing": 1}
+
+
+def test_stream_syntax_appended_after_the_end_is_not_a_region(write):
+    """The shape the review found: an object's worth of text either side of
+    a payload, after `%%EOF`, with or without one of its own."""
+    fake = b"9 0 obj\n" + _stream(_deflated(random.Random(31).randbytes(24000))) + b"\nendobj\n"
+    for tail in (b"", b"%%EOF\n"):
+        data = _pdf_document([_CATALOG, _QUIET, _QUIET], appended=b"\x00" * 9000 + fake + tail)
+        severity, report = _hot_pdf(write, data)
+        assert severity == "medium"
+        assert report.data["filetype"]["pdf_streams"]["regions"] == 0
+        assert [s.listed for s in pdf_module.streams(data)] == [True, True]
+
+
+def test_an_incremental_update_is_the_pdfs_own(write):
+    """The same object, appended with a cross-reference section of its own
+    that names the one before: an ordinary saved edit, and a region."""
+    base = _pdf_document([_CATALOG, _QUIET, _QUIET])
+    previous = int(re.findall(rb"startxref\n(\d+)", base)[-1])
+    at = len(base)
+    update = b"9 0 obj\n" + _stream(_deflated(random.Random(32).randbytes(24000))) + b"\nendobj\n"
+    table = at + len(update)
+    update += (b"xref\n9 1\n%010d 00000 n \ntrailer\n<< /Size 10 /Root 1 0 R /Prev %d >>\n"
+               b"startxref\n%d\n%%%%EOF\n" % (at, previous, table))
+    severity, report = _hot_pdf(write, base + update)
+    assert severity == "low"
+    assert report.data["filetype"]["pdf_streams"]["streams"] == 3
+
+
+def test_a_stream_the_cross_reference_does_not_list_is_not_a_region(write):
+    hot = _stream(_deflated(random.Random(33).randbytes(24000)))
+    severity, _ = _hot_pdf(write, _pdf_document([_CATALOG, _QUIET, hot, _QUIET], listed={0, 1, 3}))
+    assert severity == "medium"
+
+
+def test_an_object_that_is_not_the_number_listed_is_not_a_region(write):
+    hot = _stream(_deflated(random.Random(34).randbytes(24000)))
+    severity, _ = _hot_pdf(write, _pdf_document([_CATALOG, _QUIET, hot, _QUIET],
+                                            numbers=[1, 2, 7, 4]))
+    assert severity == "medium"
+
+
+def test_stream_syntax_inside_another_streams_data_is_not_an_object(write):
+    """A quiet stream carrying a whole object's text around a deflated
+    payload; even with the table pointing into it, the inner object is the
+    outer stream's bytes."""
+    inner = b"\n9 0 obj\n" + _stream(_deflated(random.Random(35).randbytes(24000))) + b"\nendobj\n"
+    outer = b"q Q\n" * 2000 + inner + b"q Q\n" * 2000
+    data = _pdf_document([_CATALOG, _stream(outer, b""), _QUIET])
+    severity, _ = _hot_pdf(write, data)
+    assert severity == "medium"
+    # Now make the table list the inner object too.
+    inner_at = data.index(b"9 0 obj")
+    table = int(re.findall(rb"startxref\n(\d+)", data)[-1])
+    forged = data[:table] + data[table:].replace(
+        b"trailer", b"9 1\n%010d 00000 n \ntrailer" % inner_at, 1)
+    assert pdf_module.cross_reference(forged) >= {(9, inner_at)}
+    assert all(s.number != 9 for s in pdf_module.streams(forged))
+    severity, _ = _hot_pdf(write, forged, "b.pdf")
+    assert severity == "medium"
+
+
+def test_a_stream_with_no_filter_is_not_a_region(write):
+    severity, _ = _hot_pdf(write, _pdf_document(
+        [_CATALOG, _QUIET, _stream(random.Random(36).randbytes(24000), b""), _QUIET]))
+    assert severity == "medium"
+
+
+def test_a_filter_with_nothing_to_check_is_not_a_region(write):
+    for name in (b"JBIG2Decode", b"CCITTFaxDecode", b"LZWDecode", b"Crypt"):
+        severity, _ = _hot_pdf(write, _pdf_document(
+            [_CATALOG, _QUIET, _stream(random.Random(37).randbytes(24000),
+                                       b"/Filter /" + name), _QUIET]))
+        assert severity == "medium", name
+
+
+def test_only_the_bytes_that_inflate_are_a_region(write):
+    """Deflate data with random bytes after its end, inside one stream."""
+    data = _deflated(b"q Q\n" * 3000) + random.Random(38).randbytes(24000)
+    found = pdf_module.streams(_pdf_document([_CATALOG, _QUIET, _stream(data), _QUIET]))
+    stream = found[1]
+    assert stream.decoded_to - stream.start == len(_deflated(b"q Q\n" * 3000))
+    severity, _ = _hot_pdf(write, _pdf_document([_CATALOG, _QUIET, _stream(data), _QUIET]))
+    assert severity == "medium"
+
+
+def test_a_jpeg_stream_is_a_region_to_its_end_of_image(write):
+    picture = build_jpeg(random.Random(39).randbytes(24000))
+    severity, _ = _hot_pdf(write, _pdf_document(
+        [_CATALOG, _QUIET, _stream(picture, b"/Filter /DCTDecode"), _QUIET]))
+    assert severity == "low"
+    appended = picture + random.Random(40).randbytes(24000)
+    severity, _ = _hot_pdf(write, _pdf_document(
+        [_CATALOG, _QUIET, _stream(appended, b"/Filter /DCTDecode"), _QUIET]), "b.pdf")
+    assert severity == "medium"
+
+
+def _codestream(tile):
+    siz = b"\x00\x00" + struct.pack(">IIIIIIII", 64, 64, 0, 0, 64, 64, 0, 0) + \
+        b"\x00\x01\x07\x01\x01"
+    main = b"\xff\x4f" + b"\xff\x51" + struct.pack(">H", len(siz) + 2) + siz
+    part = b"\xff\x93" + tile
+    sot = b"\xff\x90" + struct.pack(">HHIBB", 10, 0, 12 + len(part), 0, 1)
+    return main + sot + part + b"\xff\xd9"
+
+
+def test_a_jpeg_2000_stream_is_walked_through_its_tile_parts(write):
+    tile = random.Random(41).randbytes(24000)
+    for picture in (_codestream(tile),
+                    b"\x00\x00\x00\x0cjP  \r\n\x87\n" +
+                    struct.pack(">I", 8 + len(_codestream(tile))) + b"jp2c" + _codestream(tile)):
+        severity, _ = _hot_pdf(write, _pdf_document(
+            [_CATALOG, _QUIET, _stream(picture, b"/Filter /JPXDecode"), _QUIET]))
+        assert severity == "low"
+    severity, _ = _hot_pdf(write, _pdf_document(
+        [_CATALOG, _QUIET, _stream(b"\xff\x4f\xff\x51" + tile + b"\xff\xd9",
+                                   b"/Filter /JPXDecode"), _QUIET]), "b.pdf")
+    assert severity == "medium"
+
+
+def test_an_encrypted_pdfs_streams_are_not_regions(write):
+    severity, report = _hot_pdf(write, _pdf_document(
+        [_CATALOG, _QUIET, _stream(_deflated(random.Random(42).randbytes(24000))), _QUIET],
+        trailer=b"/Encrypt 9 0 R "))
+    assert severity == "medium" and report.data["filetype"]["pdf_streams"]["encrypted"]
+
+
+def test_a_pdf_whose_cross_reference_does_not_read_has_no_regions(write):
+    """Scored as before v0.7.19; its attachment is still counted."""
+    data = _pdf_document([_CATALOG, _QUIET,
+                      _stream(_deflated(random.Random(43).randbytes(24000)),
+                              b"/Type /EmbeddedFile /Filter /FlateDecode"),
+                      _stream(_deflated(random.Random(44).randbytes(24000))), _QUIET])
+    broken = re.sub(rb"startxref\n\d+", b"startxref\n12", data)
+    severity, report = _hot_pdf(write, broken)
+    assert severity == "medium"
+    assert report.data["filetype"]["pdf_embedded_files"] == 1
+    assert report.data["filetype"]["pdf_streams"]["cross_reference"] is False
+    assert report.data["filetype"]["pdf_streams"]["regions"] == 0
+
+
+def test_names_are_read_with_their_escapes(write):
+    data = _pdf_document([_CATALOG, _QUIET,
+                      _stream(_deflated(random.Random(45).randbytes(24000)),
+                              b"/Type /Embedded#46ile /Fi#6cter /Fl#61teDecode"), _QUIET])
+    found = pdf_module.streams(data)
+    assert found[1].embedded
+    _, report = _hot_pdf(write, data)
+    assert report.data["filetype"]["pdf_embedded_files"] == 1
+
+
+def test_an_attachment_named_inside_an_object_stream_is_found():
+    """A modern writer puts the file specification in a compressed object
+    stream, where a search of the file's text cannot see it."""
+    specification = b"6 0 << /Type /Filespec /F (a.exe) /EF << /F 3 0 R >> >>"
+    data = _pdf_document([_CATALOG, _QUIET,
+                      _stream(_deflated(random.Random(46).randbytes(24000))),
+                      _stream(_deflated(specification),
+                              b"/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode")])
+    assert [s.embedded for s in pdf_module.streams(data)] == [False, True, False]
+
+
+def test_a_dictionary_is_read_with_its_strings_and_nesting():
+    """`>> stream` inside a string, and a `/Length` inside a nested
+    dictionary, are not the stream's."""
+    body = _deflated(random.Random(47).randbytes(3000))
+    entries = (b"/Title (a >> stream \\) still a string) /DecodeParms << /Length 5 >> "
+               b"/Filter /FlateDecode % a comment >> stream\n")
+    data = _pdf_document([_CATALOG, b"<< " + entries + b" /Length %d >>\nstream\n" % len(body)
+                      + body + b"\nendstream"])
+    (stream,) = pdf_module.streams(data)
+    assert data[stream.start:stream.end] == body and stream.decoded_to == stream.end
+
+
+def test_an_indirect_length_is_followed_and_a_wrong_one_falls_back():
+    body = _deflated(random.Random(48).randbytes(3000))
+    indirect = b"<< /Filter /FlateDecode /Length 3 0 R >>\nstream\n" + body + b"\nendstream"
+    data = _pdf_document([_CATALOG, indirect, b"%d" % len(body)])
+    assert [data[s.start:s.end] for s in pdf_module.streams(data)] == [body]
+    wrong = b"<< /Filter /FlateDecode /Length 99999 >>\nstream\n" + body + b"\nendstream"
+    data = _pdf_document([_CATALOG, wrong])
+    assert [data[s.start:s.end] for s in pdf_module.streams(data)] == [body]
+
+
+def test_the_cross_reference_agrees_with_qpdf(tmp_path):
+    """pikepdf writes a table, then cross-reference streams with predictors
+    and object streams; every stream qpdf reads is listed, and every
+    deflated stream is a region exactly as long as its raw bytes."""
+    pikepdf = pytest.importorskip("pikepdf")
+    rng = random.Random(49)
+    document = pikepdf.new()
+    for _ in range(3):
+        document.add_blank_page()
+    for page in document.pages:
+        page.Contents = pikepdf.Stream(document, b"q 1 0 0 1 0 0 cm Q\n" * 400)
+        picture = pikepdf.Stream(document, rng.randbytes(6000))
+        picture.Type, picture.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+        page.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im0=picture))
+    for mode in (pikepdf.ObjectStreamMode.disable, pikepdf.ObjectStreamMode.generate):
+        path = tmp_path / f"{mode}.pdf"
+        document.save(path, object_stream_mode=mode, compress_streams=True)
+        data = path.read_bytes()
+        listed = {number for number, _ in pdf_module.cross_reference(data)}
+        reread = pikepdf.open(path)  # binary API
+        raws = []
+        for obj in reread.objects:
+            if isinstance(obj, pikepdf.Stream) and obj.get("/Type") != "/XRef":
+                assert obj.objgen[0] in listed
+                if obj.get("/Filter") == "/FlateDecode":
+                    raws.append(len(obj.read_raw_bytes()))
+        walk = pdf_module.regions(path, len(data), 1 << 30)
+        assert walk.cross_reference
+        # The rest is the cross-reference stream, which qpdf does not list.
+        own = sum(1 for s in pdf_module.streams(data)
+                  if re.search(rb"/Type\s*/XRef", s.dictionary))
+        lengths = collections.Counter(n for _, n in walk.regions)
+        assert collections.Counter(raws) <= lengths
+        assert len(walk.regions) == len(raws) + own
+
+
+@pytest.mark.parametrize("shape", ["unclosed dictionaries", "no endstream", "open /EF",
+                                   "a /Prev loop", "a cross-reference stream of nothing",
+                                   "a table that claims a million entries"])
+def test_a_hostile_pdf_is_read_in_bounded_time(shape):
+    """Every cost here is driven by what the file says, so each is bounded
+    per file rather than per object."""
+    head = b"%PDF-1.7\n"
+    if shape == "unclosed dictionaries":
+        data = head + b"".join(b"%d 0 obj\n<< /A " % n + b"x" * 40 + b"\n" for n in range(60000))
+    elif shape == "no endstream":
+        data = head + b"".join(b"%d 0 obj\n<< >>\nstream\n" % n + b"x" * 30 + b"\n"
+                               for n in range(60000))
+    elif shape == "open /EF":
+        data = head + b"/EF << 1 0 R " * 200000
+    elif shape == "a /Prev loop":
+        data = head + b"xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Prev 9 /Size 1 >>\n" \
+                      b"startxref\n9\n%%EOF\n"
+    elif shape == "a cross-reference stream of nothing":
+        body = b"<< /Type /XRef /W [1 4 2] /Size 99999999 /Index [0 99999999] /Length 0 >>"
+        data = head + b"1 0 obj\n" + body + b"\nstream\n\nendstream\nendobj\n" \
+            b"startxref\n9\n%%EOF\n"
+    else:
+        data = head + b"xref\n0 1000000\n0000000000 65535 f \ntrailer\n<< >>\nstartxref\n9\n%%EOF\n"
+    started = time.monotonic()
+    for s in pdf_module.streams(data) or []:
+        assert 0 <= s.start <= s.end <= len(data)
+    assert time.monotonic() - started < 10
+
+
+def test_an_object_listed_past_the_last_eof_is_not_a_region(write):
+    """A table may point anywhere; what follows the last `%%EOF` is
+    appended, whatever points at it."""
+    base = _pdf_document([_CATALOG, _QUIET, _QUIET])
+    table = int(re.findall(rb"startxref\n(\d+)", base)[-1])
+    at = len(base) + 9000
+    forged = base[:table] + base[table:].replace(b"trailer", b"9 1\n%010d 00000 n \ntrailer" % at, 1)
+    forged = forged + b"\x00" * (at - len(forged)) + b"9 0 obj\n" + \
+        _stream(_deflated(random.Random(50).randbytes(24000))) + b"\nendobj\n" + b"\x00" * 9000
+    assert any(s.number == 9 for s in pdf_module.streams(forged))
+    severity, report = _hot_pdf(write, forged)
+    assert severity == "medium" and report.data["filetype"]["pdf_streams"]["regions"] == 0
+
+
+def test_a_stream_object_that_never_ends_is_not_one():
+    body = _deflated(random.Random(51).randbytes(3000))
+    whole = _pdf_document([_CATALOG, _stream(body)])
+    assert len(pdf_module.streams(whole)) == 1
+    at = whole.index(b"endstream")
+    for cut in (b"endobj", b"endstream"):
+        where = whole.index(cut, at)
+        broken = whole[:where] + b" " * len(cut) + whole[where + len(cut):]
+        assert pdf_module.streams(broken) == []
+
+
+def test_a_free_entry_is_not_an_object():
+    hot = _stream(_deflated(random.Random(52).randbytes(3000)))
+    data = _pdf_document([_CATALOG, hot, hot], free={2})
+    assert [s.number for s in pdf_module.streams(data)] == [2]
+
+
+def _xref_stream_pdf(bodies, kinds):
+    """Objects listed by an unfiltered cross-reference stream, `/W [1 4 2]`,
+    each entry of the kind given: 1 in use, 0 free, 2 in an object stream."""
+    out = bytearray(b"%PDF-1.7\n")
+    offsets = []
+    for number, body in enumerate(bodies, start=1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % number + body + b"\nendobj\n"
+    rows = b"\x00" + struct.pack(">IH", 0, 65535)
+    for offset, kind in zip(offsets, kinds):
+        rows += bytes([kind]) + struct.pack(">IH", offset, 0)
+    number = len(bodies) + 1
+    at = len(out)
+    rows += b"\x01" + struct.pack(">IH", at, 0)
+    out += (b"%d 0 obj\n<< /Type /XRef /W [1 4 2] /Size %d /Root 1 0 R /Length %d >>\n"
+            b"stream\n" % (number, number + 1, len(rows)) + rows +
+            b"\nendstream\nendobj\nstartxref\n%d\n%%%%EOF\n" % at)
+    return bytes(out)
+
+
+def test_a_cross_reference_stream_lists_only_objects_in_use():
+    hot = _stream(_deflated(random.Random(53).randbytes(3000)))
+    for kinds, expected in (([1, 1, 1], [2, 3]), ([1, 1, 0], [2]), ([1, 2, 1], [3])):
+        data = _xref_stream_pdf([_CATALOG, hot, hot], kinds)
+        numbers = [s.number for s in pdf_module.streams(data)
+                   if not re.search(rb"/Type\s*/XRef", s.dictionary)]
+        assert numbers == expected, kinds
+
+
+def test_a_value_is_never_read_past_a_string_or_a_nested_dictionary():
+    body = _deflated(random.Random(54).randbytes(3000))
+    for entries in (b"/Type (x) /EmbeddedFile /Filter /FlateDecode",
+                    b"/Filter << /A 1 >> /FlateDecode"):
+        data = _pdf_document([_CATALOG, _stream(body, entries)])
+        (stream,) = pdf_module.streams(data)
+        assert not stream.embedded
+        assert ("Type" in entries.decode()) == (stream.decoded_to is not None)
+
+
+def test_a_jpeg_2000_stream_is_a_region_only_to_its_own_end(write):
+    """Random bytes inside the codestream's box after its end of
+    codestream, and random bytes after an end of codestream that happen to
+    end with one: neither is the picture's."""
+    tile = random.Random(55).randbytes(24000)
+    tail = random.Random(56).randbytes(24000)
+    inside_box = _codestream(tile) + tail
+    boxed = (b"\x00\x00\x00\x0cjP  \r\n\x87\n" + struct.pack(">I", 8 + len(inside_box)) +
+             b"jp2c" + inside_box)
+    for picture in (boxed, _codestream(tile) + tail + b"\xff\xd9"):
+        severity, _ = _hot_pdf(write, _pdf_document(
+            [_CATALOG, _QUIET, _stream(picture, b"/Filter /JPXDecode"), _QUIET]))
+        assert severity == "medium"
+
+
+def test_only_a_stream_of_a_kilobyte_or_more_is_counted_as_not_compressing():
+    """Deflate's few bytes of overhead make every short stream decode to no
+    more than it holds; on 501 ordinary PDFs no stream of 1 KiB or more did."""
+    small = _stream(_deflated(random.Random(57).randbytes(200)))
+    large = _stream(_deflated(random.Random(58).randbytes(2000)))
+    found = pdf_module.streams(_pdf_document([_CATALOG, small, large]))
+    assert [s.not_compressing for s in found] == [False, True]
