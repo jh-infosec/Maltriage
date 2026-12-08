@@ -21,8 +21,10 @@ from pathlib import Path
 from typing import Any
 
 from . import apis
+from . import images
 from .base import (ParserUnavailable, RandomAccessExtractor, _share_budget,
                    region_entropy, safe_text)
+from .entropy import byte_counts, entropy_from_counts, ratio as _ratio
 from .config import config_int, config_list, config_ratio
 from .models import mk_finding
 
@@ -194,6 +196,7 @@ SUBSYSTEM_NATIVE = 1
 MAGIC_PE32_PLUS = 0x20B
 
 DIRECTORY_IMPORT = 1
+DIRECTORY_RESOURCE = 2
 # The certificate table's data directory entry holds a file offset rather
 # than an RVA, which is the one exception in the table and a standing trap.
 DIRECTORY_SECURITY = 4
@@ -361,6 +364,8 @@ class PEExtractor(RandomAccessExtractor):
             problems.append(
                 "sections: the entropy budget ran out, so "
                 f"{len(starved)} section(s) were not scored: {', '.join(starved[:8])}")
+        attempt("resource images", lambda: _explain_resources(
+            pe, data["sections"], config), None)
         data["entry_point_section"] = _section_for_rva(
             data["sections"], optional.AddressOfEntryPoint)
 
@@ -752,7 +757,29 @@ class PEExtractor(RandomAccessExtractor):
 
         hot = [s for s in sections
                if s.get("entropy_ratio") is not None and s["entropy_ratio"] >= threshold]
-        if hot:
+        explained = [s for s in hot if s.get("entropy_ratio_without_images") is not None
+                     and s["entropy_ratio_without_images"] < threshold]
+        if hot and len(explained) == len(hot):
+            # The resource section of an ordinary program, hot because of
+            # the pictures in it: 8 of the 19 Program Files programs held by
+            # a hot `.rsrc` alone were below 0.80 of random without their
+            # images. What its directory does not declare as a picture is
+            # still judged, so a payload beside the pictures, or one with no
+            # directory around it, keeps this `medium`.
+            out.append(mk_finding(self.name, "section_entropy_high",
+                "high-entropy section(s): " + ", ".join(
+                    f"{s['name']} at {s['entropy_ratio']} of random, "
+                    f"{s['entropy_ratio_without_images']} without the "
+                    f"{s['image_resources']} PNG, GIF and JPEG image(s) its resource "
+                    "directory declares" for s in hot) +
+                "; the pictures are compressed, and the rest of the section is not",
+                "low",
+                evidence=[{"name": f"{s['name']}.entropy_ratio",
+                           "value": s["entropy_ratio"]} for s in hot] +
+                         [{"name": f"{s['name']}.entropy_ratio_without_images",
+                           "value": s["entropy_ratio_without_images"]} for s in hot],
+                discriminator=", ".join(s["name"] for s in hot)))
+        elif hot:
             out.append(mk_finding(self.name, "section_entropy_high",
                 "high-entropy section(s): " + ", ".join(
                     f"{s['name']} at {s['entropy_ratio']} of random" for s in hot) +
@@ -1003,6 +1030,110 @@ def _section_for_rva(sections: list[dict[str, Any]], rva: int) -> str | None:
         if start <= rva < start + span:
             return section["name"]
     return None
+
+
+_RESOURCE_MAX_ENTRIES = 65536
+_IMAGE_MAGIC = ((b"\x89PNG\r\n\x1a\n", "png"), (b"GIF8", "gif"), (b"\xff\xd8\xff", "jpeg"))
+
+
+def resource_images(data, directory_rva: int, section: dict[str, Any],
+                    length: int) -> list[tuple[int, int]]:
+    """The file spans of every PNG, GIF and JPEG the resource directory at
+    `directory_rva` declares inside `section`, each walked to where its own
+    structure ends, merged so no byte is counted twice.
+
+    The directory is walked here rather than by pefile, three levels deep,
+    with each directory visited once and a bound on entries, because a
+    resource tree is a structure the file author draws and can draw as a
+    loop. A resource whose data is not inside this section, or whose bytes
+    are not an image whose structure holds, is not an image here. Every
+    bound fails towards fewer images, so towards the section being judged
+    as it was.
+    """
+    va, raw = section["virtual_address"], section["raw_pointer"]
+    if not va <= directory_rva < va + length:
+        return []
+    root = raw + directory_rva - va
+    end = raw + length
+    # Bytes of resource data looked at, across every leaf: a tree can point
+    # thousands of leaves at the same large blob.
+    budget = 4 * length
+    spans, stack, seen, entries = [], [(0, 0)], set(), 0
+    while stack:
+        relative, depth = stack.pop()
+        at = root + relative
+        if relative in seen or at + 16 > end:
+            continue
+        seen.add(relative)
+        named, numbered = struct.unpack_from("<HH", data, at + 12)
+        for index in range(named + numbered):
+            entry = at + 16 + 8 * index
+            entries += 1
+            if entries > _RESOURCE_MAX_ENTRIES or entry + 8 > end:
+                break
+            target = struct.unpack_from("<I", data, entry + 4)[0]
+            if target & 0x80000000:
+                if depth < 2:
+                    stack.append((target & 0x7FFFFFFF, depth + 1))
+                continue
+            leaf = root + target
+            if leaf + 8 > end:
+                continue
+            rva, size = struct.unpack_from("<II", data, leaf)
+            if not (va <= rva and rva + size <= va + length) or size < 8 or size > budget:
+                continue
+            budget -= size
+            start = raw + rva - va
+            blob = bytes(data[start:start + size])
+            kind = next((name for magic, name in _IMAGE_MAGIC if blob.startswith(magic)), None)
+            image_end = images._WALKERS[kind](blob) if kind else None
+            if image_end:
+                spans.append((start, start + image_end))
+    merged: list[tuple[int, int]] = []
+    for lo, hi in sorted(spans):
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _explain_resources(pe, sections: list[dict[str, Any]], config: dict[str, Any]) -> None:
+    """For a hot section holding the resource directory, how random it is
+    without the images that directory declares.
+
+    Only a section scored whole is judged: the figure is the section's
+    histogram less the images', which is exact only if the first is.
+    """
+    threshold = config_ratio(config, "pe_section_entropy_ratio", 0.94)
+    floor = config_int(config, "entropy_min_window_bytes", 256)
+    directories = pe.OPTIONAL_HEADER.DATA_DIRECTORY
+    if len(directories) <= DIRECTORY_RESOURCE:
+        return
+    directory_rva = directories[DIRECTORY_RESOURCE].VirtualAddress
+    data = pe.__data__
+    for section in sections:
+        length = section.get("scored_bytes") or 0
+        if (not directory_rva or section.get("entropy_ratio") is None
+                or section["entropy_ratio"] < threshold or section.get("entropy_sampled")
+                or not section["virtual_address"] <= directory_rva
+                < section["virtual_address"] + length):
+            continue
+        spans = resource_images(data, directory_rva, section, length)
+        if not spans:
+            continue
+        start = section["raw_pointer"]
+        counts = byte_counts(bytes(data[start:start + length]))
+        taken = 0
+        for lo, hi in spans:
+            for value, count in enumerate(byte_counts(bytes(data[lo:hi]))):
+                counts[value] -= count
+            taken += hi - lo
+        left = length - taken
+        section["image_resources"] = len(spans)
+        section["image_resource_bytes"] = taken
+        section["entropy_ratio_without_images"] = (
+            _ratio(entropy_from_counts(counts, left), left) if left >= floor else 0.0)
 
 
 def _managed(pe) -> bool:

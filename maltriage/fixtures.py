@@ -115,6 +115,7 @@ def _import_blob(base_rva, imports):
 IMAGE_BASE = 0x400000
 
 DIRECTORY_IMPORT = 1
+DIRECTORY_RESOURCE = 2
 DIRECTORY_SECURITY = 4
 DIRECTORY_DEBUG = 6
 DIRECTORY_TLS = 9
@@ -188,7 +189,7 @@ def build_certificate(common_names=("Example Signing Ltd",), revision=0x0200,
 def build_pe(sections=None, imports=None, overlay=b"", machine=MACHINE_I386,
              timestamp=0x5D2C0000, subsystem=3, characteristics=0x0102,
              entry_section=".text", tls_callbacks=None, pdb_path=None,
-             certificate=None, entry_point=None, clr=None):
+             certificate=None, entry_point=None, clr=None, resources=None):
     """Build a structurally valid PE32 executable.
 
     `sections` is a list of (name, characteristics, body). `imports` is a
@@ -205,6 +206,10 @@ def build_pe(sections=None, imports=None, overlay=b"", machine=MACHINE_I386,
     of its metadata: `"valid"` for a real one, `"no_metadata"` for a header
     whose metadata lacks its `BSJB` signature, `"bad_size"` for a header
     whose own size field is wrong.
+
+    `resources` is a list of (type id, data) and adds a `.rsrc` section
+    holding a real resource directory, one name and one language per entry,
+    with the data directory pointed at it.
 
     `tls_callbacks` is a list of virtual addresses and adds a `.tls` section;
     `pdb_path` adds a `.debug` section carrying a CodeView record; and
@@ -231,6 +236,9 @@ def build_pe(sections=None, imports=None, overlay=b"", machine=MACHINE_I386,
     if clr:
         extra["clr"] = len(sections)
         sections.append((".clr", SECTION_RDATA, bytes(72 + 16)))
+    if resources:
+        extra["rsrc"] = len(sections)
+        sections.append((".rsrc", SECTION_RDATA, _resource_blob(0, resources)))
     if pdb_path:
         extra["debug"] = len(sections)
         sections.append((".debug", SECTION_RDATA,
@@ -297,6 +305,12 @@ def build_pe(sections=None, imports=None, overlay=b"", machine=MACHINE_I386,
         entry_["body"] = bytes(header) + signature + bytes(12)
         clr_directory = (entry_["rva"], 72)
 
+    resource_directory = (0, 0)
+    if resources:
+        entry_ = placed[extra["rsrc"]]
+        entry_["body"] = _resource_blob(entry_["rva"], resources)
+        resource_directory = (entry_["rva"], len(entry_["body"]))
+
     debug_directory = (0, 0)
     if pdb_path:
         entry_ = placed[extra["debug"]]
@@ -342,6 +356,7 @@ def build_pe(sections=None, imports=None, overlay=b"", machine=MACHINE_I386,
 
     directories = [(0, 0)] * 16
     directories[DIRECTORY_IMPORT] = import_directory
+    directories[DIRECTORY_RESOURCE] = resource_directory
     directories[DIRECTORY_SECURITY] = security_directory
     directories[DIRECTORY_DEBUG] = debug_directory
     directories[DIRECTORY_TLS] = tls_directory
@@ -362,6 +377,41 @@ def build_pe(sections=None, imports=None, overlay=b"", machine=MACHINE_I386,
         out[entry_["raw_pointer"]:entry_["raw_pointer"] + len(body)] = body
 
     return bytes(out) + overlay + (certificate or b"")
+
+
+def _resource_blob(rva: int, resources) -> bytes:
+    """A resource tree at `rva`: a directory of types, a directory of ids
+    per type, one language per resource, the data entries, then the data,
+    8-byte aligned. Its size does not depend on `rva`, so it can be laid
+    out before it is known."""
+    def directory(count: int) -> bytes:
+        return struct.pack("<IIHHHH", 0, 0, 0, 0, 0, count)
+
+    types = sorted({kind for kind, _ in resources})
+    members = {kind: [i for i, (k, _) in enumerate(resources) if k == kind] for kind in types}
+    count = len(resources)
+    at = 16 + 8 * len(types)
+    names_at = {}
+    for kind in types:
+        names_at[kind] = at
+        at += 16 + 8 * len(members[kind])
+    languages_at = at
+    entries_at = languages_at + 24 * count
+    data_at = entries_at + 16 * count
+    out = directory(len(types))
+    for kind in types:
+        out += struct.pack("<II", kind, 0x80000000 | names_at[kind])
+    for kind in types:
+        out += directory(len(members[kind]))
+        for number, index in enumerate(members[kind], start=1):
+            out += struct.pack("<II", number, 0x80000000 | (languages_at + 24 * index))
+    for index in range(count):
+        out += directory(1) + struct.pack("<II", 0x409, entries_at + 16 * index)
+    body = b""
+    for _, blob in resources:
+        out += struct.pack("<IIII", rva + data_at + len(body), len(blob), 0, 0)
+        body += blob + b"\x00" * (-len(blob) % 8)
+    return out + body
 
 
 # Synthetic ELF construction
