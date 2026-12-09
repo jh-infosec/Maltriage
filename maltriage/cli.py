@@ -26,7 +26,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from . import known
+from . import html_report, known
 from .models import SEVERITY_RANK, Report, at_gate, max_severity
 from .pipeline import analyse, analyse_directory
 from .fixtures import write_samples
@@ -291,6 +291,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
         args.json.write_text(
             json.dumps([r.to_dict() for r in reports], indent=2), encoding="utf-8")
 
+    if args.html:
+        args.html.write_text(html_report.render(reports, VERSION), encoding="utf-8")
+
     if args.json_lines:
         with args.json_lines.open("w", encoding="utf-8") as fh:
             for report in reports:
@@ -487,6 +490,9 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("-r", "--recursive", action="store_true")
     scan.add_argument("--json", type=Path, help="write a JSON array of reports here")
     scan.add_argument("--json-lines", type=Path, help="write one JSON object per file")
+    scan.add_argument("--html", type=Path, metavar="PATH",
+                      help="write a report to open in a browser: one self-contained "
+                           "page, nothing fetched, no paths in it")
     scan.add_argument("--envelope", type=Path, metavar="PATH",
                       help="write findings envelopes here, one JSON object per "
                            "file. Carries findings and what could not be run, "
