@@ -15,6 +15,7 @@ alongside the CHANGELOG entry that describes it.
 """
 
 import ast
+import base64
 import collections
 import gzip
 import hashlib
@@ -13955,3 +13956,73 @@ def test_a_bundle_member_larger_than_its_allowance_says_so(write):
                      config={**DEFAULT_CONFIG, "archive_max_member_bytes": 4096})
     entry = next(e for e in report.data["archive"]["entries"] if e["name"] == "big.dat")
     assert entry["truncated"] and entry["bytes_staged"] == 4096
+
+
+# v0.7.24: the scan as a page to open in a browser.
+
+from maltriage import html_report
+
+
+def _page_data(page):
+    block = re.search(r'<script type="application/json" id="report-data">(.*?)</script>',
+                      page, re.S).group(1)
+    return json.loads(block)
+
+
+def test_a_scan_writes_a_page_with_every_file_and_no_path(tmp_path):
+    folder = tmp_path / "private-folder-name"
+    folder.mkdir()
+    (folder / "invoice.pdf").write_bytes(b"MZ\x90\x00" + b"\x00" * 2048)
+    (folder / "notes.txt").write_bytes(b"hello world " * 300)
+    out = tmp_path / "report.html"
+    assert cli.main(["scan", str(folder), "--html", str(out), "-q"]) == cli.EXIT_FINDINGS
+    page = out.read_text(encoding="utf-8")
+    data = _page_data(page)
+    assert sorted(f["name"] for f in data["files"]) == ["invoice.pdf", "notes.txt"]
+    assert data["counts"]["high"] == 1
+    invoice = next(f for f in data["files"] if f["name"] == "invoice.pdf")
+    assert invoice["findings"][0]["key"] == "extension_mismatch"
+    assert len(invoice["sha256"]) == 64
+    assert "private-folder-name" not in page and str(tmp_path) not in page
+
+
+def test_nothing_from_a_sample_can_become_markup(tmp_path):
+    hostile = '"><img src=x onerror=alert(1)></script><script>alert(2)</script><!--'
+    folder = tmp_path / "in"
+    folder.mkdir()
+    name = '"><img src=x onerror=alert(1)><script>alert(2)<!-- &amp;.txt'
+    (folder / name).write_text(f"{hostile} http://example.invalid/{hostile}\n" * 40,
+                               encoding="utf-8")
+    out = tmp_path / "report.html"
+    cli.main(["scan", str(folder), "--html", str(out), "-q"])
+    page = out.read_text(encoding="utf-8")
+    block = re.search(r'id="report-data">(.*?)</script>', page, re.S).group(1)
+    assert "<" not in block and ">" not in block and "&" not in block
+    assert page.count("</script>") == 2 and "<img" not in page and "<!--" not in page
+    assert _page_data(page)["files"][0]["name"] == name
+
+
+def test_the_page_fetches_nothing_and_runs_only_its_own_script():
+    page = html_report.render([], "0")
+    assert not re.search(r"\b(src|href)\s*=", page)
+    assert "@import" not in page and "url(" not in page
+    policy = re.search(r'Content-Security-Policy" content="([^"]+)"', page).group(1)
+    assert "default-src 'none'" in policy
+    script = re.findall(r"<script>(.*?)</script>", page, re.S)
+    assert len(script) == 1
+    digest = base64.b64encode(hashlib.sha256(script[0].encode("utf-8")).digest()).decode()
+    assert f"'sha256-{digest}'" in policy
+
+
+def test_members_are_drawn_inside_their_container_up_to_a_bound(tmp_path, monkeypatch):
+    archive = tmp_path / "bundle.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        for n in range(6):
+            z.writestr(f"dir/member{n}.txt", "hello " * 50)
+    report = analyse(archive)
+    data = html_report.payload([report], "0")
+    names = sorted(c["name"] for c in data["files"][0]["children"])
+    assert names == [f"dir/member{n}.txt" for n in range(6)] and data["dropped"] == 0
+    monkeypatch.setattr(html_report, "MAX_NODES", 3)
+    data = html_report.payload([report], "0")
+    assert len(data["files"][0]["children"]) == 2 and data["dropped"] == 4

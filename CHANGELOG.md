@@ -1,5 +1,44 @@
 # Changelog
 
+## Version 0.7.24 - a report to open in a browser
+
+### What is new
+
+`maltriage scan --html report.html` writes the scan as one page, in the
+dark navy style of ShadowSnip: a header with the severity filters as
+buttons (All, High, Medium, Low, Info, each with its count), a search box
+and the gate's verdict; the files on the left as a table (number, name,
+type, size, severity, findings) with the selected row outlined in blue;
+the selected file on the right with its hashes, each finding with its
+severity, detail and evidence, the members inside it to step into and back
+out of, and what came back short; and a status line. It works at phone
+width too.
+
+### What it is careful about
+
+- It fetches nothing: no fonts, scripts or images from anywhere. A
+  Content-Security-Policy allows only the page's own script, named by its
+  hash, and no other source of anything.
+- Everything taken from a sample (file and member names, finding details,
+  evidence) is data. It travels as JSON inside a
+  `<script type="application/json">` block with `<`, `>` and `&` escaped, so
+  nothing in it can close the block, and the page puts it on screen with
+  `textContent`, never as markup.
+- No path. A file is named by its file name, a member by where it sits in
+  its container. The folder it was scanned from, with the user name it
+  carries, is not written. The JSON report still has it.
+- At most 20,000 files and members are drawn; past that the page says how
+  many it left out.
+
+### Tests
+
+1,319 pass, and one skips where PyInstaller is not installed. 4 new tests:
+every file and no path, hostile names staying text, nothing fetched and the
+policy's hash matching the script, and members drawn inside their container
+up to the bound. Mutation testing: 5 mutants over the escaping, the path,
+the policy and the bound, all killed. Checked in Chromium at desktop and
+phone width with no script errors, and with a file named to inject markup.
+
 ## Version 0.7.23 - what a PyInstaller program carries
 
 ### Why

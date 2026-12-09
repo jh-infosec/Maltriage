@@ -244,6 +244,18 @@ Scan a single file and write a JSON report
 maltriage scan suspicious.bin --json report.json
 ```
 
+Scan a directory into a report to open in a browser
+
+```bash
+maltriage scan ./samples --recursive --html report.html
+```
+
+One self-contained page in a dark theme: the files on the left with their
+severity, the selected one on the right with its findings, hashes and the
+members inside it, and filters by severity and a search across the top. It
+fetches nothing, runs only its own script, and carries file names but no
+paths. Everything taken from a sample is shown as text, never as markup.
+
 Scan a directory into JSON Lines, one object per file
 
 ```bash
