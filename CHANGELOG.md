@@ -1,5 +1,74 @@
 # Changelog
 
+## Version 0.7.25 - archives in a program's resources, and cabinets
+
+### Why
+
+In v0.7.24's Downloads run, 7 of the 10 held programs were signed
+installers held by `section_entropy_high` on their resource section alone,
+and what made it hot was archives: a ZIP under a named resource type (273 MB
+of them across the seven) and cabinets under RT_RCDATA. Nothing in
+maltriage had looked inside either, and the cabinet format was not known
+at all.
+
+### Cabinets
+
+`cab.py` reads Microsoft Cabinet files (MS-CAB): header, optional reserved
+space and neighbouring-cabinet names, folders, the file list (names in
+code page 437, or UTF-8 when flagged), and each folder's data blocks,
+uncompressed, MSZIP (each block "CK" and a raw deflate stream primed with
+the 32 KiB before it) or LZX (`lzx.py`, the window from the folder's type).
+Quantum folders are reported and not read; files that span into another
+cabinet of a set are reported and not read. A `.cab` is a container now:
+`MSCF` is its signature, and each file in it is analysed as a member.
+Folders are decompressed up to `cab_max_decompressed_bytes` (64 MiB).
+
+### Archives in resources
+
+The pipeline reads a PE's section table and resource directory through the
+handle it is already reading with (three levels, each directory once,
+bounded), and believes a resource is an archive only by the archive's own
+structure: a ZIP whose end record is inside the resource and whose central
+directory ends where that record begins, or a cabinet whose header
+describes a cabinet that fits. Such a program is a container: each archive
+is opened where it lies, without copying it out, and every file in it is
+analysed as a member named "resource N.zip/..." or "resource N.cab/...".
+`resource_archive` (`low`) says how many archives and files there were.
+
+`section_entropy_high` on the resource section now takes out the archives
+as well as the pictures (v0.7.22) before judging what is left: a section
+hot only because of declared pictures and archives, whose files are
+analysed, is `low`. A payload beside them, bytes that only start like an
+archive, an end record that does not match its directory, or a cabinet
+header that claims more than its resource holds, keep it `medium`. The
+section's data now says `archive_resources`, `declared_resource_bytes` and
+`entropy_ratio_without_declared` (renamed from `..._without_images`).
+
+### Checked
+
+- The cabinet fixtures (stored, MSZIP, LZX) and a cabinet written by the
+  independent `cabarchive` library read the same, file by file (MD5), as
+  `cabextract` (libmspack). A test does that where `cabextract` is
+  installed.
+- On Windows, this release's run has makecab write real MSZIP and LZX
+  cabinets of System32 programs and checks every byte, then reads the
+  cabinets under C:\Windows.
+
+### Expected
+
+Downloads programs: up to the 7 held by their resource sections released,
+at least the 3 the drill showed falling below 0.80; held ones may appear if
+a file inside an installer is itself held, which is a finding about that
+file. Program Files: a little lower. Packed controls unchanged.
+
+### Tests
+
+1,333 pass, and one skips where PyInstaller is not installed; the three
+`cabextract` checks skip where it is not. 14 new test cases. Mutation testing: 11
+mutants, 9 killed; the two survivors are a file-size check the section
+check already makes, and the end-relative seek of the window onto a
+resource, which `zipfile` does not need to find the end record.
+
 ## Version 0.7.24 - a report to open in a browser
 
 ### What is new

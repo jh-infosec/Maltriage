@@ -1,0 +1,190 @@
+"""
+Archives a program carries as resources.
+
+An installer, a self-extracting package or a dropper keeps its payload in
+the program's own resources as often as after its code: a ZIP under a named
+resource type, an IExpress package's cabinet under RT_RCDATA "CABINET". In
+v0.7.24's Downloads run, 7 of the 10 held programs were signed installers
+held for nothing but a resource section of ZIP and CAB data, and nothing in
+maltriage had looked inside one.
+
+This module finds those archives: it reads the section table and the
+resource directory through a `read(offset, size)` function, so the pipeline
+can ask through the handle it is already reading with and the PE extractor
+can ask of the bytes it has mapped, and checks each resource's data against
+the archive's own structure. A ZIP is believed when its end record is in the
+resource and its central directory ends where that record begins; a cabinet
+when its header describes a cabinet that fits. What is found is opened by
+the archive extractor, and each file inside is analysed as a member.
+
+The resource tree is the author's drawing and can be drawn as a loop: it is
+walked three levels deep, the loader's depth, each directory once, with a
+bound on entries.
+"""
+
+from __future__ import annotations
+
+import struct
+from typing import Callable
+
+from . import cab
+
+MAX_ENTRIES = 65_536
+MAX_ARCHIVES = 64
+_MIN_ARCHIVE = 64
+_EOCD = b"PK\x05\x06"
+_EOCD_SEARCH = 65_535 + 22
+
+Read = Callable[[int, int], bytes]
+
+
+def walk(read: Read, root: int, end: int) -> list[tuple[int, int]]:
+    """Every leaf's (data RVA, size) under the resource directory at file
+    offset `root`, reading nothing at or past `end`."""
+    leaves, stack, seen, entries = [], [(0, 0)], set(), 0
+    while stack:
+        relative, depth = stack.pop()
+        at = root + relative
+        if relative in seen or at + 16 > end:
+            continue
+        seen.add(relative)
+        head = read(at, 16)
+        if len(head) < 16:
+            continue
+        named, numbered = struct.unpack_from("<HH", head, 12)
+        count = min(named + numbered, max(0, (end - at - 16) // 8))
+        table = read(at + 16, 8 * count)
+        for index in range(len(table) // 8):
+            entries += 1
+            if entries > MAX_ENTRIES:
+                return leaves
+            target = struct.unpack_from("<I", table, 8 * index + 4)[0]
+            if target & 0x80000000:
+                if depth < 2:
+                    stack.append((target & 0x7FFFFFFF, depth + 1))
+                continue
+            leaf = root + target
+            if leaf + 8 > end:
+                continue
+            record = read(leaf, 8)
+            if len(record) == 8:
+                leaves.append(struct.unpack("<II", record))
+    return leaves
+
+
+def zip_length(read: Read, start: int, size: int) -> int | None:
+    """How much of `size` bytes at `start` is one ZIP, judged by its own end
+    record: the record must be inside, and the central directory it names
+    must end where it begins, with offsets counted from `start`."""
+    if read(start, 4) != b"PK\x03\x04":
+        return None
+    tail_from = max(0, size - _EOCD_SEARCH)
+    tail = read(start + tail_from, size - tail_from)
+    at = tail.rfind(_EOCD)
+    if at < 0 or at + 22 > len(tail):
+        return None
+    directory_size, directory_at, comment = struct.unpack_from("<IIH", tail, at + 12)
+    record = tail_from + at
+    if directory_at + directory_size != record:
+        return None
+    return min(size, record + 22 + comment)
+
+
+def archive(read: Read, start: int, size: int) -> tuple[str, int] | None:
+    """("zip" or "cab", its length) for an archive at `start` that fits in
+    `size` bytes, or `None`."""
+    if size < _MIN_ARCHIVE:
+        return None
+    length = zip_length(read, start, size)
+    if length:
+        return "zip", length
+    length = cab.validates(read(start, 64), size)
+    if length:
+        return "cab", length
+    return None
+
+
+def _sections(read: Read) -> tuple[list[tuple[int, int, int, int]], int] | None:
+    """The section table, as (virtual address, virtual size, raw pointer,
+    raw size), and the resource directory's RVA, from the headers."""
+    dos = read(0, 64)
+    if len(dos) < 64 or dos[:2] != b"MZ":
+        return None
+    offset = struct.unpack_from("<I", dos, 0x3C)[0]
+    head = read(offset, 24)
+    if len(head) < 24 or head[:4] != b"PE\x00\x00":
+        return None
+    count = struct.unpack_from("<H", head, 6)[0]
+    optional_size = struct.unpack_from("<H", head, 20)[0]
+    optional = read(offset + 24, optional_size)
+    if len(optional) < 2:
+        return None
+    magic = struct.unpack_from("<H", optional, 0)[0]
+    directories = {0x10B: 96, 0x20B: 112}.get(magic)
+    if directories is None or len(optional) < directories + 24:
+        return None
+    rva = struct.unpack_from("<I", optional, directories + 16)[0]
+    table = read(offset + 24 + optional_size, 40 * min(count, 96))
+    sections = []
+    for index in range(len(table) // 40):
+        vsize, va, raw_size, raw = struct.unpack_from("<IIII", table, 40 * index + 8)
+        sections.append((va, vsize, raw, raw_size))
+    return sections, rva
+
+
+def locate(read: Read, size: int) -> list[tuple[int, int, str]]:
+    """Every ZIP and cabinet a PE's resource directory declares, as (file
+    offset, length, kind), at most `MAX_ARCHIVES`. Empty for anything that
+    is not a PE with resources."""
+    found = _sections(read)
+    if found is None:
+        return []
+    sections, rva = found
+    if not rva:
+        return []
+    home = next(((va, max(vsize, raw_size), raw, raw_size)
+                 for va, vsize, raw, raw_size in sections
+                 if va <= rva < va + max(vsize, raw_size) and raw_size), None)
+    if home is None:
+        return []
+    va, _, raw, raw_size = home
+    root = raw + rva - va
+    end = min(size, raw + raw_size)
+
+    out: list[tuple[int, int, str]] = []
+    for data_rva, length in walk(read, root, end):
+        if len(out) >= MAX_ARCHIVES:
+            break
+        start = None
+        for sva, svsize, sraw, sraw_size in sections:
+            if sva <= data_rva and data_rva + length <= sva + sraw_size:
+                start = sraw + data_rva - sva
+                break
+        if start is None or start + length > size:
+            continue
+        kind = archive(read, start, length)
+        if kind and all(start != o for o, _, _ in out):
+            out.append((start, kind[1], kind[0]))
+    return out
+
+
+def handle_reader(handle) -> Read:
+    """A `read` over an open file, leaving its position as it found it."""
+    def read(offset: int, size: int) -> bytes:
+        if offset < 0 or size <= 0:
+            return b""
+        position = handle.tell()
+        try:
+            handle.seek(offset)
+            return handle.read(size)
+        finally:
+            handle.seek(position)
+    return read
+
+
+def bytes_reader(data) -> Read:
+    def read(offset: int, size: int) -> bytes:
+        if offset < 0 or size <= 0:
+            return b""
+        return bytes(data[offset:offset + size])
+    return read
