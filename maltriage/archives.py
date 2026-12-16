@@ -54,13 +54,13 @@ from typing import Any
 from .base import RandomAccessExtractor
 from .config import config_bool, config_int, config_list
 from .models import mk_finding
-from . import chm, disk, onenote, pyinstaller, rtf, xlm
+from . import cab, chm, disk, onenote, pyinstaller, rtf, xlm
 
 #: Families this extractor will open. RAR and 7z are recognised by the
 #: signature table and deliberately not opened: both need a third-party
 #: decompressor, and an optional dependency that unpacks hostile input is a
 #: larger decision than an optional dependency that parses it.
-ARCHIVE_FAMILIES = ("zip", "gzip", "tar", "iso", "fat", "rtf", "onenote", "chm")
+ARCHIVE_FAMILIES = ("zip", "gzip", "tar", "iso", "fat", "rtf", "onenote", "chm", "cab")
 
 #: Recognised, not opened. Reported so the absence of member analysis has a
 #: reason attached rather than looking like an archive with nothing in it.
@@ -74,6 +74,39 @@ _UNSUPPORTED_REASONS = {
 }
 
 FINDING_KEY = "archive_member"
+
+
+class _Slice(io.RawIOBase):
+    """Part of an open file, as a file of its own: what `zipfile` reads a ZIP
+    kept inside a program's resources through, without copying it out."""
+
+    def __init__(self, handle, start: int, length: int):
+        super().__init__()
+        self._handle, self._start, self._length, self._at = handle, start, length, 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._at
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        base = {0: 0, 1: self._at, 2: self._length}[whence]
+        self._at = max(0, min(self._length, base + offset))
+        return self._at
+
+    def readinto(self, buffer) -> int:
+        size = min(len(buffer), self._length - self._at)
+        if size <= 0:
+            return 0
+        self._handle.seek(self._start + self._at)
+        chunk = self._handle.read(size)
+        buffer[:len(chunk)] = chunk
+        self._at += len(chunk)
+        return len(chunk)
 
 
 @dataclass
@@ -238,7 +271,7 @@ def staging_name(raw_name: str, limit: int = 120) -> str:
     return base
 
 
-def central_directory_bytes(path: Path) -> int | None:
+def central_directory_bytes(path) -> int | None:
     """How large a ZIP says its central directory is, read without opening it.
 
     `zipfile` parses the whole directory in its constructor, so this has to
@@ -253,6 +286,16 @@ def central_directory_bytes(path: Path) -> int | None:
     direction: `zipfile` reads exactly this many bytes of directory, so a
     file that understates it is parsed less, not more.
     """
+    if hasattr(path, "read"):
+        # A ZIP inside another file, through a window onto it.
+        try:
+            reader = getattr(zipfile, "_EndRecData", None)
+            if reader is not None:
+                record = reader(path)
+                return None if record is None else int(record[zipfile._ECD_SIZE])
+            return _central_directory_bytes_fallback(path)
+        except (OSError, struct.error, IndexError, ValueError):
+            return None
     try:
         with path.open("rb") as handle:  # binary API
             reader = getattr(zipfile, "_EndRecData", None)
@@ -328,7 +371,7 @@ class ArchiveExtractor(RandomAccessExtractor):
             return False
         family = ctx.get("family")
         return (family in ARCHIVE_FAMILIES or family in UNSUPPORTED_FAMILIES
-                or ctx.get("container") == "pyinstaller")
+                or ctx.get("container") == "pyinstaller" or bool(ctx.get("resource_archives")))
 
     def parse(self, path: Path, ctx: dict[str, Any],
               config: dict[str, Any]) -> dict[str, Any]:
@@ -377,9 +420,19 @@ class ArchiveExtractor(RandomAccessExtractor):
                 self._onenote(path, Path(staging) if staging else None, budget, data, config)
             elif family == "chm":
                 self._chm(path, Path(staging) if staging else None, budget, data, config)
-            elif ctx.get("container") == "pyinstaller":
-                data["format"] = "pyinstaller"
-                self._pyinstaller(path, ctx, Path(staging) if staging else None, budget, data)
+            elif family == "cab":
+                with path.open("rb") as handle:
+                    self._cabinet(cab.Window(handle, 0, ctx.get("size") or path.stat().st_size),
+                                  "", Path(staging) if staging else None, budget, data, config)
+            elif ctx.get("container") == "pyinstaller" or ctx.get("resource_archives"):
+                if ctx.get("container") == "pyinstaller":
+                    data["format"] = "pyinstaller"
+                    self._pyinstaller(path, ctx, Path(staging) if staging else None, budget, data)
+                if ctx.get("resource_archives") and not data["truncated"]:
+                    if data["format"] != "pyinstaller":
+                        data["format"] = "resources"
+                    self._resource_archives(path, ctx, Path(staging) if staging else None,
+                                            budget, data, config)
             elif family in disk.READERS:
                 self._disk(path, family, Path(staging) if staging else None, budget, data)
             else:
@@ -455,8 +508,10 @@ class ArchiveExtractor(RandomAccessExtractor):
     # One reader per format. Each one yields the same shape so the findings
     # below do not have to know which container they came from.
 
-    def _zip(self, path: Path, staging: Path | None, budget: Budget,
-             data: dict[str, Any]) -> None:
+    def _zip(self, path, staging: Path | None, budget: Budget,
+             data: dict[str, Any], prefix: str = "") -> None:
+        """`path` is a file's path, or a file object over a ZIP inside one,
+        whose members are named under `prefix`."""
         # Before `zipfile` is constructed, because construction is where the
         # cost is: it parses the whole central directory into memory, and no
         # loop below can take that back.
@@ -480,7 +535,7 @@ class ArchiveExtractor(RandomAccessExtractor):
                 data["member_count"] += 1
                 encrypted = bool(info.flag_bits & 0x1)
                 entry = {
-                    "name": _display(info.filename),
+                    "name": _display(prefix + info.filename),
                     "declared_size": info.file_size,
                     "compressed_size": info.compress_size,
                     "encrypted": encrypted,
@@ -491,7 +546,7 @@ class ArchiveExtractor(RandomAccessExtractor):
                     data["entries"].append(entry)
                     continue
                 self._stage(archive.open(info),  # binary API
-                            info.filename, entry,
+                            prefix + info.filename, entry,
                             staging, budget, data)
                 if data["truncated"]:
                     return
@@ -738,6 +793,90 @@ class ArchiveExtractor(RandomAccessExtractor):
             if data["truncated"]:
                 return
 
+    def _cabinet(self, source: "cab.Window", prefix: str, staging: Path | None,
+                 budget: Budget, data: dict[str, Any], config: dict[str, Any]) -> None:
+        """The files in a cabinet, each cut from its folder's decompressed
+        bytes and staged as a member named under `prefix`."""
+        try:
+            cabinet = cab.read(source)
+        except cab.CabError as exc:
+            data["parse_errors"].append(f"cab: {exc}")
+            return
+        limit = config_int(config, "cab_max_decompressed_bytes", 67108864)
+        info = data.setdefault("cab", {"cabinets": 0, "folders": 0, "files": 0,
+                                       "compression": {}, "unread_files": 0})
+        info["cabinets"] += 1
+        info["folders"] += len(cabinet.folders)
+        info["files"] += len(cabinet.members)
+        for index in range(len(cabinet.folders)):
+            kind = cabinet.compression(index)
+            info["compression"][kind] = info["compression"].get(kind, 0) + 1
+        for index in range(len(cabinet.folders)):
+            members = [m for m in cabinet.members if m.folder == index]
+            if not members:
+                continue
+            if budget.out_of_time():
+                data["truncated"] = True
+                break
+            needed = min(limit, max(m.offset + m.size for m in members))
+            try:
+                content = cab.folder_bytes(source, cabinet, index, needed)
+            except cab.CabError as exc:
+                data["parse_errors"].append(str(exc))
+                info["unread_files"] += len(members)
+                for member in members:
+                    data["entries"].append({"name": _display(prefix + member.name),
+                                            "declared_size": member.size,
+                                            "compressed_size": None, "encrypted": False,
+                                            "staged": False})
+                continue
+            for member in members:
+                if budget.out_of_time() or not budget.take_listing():
+                    data["truncated"] = True
+                    break
+                data["member_count"] += 1
+                body = content[member.offset:member.offset + member.size]
+                if len(body) < member.size:
+                    info["unread_files"] += 1
+                entry = {"name": _display(prefix + member.name), "declared_size": member.size,
+                         "compressed_size": None, "encrypted": False}
+                self._stage(io.BytesIO(body), prefix + member.name, entry, staging, budget, data)
+                if data["truncated"]:
+                    break
+            if data["truncated"]:
+                break
+        if info["unread_files"]:
+            data["parse_errors"].append(
+                f"cab: {info['unread_files']} file(s) were read only in part or not at all")
+        data["parse_errors"].extend(dict.fromkeys(cabinet.problems))
+
+    def _resource_archives(self, path: Path, ctx: dict[str, Any], staging: Path | None,
+                           budget: Budget, data: dict[str, Any],
+                           config: dict[str, Any]) -> None:
+        """The ZIPs and cabinets a program keeps in its resources, opened
+        where they lie and each file in them staged as a member, named under
+        "resource N.zip/" or "resource N.cab/"."""
+        found = ctx.get("resource_archives") or []
+        described = []
+        with path.open("rb") as handle:
+            for number, (offset, length, kind) in enumerate(found, start=1):
+                if data["truncated"]:
+                    break
+                before = data["member_count"]
+                prefix = f"resource {number}.{kind}/"
+                try:
+                    if kind == "zip":
+                        self._zip(_Slice(handle, offset, length), staging, budget, data, prefix)
+                    else:
+                        self._cabinet(cab.Window(handle, offset, length), prefix, staging,
+                                      budget, data, config)
+                except Exception as exc:
+                    data["parse_errors"].append(
+                        f"resources: archive {number} ({kind}): {type(exc).__name__}: {exc}")
+                described.append({"kind": kind, "bytes": length,
+                                  "files": data["member_count"] - before})
+        data["resource_archives"] = described
+
     def _stage(self, handle, raw_name: str, entry: dict[str, Any],
                staging: Path | None, budget: Budget, data: dict[str, Any]) -> None:
         if not budget.take_entry():
@@ -916,6 +1055,7 @@ class ArchiveExtractor(RandomAccessExtractor):
         out.extend(_onenote_findings(self.name, data))
         out.extend(_chm_findings(self.name, data))
         out.extend(_pyinstaller_findings(self.name, data))
+        out.extend(_resource_findings(self.name, data))
 
         ratio = _expansion_ratio(data)
         floor = config_int(config, "archive_ratio_floor_bytes", 1048576)
@@ -1139,6 +1279,28 @@ def _pyinstaller_findings(extractor: str, data: dict[str, Any]) -> list[dict[str
     return [mk_finding(extractor, "pyinstaller_bundle", detail, "low",
                        evidence=[{"name": "members", "value": info.get("members", 0)},
                                  {"name": "scripts", "value": len(scripts)}])]
+
+
+def _resource_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, Any]]:
+    """That a program carries archives in its resources, and how many files.
+
+    `low`: installers do this as a matter of course, and an IExpress package
+    is nothing else. It is said because the files are the payload and are
+    now analysed one by one; what one of them says about itself reaches the
+    gate on its own.
+    """
+    found = data.get("resource_archives") or []
+    if not found:
+        return []
+    kinds = sorted({a["kind"] for a in found})
+    files = sum(a["files"] for a in found)
+    names = {"zip": "ZIP", "cab": "cabinet"}
+    return [mk_finding(
+        extractor, "resource_archive",
+        f"{len(found)} {' and '.join(names[k] for k in kinds)} archive(s) in the program's "
+        f"resources, holding {files} file(s), each analysed as a member", "low",
+        evidence=[{"name": "archives", "value": len(found)},
+                  {"name": "files", "value": files}])]
 
 
 def _expansion_ratio(data: dict[str, Any]) -> float | None:

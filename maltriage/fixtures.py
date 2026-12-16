@@ -379,6 +379,53 @@ def build_pe(sections=None, imports=None, overlay=b"", machine=MACHINE_I386,
     return bytes(out) + overlay + (certificate or b"")
 
 
+def build_cab(files, compression: str = "stored", utf8: bool = False,
+              window_bits: int = 15) -> bytes:
+    """A one-folder Microsoft Cabinet holding `files`, as (name, data), laid
+    out as MS-CAB describes: header, folder, file list, then the folder's
+    data blocks of up to 32 KiB each, uncompressed, MSZIP ("CK" and a raw
+    deflate stream primed with the 32 KiB before it) or LZX (the stored-block
+    stream `lzx_stored` writes, one frame per block). Checksums are zero,
+    which the format allows."""
+    import zlib
+
+    stream = b"".join(data for _, data in files)
+    chunks = [stream[at:at + 32768] for at in range(0, len(stream), 32768)] or [b""]
+    if compression == "stored":
+        payloads, kind = chunks, 0
+    elif compression == "mszip":
+        payloads, kind, before = [], 1, b""
+        for chunk in chunks:
+            packer = zlib.compressobj(9, zlib.DEFLATED, -15, zdict=before[-32768:]) \
+                if before else zlib.compressobj(9, zlib.DEFLATED, -15)
+            payloads.append(b"CK" + packer.compress(chunk) + packer.flush())
+            before += chunk
+    elif compression == "lzx":
+        packed, offsets = lzx_stored(stream, reset_frames=1 << 20)
+        offsets.append(len(packed))
+        payloads = [packed[offsets[i]:offsets[i + 1]] for i in range(len(offsets) - 1)]
+        kind = 3 | (window_bits << 8)
+    else:
+        raise ValueError(compression)
+    entries = bytearray()
+    offset = 0
+    for name, data in files:
+        encoded = name.encode("utf-8" if utf8 else "cp437")
+        entries += struct.pack("<IIHHHH", len(data), offset, 0, 0x5A21, 0,
+                               0x80 if utf8 else 0) + encoded + b"\x00"
+        offset += len(data)
+    files_at = 36 + 8
+    data_at = files_at + len(entries)
+    blocks = bytearray()
+    for payload, chunk in zip(payloads, chunks):
+        blocks += struct.pack("<IHH", 0, len(payload), len(chunk)) + payload
+    total = data_at + len(blocks)
+    header = struct.pack("<4sIIIIIBBHHHHH", b"MSCF", 0, total, 0, files_at, 0, 3, 1,
+                         1, len(files), 0, 0, 0)
+    folder = struct.pack("<IHH", data_at, len(payloads), kind)
+    return header + folder + bytes(entries) + bytes(blocks)
+
+
 def build_pyinstaller(members, python: int = 312, library: bytes = b"python312.dll") -> bytes:
     """The archive PyInstaller appends to its bootloader: each member's data,
     then the table of contents, then the 88-byte cookie, laid out as

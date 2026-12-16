@@ -13631,7 +13631,7 @@ def test_a_resource_section_hot_only_from_its_pictures_is_low(write):
     assert finding["severity"] == "low"
     assert "image(s) its resource directory declares" in finding["detail"]
     section = _rsrc(report)
-    assert section["image_resources"] == 3 and section["entropy_ratio_without_images"] < 0.94
+    assert section["image_resources"] == 3 and section["entropy_ratio_without_declared"] < 0.94
 
 
 @needs_pefile
@@ -13639,7 +13639,7 @@ def test_a_payload_beside_the_pictures_keeps_it_medium(write):
     finding, report = _seh(write, build_pe(resources=[
         (3, _picture(63)), (10, random.Random(64).randbytes(30000))]))
     assert finding["severity"] == "medium"
-    assert _rsrc(report)["entropy_ratio_without_images"] >= 0.94
+    assert _rsrc(report)["entropy_ratio_without_declared"] >= 0.94
 
 
 @needs_pefile
@@ -13649,7 +13649,7 @@ def test_a_resource_section_with_no_directory_keeps_it_medium(write):
         (".text", _CODE, b"\x90" * 0x400),
         (".rsrc", _DATA, random.Random(65).randbytes(40000))]))
     assert finding["severity"] == "medium"
-    assert "entropy_ratio_without_images" not in _rsrc(report)
+    assert "entropy_ratio_without_declared" not in _rsrc(report)
 
 
 @needs_pefile
@@ -13692,7 +13692,7 @@ def test_a_picture_two_resources_share_is_taken_out_once(write):
         section.SizeOfRawData)
     assert len(spans) == 1
     _, report = _seh(write, bytes(data))
-    assert 0 <= _rsrc(report)["entropy_ratio_without_images"] <= 1.0
+    assert 0 <= _rsrc(report)["entropy_ratio_without_declared"] <= 1.0
 
 
 @needs_pefile
@@ -14034,3 +14034,173 @@ def test_members_are_drawn_inside_their_container_up_to_a_bound(tmp_path, monkey
     monkeypatch.setattr(html_report, "MAX_NODES", 3)
     data = html_report.payload([report], "0")
     assert len(data["files"][0]["children"]) == 2 and data["dropped"] == 4
+
+
+# v0.7.25: cabinets, and the archives a program keeps in its resources.
+
+import shutil
+import subprocess
+
+from maltriage import cab as cab_module
+from maltriage import resources as resources_module
+from maltriage.fixtures import build_cab
+
+_CAB_FILES = [("a.txt", b"hello cabinet " * 5000),
+              ("dir\\b.bin", random.Random(60).randbytes(70000)),
+              ("c.txt", b"last file")]
+
+
+def _child(report, suffix):
+    return next(c for c in report.children if c.path.endswith(suffix))
+
+
+@pytest.mark.parametrize("compression", ["stored", "mszip", "lzx"])
+def test_a_cabinets_files_are_analysed_as_members(write, compression):
+    report = analyse(write("a.cab", build_cab(_CAB_FILES, compression)))
+    assert report.data["filetype"]["family"] == "cab"
+    info = report.data["archive"]["cab"]
+    assert info["files"] == 3 and info["unread_files"] == 0
+    assert sorted(c.path.split("!/", 1)[1] for c in report.children) == \
+        ["a.txt", "c.txt", "dir/b.bin"]
+    for name, data in _CAB_FILES:
+        child = _child(report, name.replace("\\", "/"))
+        assert child.data["hashes"]["sha256"] == hashlib.sha256(data).hexdigest()
+
+
+@pytest.mark.skipif(shutil.which("cabextract") is None, reason="cabextract not installed")
+@pytest.mark.parametrize("compression", ["stored", "mszip", "lzx"])
+def test_the_cabinet_reader_agrees_with_cabextract(tmp_path, compression):
+    path = tmp_path / "a.cab"
+    path.write_bytes(build_cab(_CAB_FILES, compression))
+    listing = subprocess.run(["cabextract", "-t", str(path)], capture_output=True,
+                             text=True, check=True).stdout
+    theirs = {line.split()[0]: line.split()[-1] for line in listing.splitlines() if " OK " in line}
+    with path.open("rb") as handle:
+        window = cab_module.Window(handle, 0, path.stat().st_size)
+        cabinet = cab_module.read(window)
+        content = cab_module.folder_bytes(window, cabinet, 0, 1 << 24)
+    ours = {m.name.replace("\\", "/"): hashlib.md5(content[m.offset:m.offset + m.size]).hexdigest()
+            for m in cabinet.members}
+    assert ours == theirs
+
+
+def test_a_cabinet_name_flagged_utf8_is_read_as_utf8(tmp_path):
+    path = tmp_path / "a.cab"
+    path.write_bytes(build_cab([("café.txt", b"x" * 10)], "mszip", utf8=True))
+    with path.open("rb") as handle:
+        assert cab_module.read(cab_module.Window(handle, 0, path.stat().st_size)) \
+            .members[0].name == "café.txt"
+
+
+def test_a_quantum_folder_is_reported_and_its_files_not_read(write):
+    data = bytearray(build_cab(_CAB_FILES, "stored"))
+    struct.pack_into("<H", data, 36 + 6, 2)              # the folder's compression type
+    report = analyse(write("a.cab", bytes(data)))
+    assert not report.children
+    assert report.data["archive"]["cab"]["unread_files"] == 3
+    assert any("Quantum" in note for note in report.data["archive"]["parse_errors"])
+
+
+def test_every_truncation_and_mutation_of_a_cabinet_is_read_without_raising(tmp_path):
+    whole = build_cab(_CAB_FILES, "mszip")
+    path = tmp_path / "a.cab"
+    rng = random.Random(61)
+    started = time.monotonic()
+    cases = [whole[:end] for end in range(0, len(whole), 4099)]
+    for _ in range(150):
+        data = bytearray(whole)
+        for _ in range(rng.randint(1, 6)):
+            data[rng.randrange(0, 200)] = rng.randrange(256)
+        cases.append(bytes(data))
+    for data in cases:
+        path.write_bytes(data)
+        with path.open("rb") as handle:
+            window = cab_module.Window(handle, 0, len(data))
+            try:
+                cabinet = cab_module.read(window)
+            except cab_module.CabError:
+                continue
+            for index in range(len(cabinet.folders)):
+                try:
+                    out = cab_module.folder_bytes(window, cabinet, index, 1 << 20)
+                except cab_module.CabError:
+                    continue
+                assert len(out) <= 1 << 20
+    assert time.monotonic() - started < 30
+
+
+def _resource_zip(members):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, data in members:
+            archive.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
+    return buffer.getvalue()
+
+
+@needs_pefile
+def test_archives_in_a_programs_resources_are_opened_and_explain_its_section(write):
+    rng = random.Random(62)
+    packed = _resource_zip([("payload/setup.msi", rng.randbytes(60000)), ("readme.txt", b"hi")])
+    cabinet = build_cab([("blob.bin", rng.randbytes(40000))], "mszip")
+    report = analyse(write("setup.exe", build_pe(resources=[(10, packed), (10, cabinet),
+                                                            (3, _picture(63))])))
+    names = sorted(c.path.split("!/", 1)[1] for c in report.children)
+    assert names == ["resource 1.cab/blob.bin", "resource 2.zip/payload/setup.msi",
+                     "resource 2.zip/readme.txt"]
+    finding = next(f for f in report.findings if f["key"] == "section_entropy_high")
+    assert finding["severity"] == "low" and "ZIP and cabinet archive(s)" in finding["detail"]
+    resource = next(f for f in report.findings if f["key"] == "resource_archive")
+    assert resource["severity"] == "low" and "holding 3 file(s)" in resource["detail"]
+
+
+@needs_pefile
+def test_a_payload_beside_a_resource_archive_keeps_the_section_medium(write):
+    rng = random.Random(64)
+    report = analyse(write("setup.exe", build_pe(resources=[
+        (10, _resource_zip([("a.bin", rng.randbytes(30000))])),
+        (10, rng.randbytes(40000))])))
+    finding = next(f for f in report.findings if f["key"] == "section_entropy_high")
+    assert finding["severity"] == "medium"
+
+
+@needs_pefile
+def test_bytes_that_only_start_like_an_archive_are_not_one(write):
+    """A ZIP's first four bytes with no end record, and a cabinet header
+    claiming more than its resource holds, before random bytes."""
+    rng = random.Random(65)
+    cabinet = bytearray(build_cab([("blob.bin", rng.randbytes(40000))], "stored"))
+    struct.pack_into("<I", cabinet, 8, len(cabinet) + 5000)
+    # An end record whose central directory does not end where it begins.
+    record = b"PK\x05\x06" + struct.pack("<HHHHIIH", 0, 0, 1, 1, 46, 7, 0)
+    for name, blob in (("a.exe", b"PK\x03\x04" + rng.randbytes(40000)),
+                       ("b.exe", bytes(cabinet)),
+                       ("c.exe", b"PK\x03\x04" + rng.randbytes(40000) + record)):
+        report = analyse(write(name, build_pe(resources=[(10, blob)])))
+        assert not report.children, name
+        finding = next(f for f in report.findings if f["key"] == "section_entropy_high")
+        assert finding["severity"] == "medium", name
+
+
+def test_the_resource_walk_reads_through_a_handle_and_puts_it_back(tmp_path):
+    data = build_pe(resources=[(10, _resource_zip([("a.txt", b"hello " * 100)]))])
+    path = tmp_path / "a.exe"
+    path.write_bytes(data)
+    with path.open("rb") as handle:
+        handle.seek(1234)
+        found = resources_module.locate(resources_module.handle_reader(handle), len(data))
+        assert handle.tell() == 1234
+    assert [kind for _, _, kind in found] == ["zip"]
+    assert resources_module.locate(resources_module.bytes_reader(build_pe()), 1000) == []
+
+
+def test_an_mszip_block_without_its_mark_is_not_read(tmp_path):
+    data = bytearray(build_cab(_CAB_FILES, "mszip"))
+    first = data.index(b"CK")
+    data[first:first + 2] = b"XY"
+    path = tmp_path / "a.cab"
+    path.write_bytes(bytes(data))
+    with path.open("rb") as handle:
+        window = cab_module.Window(handle, 0, len(data))
+        cabinet = cab_module.read(window)
+        assert cab_module.folder_bytes(window, cabinet, 0, 1 << 20) == b""
+    assert "cab: an MSZIP block does not start with its mark" in cabinet.problems

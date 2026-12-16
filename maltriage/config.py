@@ -38,6 +38,9 @@ DEFAULT_CONFIG = {
         [0, "1f8b", "GZIP stream", "gzip"],
         [257, "7573746172", "TAR archive", "tar"],
         [0, "377abcaf271c", "7-Zip archive", "7z"],
+        # `MSCF` and four reserved zero bytes: a cabinet, the archive Windows
+        # installs from and IExpress packages are built on.
+        [0, "4d53434600000000", "Microsoft Cabinet", "cab"],
         [0, "2321", "script with shebang", "script"],
         # Formats a triage tool meets constantly and had no entry for. 25 of
         # the 29 members of one ordinary DOCX came back `unrecognised_format`,
@@ -102,7 +105,7 @@ DEFAULT_CONFIG = {
     # ratio had a median of 0.996 of what random data of that length reaches,
     # and `high_file_entropy` fired on 94.7% of them. A finding that fires on
     # nineteen files in twenty of a format says something about the format.
-    "compressed_families": ["zip", "gzip", "png", "jpeg", "gif", "pdf", "chm", "ico"],
+    "compressed_families": ["zip", "gzip", "png", "jpeg", "gif", "pdf", "chm", "ico", "cab"],
     # Containers stored, not compressed, whose members are unpacked and
     # analysed as children. A hot window in one is a member's, and is that
     # member's finding; at the container it is `low`. Added in v0.7.5 with
@@ -110,7 +113,7 @@ DEFAULT_CONFIG = {
     # gzip since v0.7.19: a ZIP is compressed members around stored ones (an
     # Office document stores its XML and deflates the rest), so a hot window
     # at the container was a member's, said again at `medium`.
-    "member_analysed_families": ["tar", "iso", "fat", "onenote", "chm", "zip", "gzip"],
+    "member_analysed_families": ["tar", "iso", "fat", "onenote", "chm", "zip", "gzip", "cab"],
     # Extensions whose name promises the file may carry macros. The point of
     # the list is the disagreement: a `.docx` holding a compiled VBA project
     # is a document whose name says it cannot run code and whose content says
@@ -377,6 +380,9 @@ DEFAULT_CONFIG = {
     # decoder is pure Python, and this is what bounds its time.
     "chm_max_bytes": 67108864,
     "chm_max_decompressed_bytes": 67108864,
+    # A cabinet folder is decompressed whole before its files are cut from
+    # it, up to this many bytes; files past it are analysed as far as it.
+    "cab_max_decompressed_bytes": 67108864,
     # An image is walked to where its own structure ends, up to this size,
     # so the entropy pass can tell the image's compressed data from bytes
     # appended after it. Larger images are scored as before.
@@ -688,6 +694,7 @@ def validate_config(config):
     check_int("onenote_max_bytes")
     check_int("chm_max_bytes")
     check_int("chm_max_decompressed_bytes")
+    check_int("cab_max_decompressed_bytes")
     check_int("image_max_walk_bytes")
     check_int("pdf_max_walk_bytes")
 
