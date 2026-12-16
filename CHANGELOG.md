@@ -1,5 +1,44 @@
 # Changelog
 
+## Version 0.7.26 - a large resource section is judged on what was scored
+
+### What the drill found
+
+Five programs in Downloads were still held by `section_entropy_high` on
+their resource sections after v0.7.25. Four have no ZIP or cabinet of
+64 KiB or more among their resources: their heat is resource data of no
+format anything here reads, and they stay held. The fifth has a resource
+section of over 256 MiB that is one ZIP, which v0.7.25 found, believed and
+opened; but a section larger than `pe_region_entropy_bytes` (16 MiB) is
+scored on its first 16 MiB only, and v0.7.22's rule skipped any section not
+scored whole, so the ZIP was never taken out of it. In Program Files no held
+program's resource section is over 16 MiB, and the two with cabinets had
+them accepted.
+
+### The change
+
+A section scored in part is now judged on the part it was scored on: the
+declared pictures and archives are clipped to those bytes and their
+histogram taken out of that part's histogram, which is exact for what was
+scored, the only thing `section_entropy_high` ever said anything about. The
+finding says so ("over the first 16,777,216 bytes it was scored on"). A
+payload among the scored bytes still holds the program; bytes past the
+scored part were not judged before and are not now.
+
+### Expected
+
+Downloads programs from 12.7% to 11.1%: the one installer. Program Files
+and the packed controls unchanged, since no held program there has a
+resource section over 16 MiB.
+
+### Tests
+
+1,334 pass, and one skips where PyInstaller is not installed. The test that
+pinned the old skip now checks both sides of the new rule, and one more
+builds the drill's shape: a resource section that is one ZIP, scored in
+part. Mutation testing: 3 mutants over the clipping and the skip, all
+killed.
+
 ## Version 0.7.25 - archives in a program's resources, and cabinets
 
 ### Why
