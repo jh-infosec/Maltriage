@@ -13987,19 +13987,27 @@ def test_a_scan_writes_a_page_with_every_file_and_no_path(tmp_path):
 
 
 def test_nothing_from_a_sample_can_become_markup(tmp_path):
-    hostile = '"><img src=x onerror=alert(1)></script><script>alert(2)</script><!--'
-    folder = tmp_path / "in"
-    folder.mkdir()
-    name = '"><img src=x onerror=alert(1)><script>alert(2)<!-- &amp;.txt'
-    (folder / name).write_text(f"{hostile} http://example.invalid/{hostile}\n" * 40,
-                               encoding="utf-8")
-    out = tmp_path / "report.html"
-    cli.main(["scan", str(folder), "--html", str(out), "-q"])
-    page = out.read_text(encoding="utf-8")
+    """Windows will not name a file `<` or `>`, so the hostile text is put
+    where a sample really puts it: a name inside a container, which no
+    filesystem has checked, and a finding's detail."""
+    hostile = '"><img src=x onerror=alert(1)></script><script>alert(2)</script><!-- &amp;'
+    sample = tmp_path / "a.txt"
+    sample.write_text("hello world " * 300, encoding="utf-8")
+    report = analyse(sample)
+    report.filename = '"><img src=x onerror=alert(1)><script>alert(2)<!-- &amp;.txt'
+    report.findings.append({"extractor": "strings", "key": "urls_present",
+                            "detail": hostile, "severity": "low"})
+    member = analyse(sample)
+    member.path = f"{report.filename}!/{hostile}"
+    report.children.append(member)
+    page = html_report.render([report], "0")
     block = re.search(r'id="report-data">(.*?)</script>', page, re.S).group(1)
     assert "<" not in block and ">" not in block and "&" not in block
     assert page.count("</script>") == 2 and "<img" not in page and "<!--" not in page
-    assert _page_data(page)["files"][0]["name"] == name
+    shown = _page_data(page)["files"][0]
+    assert shown["name"] == report.filename
+    assert any(f["detail"] == hostile for f in shown["findings"])
+    assert shown["children"][0]["name"] == hostile
 
 
 def test_the_page_fetches_nothing_and_runs_only_its_own_script():
