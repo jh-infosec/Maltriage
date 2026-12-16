@@ -13746,17 +13746,36 @@ def test_a_resource_whose_data_is_in_another_section_is_not_a_picture_here(write
 
 
 @needs_pefile
-def test_a_section_scored_only_in_part_is_judged_as_before(write):
-    """The figure without the pictures is the section's histogram less
-    theirs, which is only right if the section's was taken whole."""
-    data = build_pe(resources=[(3, _picture(80 + n, 1200)) for n in range(12)])
-    whole = analyse(write("a.exe", data))
-    finding = next(f for f in whole.findings if f["key"] == "section_entropy_high")
+def test_a_section_scored_only_in_part_is_judged_on_the_part_scored(write):
+    """v0.7.26: a section larger than `pe_region_entropy_bytes` is scored on
+    its first that many bytes, and the declared resources are taken out of
+    those; a payload among them still holds it."""
+    pictures = [(3, _picture(80 + n, 1200)) for n in range(12)]
+    small = {**DEFAULT_CONFIG, "pe_region_entropy_bytes": 8192}
+    report = analyse(write("a.exe", build_pe(resources=pictures)), config=small)
+    finding = next(f for f in report.findings if f["key"] == "section_entropy_high")
     assert finding["severity"] == "low"
-    report = analyse(write("b.exe", data),
-                     config={**DEFAULT_CONFIG, "pe_region_entropy_bytes": 8192})
+    assert "over the first 8,192 bytes it was scored on" in finding["detail"]
+    payload = [(10, random.Random(79).randbytes(6000))] + pictures
+    report = analyse(write("b.exe", build_pe(resources=payload)), config=small)
     finding = next(f for f in report.findings if f["key"] == "section_entropy_high")
     assert finding["severity"] == "medium"
+
+
+@needs_pefile
+def test_an_archive_running_past_the_part_scored_is_taken_out_of_it(write):
+    """The shape the Downloads drill found: a resource section that is one
+    large ZIP, scored on its first part only."""
+    rng = random.Random(81)
+    packed = _resource_zip([("payload.bin", rng.randbytes(60000))])
+    report = analyse(write("setup.exe", build_pe(resources=[(10, packed)])),
+                     config={**DEFAULT_CONFIG, "pe_region_entropy_bytes": 16384})
+    section = _rsrc(report)
+    assert section["entropy_sampled"] and section["archive_resources"] == 1
+    assert section["declared_resource_bytes"] <= section["scored_bytes"]
+    assert 0 <= section["entropy_ratio_without_declared"] <= 1
+    finding = next(f for f in report.findings if f["key"] == "section_entropy_high")
+    assert finding["severity"] == "low"
 
 
 @needs_pefile

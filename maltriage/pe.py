@@ -768,7 +768,9 @@ class PEExtractor(RandomAccessExtractor):
             # directory around it, keeps this `medium`.
             out.append(mk_finding(self.name, "section_entropy_high",
                 "high-entropy section(s): " + ", ".join(
-                    f"{s['name']} at {s['entropy_ratio']} of random, "
+                    f"{s['name']} at {s['entropy_ratio']} of random"
+                    + (f" over the first {s['scored_bytes']:,} bytes it was scored on"
+                       if s.get("entropy_sampled") else "") + ", "
                     f"{s['entropy_ratio_without_declared']} without "
                     + _declared(s) + " its resource directory declares" for s in hot) +
                 "; those are compressed, and the rest of the section is not",
@@ -1118,8 +1120,14 @@ def _explain_resources(pe, sections: list[dict[str, Any]], config: dict[str, Any
     """For a hot section holding the resource directory, how random it is
     without the pictures and archives that directory declares.
 
-    Only a section scored whole is judged: the figure is the section's
-    histogram less theirs, which is exact only if the first is.
+    The figure is the histogram of the bytes the section was scored on less
+    the histogram of the declared resources' bytes among them. A section
+    larger than `pe_region_entropy_bytes` is scored on its first that many
+    bytes, so it is judged on those too, with the resources clipped to them:
+    exact for what was scored, which is all `section_entropy_high` ever
+    said anything about. Until v0.7.26 such a section was not judged at
+    all, and one installer whose 273 MB resource section is one ZIP stayed
+    held by a section of nothing but that ZIP.
     """
     threshold = config_ratio(config, "pe_section_entropy_ratio", 0.94)
     floor = config_int(config, "entropy_min_window_bytes", 256)
@@ -1129,25 +1137,28 @@ def _explain_resources(pe, sections: list[dict[str, Any]], config: dict[str, Any
     directory_rva = directories[DIRECTORY_RESOURCE].VirtualAddress
     data = pe.__data__
     for section in sections:
-        length = section.get("scored_bytes") or 0
-        if (not directory_rva or section.get("entropy_ratio") is None
-                or section["entropy_ratio"] < threshold or section.get("entropy_sampled")
-                or not section["virtual_address"] <= directory_rva
-                < section["virtual_address"] + length):
-            continue
-        pictures = resource_images(data, directory_rva, section, length)
-        archives = resource_archives(data, directory_rva, section, length)
-        if not pictures and not archives:
-            continue
-        spans = _merge(pictures + archives)
+        scored = section.get("scored_bytes") or 0
         start = section["raw_pointer"]
-        counts = byte_counts(bytes(data[start:start + length]))
+        whole = max(0, min(section.get("raw_size") or 0, len(data) - start))
+        if (not directory_rva or not scored or section.get("entropy_ratio") is None
+                or section["entropy_ratio"] < threshold
+                or not section["virtual_address"] <= directory_rva
+                < section["virtual_address"] + whole):
+            continue
+        pictures = resource_images(data, directory_rva, section, whole)
+        archives = resource_archives(data, directory_rva, section, whole)
+        spans = [(max(lo, start), min(hi, start + scored))
+                 for lo, hi in _merge(pictures + archives)
+                 if lo < start + scored and hi > start]
+        if not spans:
+            continue
+        counts = byte_counts(bytes(data[start:start + scored]))
         taken = 0
         for lo, hi in spans:
             for value, count in enumerate(byte_counts(bytes(data[lo:hi]))):
                 counts[value] -= count
             taken += hi - lo
-        left = length - taken
+        left = scored - taken
         section["image_resources"] = len(pictures)
         section["archive_resources"] = len(archives)
         section["declared_resource_bytes"] = taken
