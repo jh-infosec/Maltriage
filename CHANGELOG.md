@@ -39,6 +39,12 @@ up to the bound. Mutation testing: 5 mutants over the escaping, the path,
 the policy and the bound, all killed. Checked in Chromium at desktop and
 phone width with no script errors, and with a file named to inject markup.
 
+The first build of this release named a test file with `<`, `>` and `"`,
+which Windows refuses, so the release stopped at its tests there and
+nothing was tagged. The test now puts the same text where a sample really
+carries it on any system: a member's name inside a container and a
+finding's detail.
+
 ## Version 0.7.23 - what a PyInstaller program carries
 
 ### Why
