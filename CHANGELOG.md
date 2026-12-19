@@ -1,5 +1,69 @@
 # Changelog
 
+## Version 0.7.27 - what a .NET assembly's resources hold
+
+### What the drill found
+
+15 of the 60 programs held in Program Files were .NET assemblies held only
+by `section_entropy_high` on the section carrying their managed resources.
+A drill read those resources: each raw manifest resource, and each value
+inside the `.resources` files WinForms and WPF write. Of the 15, 13 hold
+mostly PNG pictures (stored as streams, byte arrays and serialized
+Bitmaps), and what is left once those are taken out is below 0.80 of
+random; 3 have a third or less explained and stay hot. Across the 2,000
+programs, ordinary .NET software carries the same: PNGs, GIFs, text.
+
+.NET test programs built on Windows with its own C# compiler gave the other
+side. Ordinary shapes (pictures in a `.resources` file, a ZIP and a GZIP,
+libraries compressed with raw deflate the way bundlers embed them) and
+loader shapes (random bytes as a raw resource, as a byte array in a
+`.resources` file, as a static array in the code, and as the pixels of a
+real PNG) were all held at v0.7.26.
+
+### The change
+
+For a hot section of a .NET assembly, the managed resources are read where
+they lie (the CLR header's resource blob; inside each `.resources` file,
+the ResourceReader layout: header, type names, name positions, data
+section, and each value by its type code), and what explains itself is
+taken out before the section is judged, as v0.7.22 does for a resource
+directory:
+
+- a PNG, GIF or JPEG walked to its end, also one inside a serialized
+  object (found in the value's first 256 bytes);
+- a ZIP or cabinet by its own structure, which is now also opened and its
+  files analysed as members ("resource N.zip/...");
+- GZIP or raw deflate data, only in the parts that decode and compress:
+  each 16 KiB of input must inflate to at least 1.1 times as much. Data
+  deflate stored rather than compressed, which is how random bytes or a
+  payload goes through it, is not explained.
+
+A random byte array, a random raw resource, deflate-stored random data, or
+a payload beside the pictures keeps the program `medium`; so does a random
+static array, which is not a resource at all. Random bytes as the pixels of
+a real PNG are a picture, and a picture rule explains them: that limit is
+the same one v0.7.17 stated for images, and the test program for it is in
+the corpus to show it rather than to pass.
+
+The section's data says `managed_resources`, the finding names what it
+took out, and its wording now says "it declares" for the resource directory
+and managed resources alike.
+
+### Expected
+
+Program Files from 3.0% to about 2.4%: up to 13 of the 15. The .NET test
+programs: the three ordinary ones with resources released, the blob-raw,
+blob-resources and blob-field loaders still held, blob-picture released (the
+stated limit). Packed controls and documents unchanged.
+
+### Tests
+
+1,344 pass, and one skips where PyInstaller is not installed. 10 new test
+cases, including a fixture that writes `.resources` files as ResourceWriter
+does, checked against the drill's separate reader, which read Windows'
+own ResourceWriter output. Mutation testing: 6 mutants, 4 killed; the two
+survivors are clamps the code applies twice.
+
 ## Version 0.7.26 - a large resource section is judged on what was scored
 
 ### What the drill found

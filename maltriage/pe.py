@@ -15,6 +15,7 @@ otherwise score as a hot region.
 from __future__ import annotations
 import logging
 import struct
+import zlib
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -772,7 +773,7 @@ class PEExtractor(RandomAccessExtractor):
                     + (f" over the first {s['scored_bytes']:,} bytes it was scored on"
                        if s.get("entropy_sampled") else "") + ", "
                     f"{s['entropy_ratio_without_declared']} without "
-                    + _declared(s) + " its resource directory declares" for s in hot) +
+                    + _declared(s) + " it declares" for s in hot) +
                 "; those are compressed, and the rest of the section is not",
                 "low",
                 evidence=[{"name": f"{s['name']}.entropy_ratio",
@@ -1040,6 +1041,9 @@ def _declared(section: dict[str, Any]) -> str:
     if section.get("archive_resources"):
         parts.append(f"the {section['archive_resources']} ZIP and cabinet archive(s), "
                      "whose files are analysed as members,")
+    if section.get("managed_resources"):
+        parts.append(f"the pictures, archives and compressed data in "
+                     f"{section['managed_resources']} of its .NET resources")
     return " and ".join(parts) or "what"
 
 
@@ -1116,39 +1120,132 @@ def resource_archives(data, directory_rva: int, section: dict[str, Any],
     return _merge(spans)
 
 
+_PICTURE_MAGIC = ((b"\x89PNG\r\n\x1a\n", "png"), (b"GIF8", "gif"), (b"\xff\xd8\xff", "jpeg"))
+_CHUNK = 16384
+#: Bytes inflated per file to check managed resources' compressed data.
+_MAX_MANAGED_INFLATE = 64 << 20
+
+
+def _compressing(blob: bytes, budget: list[int]) -> list[tuple[int, int]]:
+    """The parts of `blob`, a raw deflate stream, that decode and compress:
+    each 16 KiB of input that inflates to at least 1.1 times as much. Bytes
+    deflate stored rather than compressed (which is how random data, or a
+    payload, goes through it) are not among them."""
+    inflater = zlib.decompressobj(-15)
+    spans, at = [], 0
+    try:
+        while at < len(blob) and not inflater.eof and budget[0] > 0:
+            chunk = blob[at:at + _CHUNK]
+            out = inflater.decompress(chunk, budget[0])
+            pending = len(inflater.unconsumed_tail)
+            used = len(chunk) - pending - (len(inflater.unused_data) if inflater.eof else 0)
+            budget[0] -= len(out)
+            if used > 0 and len(out) >= used * 1.1:
+                spans.append((at, at + used))
+            if used <= 0:
+                break
+            at += used
+    except zlib.error:
+        return []
+    return spans
+
+
+def _gzip_body(blob: bytes) -> int | None:
+    """Where a GZIP member's deflate data starts, past its header."""
+    if blob[:3] != b"\x1f\x8b\x08" or len(blob) < 10:
+        return None
+    flags, at = blob[3], 10
+    if flags & 4:
+        if len(blob) < 12:
+            return None
+        at += 2 + struct.unpack_from("<H", blob, 10)[0]
+    for bit in (8, 16):
+        if flags & bit:
+            end = blob.find(b"\x00", at)
+            if end < 0:
+                return None
+            at = end + 1
+    if flags & 2:
+        at += 2
+    return at if at < len(blob) else None
+
+
+def managed_spans(data) -> tuple[list[tuple[int, int]], int]:
+    """File spans of what a .NET assembly's managed resources hold that
+    explains its own randomness, and how many values had such a span:
+    pictures walked to their end (also a picture inside a serialized object,
+    found in its first 256 bytes), ZIPs and cabinets by their structure
+    (opened as members by the archive extractor), and GZIP or raw deflate
+    data in the parts that decode and compress."""
+    read = resources.bytes_reader(data)
+    spans: list[tuple[int, int]] = []
+    explained = 0
+    budget = [_MAX_MANAGED_INFLATE]
+    for start, length in resources.managed_values(read, len(data)):
+        head = read(start, 256)
+        found: list[tuple[int, int]] = []
+        for magic, name in _PICTURE_MAGIC:
+            at = 0 if head.startswith(magic) else head.find(magic) if name == "png" else -1
+            if at >= 0:
+                blob = read(start + at, length - at)
+                end = images._WALKERS[name](blob)
+                if end:
+                    found.append((start + at, start + at + end))
+                break
+        if not found:
+            archived = resources.archive(read, start, length)
+            if archived:
+                found.append((start, start + archived[1]))
+        if not found and length >= 1024:
+            blob = read(start, length)
+            body = _gzip_body(blob)
+            base = start + (body or 0)
+            for lo, hi in _compressing(blob[body or 0:], budget):
+                found.append((base + lo, base + hi))
+        if found:
+            explained += 1
+            spans.extend(found)
+    return _merge(spans), explained
+
+
 def _explain_resources(pe, sections: list[dict[str, Any]], config: dict[str, Any]) -> None:
-    """For a hot section holding the resource directory, how random it is
-    without the pictures and archives that directory declares.
+    """For a hot section, how random it is without what the program
+    declares there and explains: the pictures and archives in its resource
+    directory (v0.7.22, v0.7.25), and the pictures, archives and compressed
+    data among a .NET assembly's managed resources (v0.7.27).
 
     The figure is the histogram of the bytes the section was scored on less
-    the histogram of the declared resources' bytes among them. A section
-    larger than `pe_region_entropy_bytes` is scored on its first that many
-    bytes, so it is judged on those too, with the resources clipped to them:
-    exact for what was scored, which is all `section_entropy_high` ever
-    said anything about. Until v0.7.26 such a section was not judged at
-    all, and one installer whose 273 MB resource section is one ZIP stayed
-    held by a section of nothing but that ZIP.
+    the histogram of the declared bytes among them. A section larger than
+    `pe_region_entropy_bytes` is scored on its first that many bytes, so it
+    is judged on those too, with the declared spans clipped to them: exact
+    for what was scored, which is all `section_entropy_high` says anything
+    about (v0.7.26).
     """
     threshold = config_ratio(config, "pe_section_entropy_ratio", 0.94)
     floor = config_int(config, "entropy_min_window_bytes", 256)
     directories = pe.OPTIONAL_HEADER.DATA_DIRECTORY
-    if len(directories) <= DIRECTORY_RESOURCE:
-        return
-    directory_rva = directories[DIRECTORY_RESOURCE].VirtualAddress
+    directory_rva = (directories[DIRECTORY_RESOURCE].VirtualAddress
+                     if len(directories) > DIRECTORY_RESOURCE else 0)
     data = pe.__data__
-    for section in sections:
-        scored = section.get("scored_bytes") or 0
+    hot = [s for s in sections if s.get("scored_bytes") and s.get("entropy_ratio") is not None
+           and s["entropy_ratio"] >= threshold]
+    if not hot:
+        return
+    managed, managed_count = managed_spans(data) if len(directories) > DIRECTORY_CLR and \
+        directories[DIRECTORY_CLR].VirtualAddress else ([], 0)
+    for section in hot:
+        scored = section["scored_bytes"]
         start = section["raw_pointer"]
         whole = max(0, min(section.get("raw_size") or 0, len(data) - start))
-        if (not directory_rva or not scored or section.get("entropy_ratio") is None
-                or section["entropy_ratio"] < threshold
-                or not section["virtual_address"] <= directory_rva
-                < section["virtual_address"] + whole):
-            continue
-        pictures = resource_images(data, directory_rva, section, whole)
-        archives = resource_archives(data, directory_rva, section, whole)
+        pictures: list[tuple[int, int]] = []
+        archives: list[tuple[int, int]] = []
+        if directory_rva and section["virtual_address"] <= directory_rva \
+                < section["virtual_address"] + whole:
+            pictures = resource_images(data, directory_rva, section, whole)
+            archives = resource_archives(data, directory_rva, section, whole)
+        inside = [(lo, hi) for lo, hi in managed if start <= lo and hi <= start + whole]
         spans = [(max(lo, start), min(hi, start + scored))
-                 for lo, hi in _merge(pictures + archives)
+                 for lo, hi in _merge(pictures + archives + inside)
                  if lo < start + scored and hi > start]
         if not spans:
             continue
@@ -1161,6 +1258,8 @@ def _explain_resources(pe, sections: list[dict[str, Any]], config: dict[str, Any
         left = scored - taken
         section["image_resources"] = len(pictures)
         section["archive_resources"] = len(archives)
+        if inside:
+            section["managed_resources"] = managed_count
         section["declared_resource_bytes"] = taken
         section["entropy_ratio_without_declared"] = (
             _ratio(entropy_from_counts(counts, left), left) if left >= floor else 0.0)
