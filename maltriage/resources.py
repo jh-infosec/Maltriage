@@ -132,6 +132,142 @@ def _sections(read: Read) -> tuple[list[tuple[int, int, int, int]], int] | None:
     return sections, rva
 
 
+_RESOURCES_MAGIC = 0xBEEFCACE
+_MAX_MANAGED = 10_000
+
+
+def _seven_bit(data: bytes, at: int) -> tuple[int, int]:
+    value, shift = 0, 0
+    while at < len(data) and shift < 35:
+        byte = data[at]
+        at += 1
+        value |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return value, at
+        shift += 7
+    raise ValueError("a 7-bit integer runs off the end")
+
+
+def resources_entries(read: Read, start: int, length: int) -> list[tuple[int, int]]:
+    """(file offset, length) of every value in the .NET `.resources` file of
+    `length` bytes at `start` (the ResourceReader format: header, reader
+    names, version, counts, type names, alignment, name hashes and
+    positions, data section; each value a 7-bit type code, then for a byte
+    array or stream a 32-bit length and the bytes, and for anything else
+    the bytes up to the next value). Empty if it does not read as one."""
+    head = read(start, min(length, 1 << 20))
+    try:
+        if len(head) < 12 or struct.unpack_from("<I", head, 0)[0] != _RESOURCES_MAGIC:
+            return []
+        skip = struct.unpack_from("<i", head, 8)[0]
+        at = 12 + skip
+        version, count, types = struct.unpack_from("<iii", head, at)
+        if not 0 <= count <= _MAX_MANAGED or not 0 <= types <= 4096 or version not in (1, 2):
+            return []
+        at += 12
+        for _ in range(types):
+            size_, at = _seven_bit(head, at)
+            at += size_
+        at += (-at) % 8
+        at += 4 * count
+        table = read(start + at, 4 * count + 4)
+        positions = struct.unpack_from(f"<{count}i", table, 0)
+        data_section = struct.unpack_from("<i", table, 4 * count)[0]
+        names = at + 4 * count + 4
+        if not 0 < data_section <= length:
+            return []
+        offsets = []
+        for position in positions:
+            entry = read(start + names + position, 5 + 4096)
+            size_, p = _seven_bit(entry, 0)
+            if p + size_ + 4 > len(entry):
+                return []
+            offsets.append(struct.unpack_from("<i", entry, p + size_)[0])
+    except (struct.error, ValueError):
+        return []
+    ends = sorted(set(offsets)) + [length - data_section]
+    out = []
+    for offset in offsets:
+        if not 0 <= offset < length - data_section:
+            continue
+        begin = data_section + offset
+        end = min(length, data_section + ends[ends.index(offset) + 1])
+        code_bytes = read(start + begin, 5)
+        try:
+            code, p = _seven_bit(code_bytes, 0)
+        except ValueError:
+            continue
+        value_at, value_end = begin + p, end
+        if version == 2 and code in (0x20, 0x21):
+            size_bytes = read(start + value_at, 4)
+            if len(size_bytes) < 4:
+                continue
+            value_length = struct.unpack("<i", size_bytes)[0]
+            value_at += 4
+            value_end = min(end, value_at + max(0, value_length))
+        value_end = min(value_end, length)
+        if value_end > value_at:
+            out.append((start + value_at, value_end - value_at))
+    return out
+
+
+def managed_values(read: Read, size: int) -> list[tuple[int, int]]:
+    """(file offset, length) of every value a .NET assembly carries as a
+    managed resource: each raw manifest resource whole, and each value
+    inside a `.resources` file separately. Empty for anything else."""
+    try:
+        return _managed_values(read, size)
+    except (struct.error, KeyError, ValueError):
+        return []
+
+
+def _managed_values(read: Read, size: int) -> list[tuple[int, int]]:
+    found = _sections(read)
+    if found is None:
+        return []
+    sections, _ = found
+    dos = read(0, 64)
+    offset = struct.unpack_from("<I", dos, 0x3C)[0]
+    head = read(offset, 24)
+    optional = read(offset + 24, struct.unpack_from("<H", head, 20)[0])
+    magic = struct.unpack_from("<H", optional, 0)[0]
+    directories = {0x10B: 96, 0x20B: 112}[magic]
+    if len(optional) < directories + 15 * 8:
+        return []
+    clr_rva = struct.unpack_from("<I", optional, directories + 14 * 8)[0]
+
+    def to_offset(rva: int, length: int) -> int | None:
+        for va, _, raw, raw_size in sections:
+            if va <= rva and rva + length <= va + raw_size:
+                return raw + rva - va
+        return None
+
+    at = to_offset(clr_rva, 72) if clr_rva else None
+    if at is None:
+        return []
+    header = read(at, 72)
+    if len(header) < 72 or struct.unpack_from("<I", header, 0)[0] != 72:
+        return []
+    rva, length = struct.unpack_from("<II", header, 24)
+    blob_at = to_offset(rva, length) if rva and length else None
+    if blob_at is None or blob_at + length > size:
+        return []
+    out: list[tuple[int, int]] = []
+    position = 0
+    while position + 4 <= length and len(out) < _MAX_MANAGED:
+        item = struct.unpack("<I", read(blob_at + position, 4))[0]
+        start = blob_at + position + 4
+        if position + 4 + item > length:
+            break
+        inside = resources_entries(read, start, item)
+        if inside:
+            out.extend(inside)
+        elif item:
+            out.append((start, item))
+        position += 4 + item
+    return out
+
+
 def locate(read: Read, size: int) -> list[tuple[int, int, str]]:
     """Every ZIP and cabinet a PE's resource directory declares, as (file
     offset, length, kind), at most `MAX_ARCHIVES`. Empty for anything that
@@ -140,27 +276,27 @@ def locate(read: Read, size: int) -> list[tuple[int, int, str]]:
     if found is None:
         return []
     sections, rva = found
-    if not rva:
-        return []
+    candidates: list[tuple[int, int]] = []
     home = next(((va, max(vsize, raw_size), raw, raw_size)
                  for va, vsize, raw, raw_size in sections
-                 if va <= rva < va + max(vsize, raw_size) and raw_size), None)
-    if home is None:
-        return []
-    va, _, raw, raw_size = home
-    root = raw + rva - va
-    end = min(size, raw + raw_size)
+                 if va <= rva < va + max(vsize, raw_size) and raw_size), None) if rva else None
+    if home is not None:
+        va, _, raw, raw_size = home
+        root = raw + rva - va
+        end = min(size, raw + raw_size)
+        for data_rva, length in walk(read, root, end):
+            for sva, svsize, sraw, sraw_size in sections:
+                if sva <= data_rva and data_rva + length <= sva + sraw_size:
+                    candidates.append((sraw + data_rva - sva, length))
+                    break
+    # And what a .NET assembly carries as managed resources (v0.7.27).
+    candidates.extend(managed_values(read, size))
 
     out: list[tuple[int, int, str]] = []
-    for data_rva, length in walk(read, root, end):
+    for start, length in candidates:
         if len(out) >= MAX_ARCHIVES:
             break
-        start = None
-        for sva, svsize, sraw, sraw_size in sections:
-            if sva <= data_rva and data_rva + length <= sva + sraw_size:
-                start = sraw + data_rva - sva
-                break
-        if start is None or start + length > size:
+        if start + length > size:
             continue
         kind = archive(read, start, length)
         if kind and all(start != o for o, _, _ in out):

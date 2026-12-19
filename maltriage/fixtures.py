@@ -189,7 +189,8 @@ def build_certificate(common_names=("Example Signing Ltd",), revision=0x0200,
 def build_pe(sections=None, imports=None, overlay=b"", machine=MACHINE_I386,
              timestamp=0x5D2C0000, subsystem=3, characteristics=0x0102,
              entry_section=".text", tls_callbacks=None, pdb_path=None,
-             certificate=None, entry_point=None, clr=None, resources=None):
+             certificate=None, entry_point=None, clr=None, resources=None,
+             managed_resources=None):
     """Build a structurally valid PE32 executable.
 
     `sections` is a list of (name, characteristics, body). `imports` is a
@@ -206,6 +207,10 @@ def build_pe(sections=None, imports=None, overlay=b"", machine=MACHINE_I386,
     of its metadata: `"valid"` for a real one, `"no_metadata"` for a header
     whose metadata lacks its `BSJB` signature, `"bad_size"` for a header
     whose own size field is wrong.
+
+    `managed_resources` is a list of blobs, carried after the CLR header's
+    metadata as a .NET assembly's managed resources (each a 32-bit length
+    and its bytes); it implies `clr="valid"`.
 
     `resources` is a list of (type id, data) and adds a `.rsrc` section
     holding a real resource directory, one name and one language per entry,
@@ -233,9 +238,13 @@ def build_pe(sections=None, imports=None, overlay=b"", machine=MACHINE_I386,
         extra["tls"] = len(sections)
         sections.append((".tls", SECTION_RDATA,
                          bytes(TLS_DIRECTORY_SIZE + (len(tls_callbacks) + 1) * 4)))
+    managed_blob = b"".join(struct.pack("<I", len(blob)) + blob
+                            for blob in (managed_resources or []))
+    if managed_resources and not clr:
+        clr = "valid"
     if clr:
         extra["clr"] = len(sections)
-        sections.append((".clr", SECTION_RDATA, bytes(72 + 16)))
+        sections.append((".clr", SECTION_RDATA, bytes(72 + 16 + len(managed_blob))))
     if resources:
         extra["rsrc"] = len(sections)
         sections.append((".rsrc", SECTION_RDATA, _resource_blob(0, resources)))
@@ -301,8 +310,10 @@ def build_pe(sections=None, imports=None, overlay=b"", machine=MACHINE_I386,
         header = bytearray(72)
         struct.pack_into("<IHHII", header, 0, 72 if clr != "bad_size" else 64, 2, 5,
                          entry_["rva"] + 72, 16)
+        if managed_blob:
+            struct.pack_into("<II", header, 24, entry_["rva"] + 72 + 16, len(managed_blob))
         signature = b"BSJB" if clr != "no_metadata" else b"XXXX"
-        entry_["body"] = bytes(header) + signature + bytes(12)
+        entry_["body"] = bytes(header) + signature + bytes(12) + managed_blob
         clr_directory = (entry_["rva"], 72)
 
     resource_directory = (0, 0)
@@ -377,6 +388,48 @@ def build_pe(sections=None, imports=None, overlay=b"", machine=MACHINE_I386,
         out[entry_["raw_pointer"]:entry_["raw_pointer"] + len(body)] = body
 
     return bytes(out) + overlay + (certificate or b"")
+
+
+def build_dotnet_resources(entries) -> bytes:
+    """A .NET `.resources` file as ResourceWriter lays one out (version 2):
+    `entries` is a list of (name, kind, value), kind "bytes" (a byte array,
+    type code 0x20), "stream" (0x21) or "bitmap" (a user type, its value the
+    bytes given, as BinaryFormatter output would be)."""
+    def seven(n: int) -> bytes:
+        out = bytearray()
+        while True:
+            low, n = n & 0x7F, n >> 7
+            out.append(low | (0x80 if n else 0))
+            if not n:
+                return bytes(out)
+
+    def text(value: str) -> bytes:
+        encoded = value.encode("utf-8")
+        return seven(len(encoded)) + encoded
+
+    reader = text("System.Resources.ResourceReader, mscorlib") + \
+        text("System.Resources.RuntimeResourceSet")
+    types = ["System.Drawing.Bitmap, System.Drawing"]
+    out = bytearray(struct.pack("<Iii", 0xBEEFCACE, 1, len(reader)) + reader)
+    out += struct.pack("<iii", 2, len(entries), len(types))
+    for name in types:
+        out += text(name)
+    out += b"PAD"[:(-len(out)) % 8] + b"P" * max(0, (-len(out)) % 8 - 3)
+    out += b"".join(struct.pack("<i", index) for index in range(len(entries)))
+    names, data, positions = bytearray(), bytearray(), []
+    for name, kind, value in entries:
+        offset = len(data)
+        if kind in ("bytes", "stream"):
+            code = 0x20 if kind == "bytes" else 0x21
+            data += seven(code) + struct.pack("<i", len(value)) + value
+        else:
+            data += seven(0x40) + value
+        positions.append(len(names))
+        encoded = name.encode("utf-16-le")
+        names += seven(len(encoded)) + encoded + struct.pack("<i", offset)
+    out += b"".join(struct.pack("<i", position) for position in positions)
+    out += struct.pack("<i", len(out) + 4 + len(names)) + names + data
+    return bytes(out)
 
 
 def build_cab(files, compression: str = "stored", utf8: bool = False,

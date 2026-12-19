@@ -13629,7 +13629,7 @@ def test_a_resource_section_hot_only_from_its_pictures_is_low(write):
     finding, report = _seh(write, build_pe(resources=[(3, _picture(60)), (14, _picture(61)),
                                                       (10, _picture(62))]))
     assert finding["severity"] == "low"
-    assert "image(s) its resource directory declares" in finding["detail"]
+    assert "image(s) it declares" in finding["detail"]
     section = _rsrc(report)
     assert section["image_resources"] == 3 and section["entropy_ratio_without_declared"] < 0.94
 
@@ -14223,3 +14223,107 @@ def test_an_mszip_block_without_its_mark_is_not_read(tmp_path):
         cabinet = cab_module.read(window)
         assert cab_module.folder_bytes(window, cabinet, 0, 1 << 20) == b""
     assert "cab: an MSZIP block does not start with its mark" in cabinet.problems
+
+
+# v0.7.27: what a .NET assembly's managed resources hold.
+
+from maltriage.fixtures import build_dotnet_resources
+
+
+def _clr_seh(write, name, managed, config=None):
+    report = analyse(write(name, build_pe(managed_resources=managed)),
+                     config=config or DEFAULT_CONFIG)
+    finding = next((f for f in report.findings if f["key"] == "section_entropy_high"), None)
+    clr = next(s for s in report.data["pe"]["sections"] if s["name"] == ".clr")
+    return finding, clr, report
+
+
+def _words(seed, size):
+    """Text that deflate compresses and whose compressed form is still hot."""
+    rng = random.Random(seed)
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    vocabulary = ["".join(rng.choice(letters) for _ in range(rng.randint(3, 9)))
+                  for _ in range(4000)]
+    out = bytearray()
+    while len(out) < size:
+        out += rng.choice(vocabulary).encode() + b" "
+    return bytes(out[:size])
+
+
+def _raw_deflate(data, level=9):
+    packer = zlib.compressobj(level, zlib.DEFLATED, -15)
+    return packer.compress(data) + packer.flush()
+
+
+@needs_pefile
+def test_pictures_in_a_dotnet_resources_file_explain_its_section(write):
+    rng = random.Random(90)
+    entries = [("Icon", "bytes", _picture(91, 9000)), ("Banner", "stream", _picture(92, 9000)),
+               ("Logo", "bitmap",
+                b"\x00\x01\x00\x00\x00\xff\xff\xff\xff" * 4 + _picture(93, 9000))]
+    finding, clr, _ = _clr_seh(write, "app.exe", [build_dotnet_resources(entries)])
+    assert finding["severity"] == "low" and ".NET resources" in finding["detail"]
+    assert clr["managed_resources"] == 3
+
+
+@needs_pefile
+@pytest.mark.parametrize("shape", ["random byte array", "random raw resource",
+                                   "stored deflate", "picture beside a payload"])
+def test_a_loader_shaped_resource_keeps_it_medium(write, shape):
+    rng = random.Random(94)
+    blob = rng.randbytes(40000)
+    managed = {
+        "random byte array": [build_dotnet_resources([("Payload", "bytes", blob)])],
+        "random raw resource": [blob],
+        "stored deflate": [_raw_deflate(blob, level=0)],
+        "picture beside a payload": [build_dotnet_resources([("Icon", "bytes", _picture(95, 6000)),
+                                                             ("Data", "bytes", blob)])],
+    }[shape]
+    finding, _, _ = _clr_seh(write, "loader.exe", managed)
+    assert finding["severity"] == "medium", shape
+
+
+@needs_pefile
+@pytest.mark.parametrize("wrap", ["raw deflate", "gzip"])
+def test_compressed_data_that_decodes_and_compresses_is_explained(write, wrap):
+    text = _words(96, 200000)
+    blob = _raw_deflate(text) if wrap == "raw deflate" else gzip.compress(text, 9)
+    finding, clr, _ = _clr_seh(write, "app.exe", [blob])
+    assert finding["severity"] == "low", wrap
+
+
+@needs_pefile
+def test_a_zip_among_managed_resources_is_opened_as_members(write):
+    rng = random.Random(97)
+    packed = _resource_zip([("inner/payload.bin", rng.randbytes(30000)), ("readme.txt", b"hi")])
+    finding, _, report = _clr_seh(write, "app.exe", [packed])
+    assert finding["severity"] == "low"
+    assert sorted(c.path.split("!/", 1)[1] for c in report.children) == \
+        ["resource 1.zip/inner/payload.bin", "resource 1.zip/readme.txt"]
+
+
+def test_every_mutation_of_a_dotnet_resources_file_is_read_without_raising():
+    rng = random.Random(98)
+    whole = build_dotnet_resources([("A", "bytes", rng.randbytes(3000)),
+                                    ("B", "stream", b"x" * 2000),
+                                    ("C", "bitmap", b"\x00" * 40)])
+    for _ in range(300):
+        data = bytearray(whole)
+        for _ in range(rng.randint(1, 6)):
+            data[rng.randrange(0, 160)] = rng.randrange(256)
+        pe = build_pe(managed_resources=[bytes(data)])
+        for start, length in resources_module.managed_values(resources_module.bytes_reader(pe),
+                                                              len(pe)):
+            assert 0 <= start and start + length <= len(pe)
+    for end in range(0, len(whole), 97):
+        pe = build_pe(managed_resources=[whole[:end]])
+        resources_module.managed_values(resources_module.bytes_reader(pe), len(pe))
+
+
+def test_the_resources_reader_agrees_with_the_fixture():
+    rng = random.Random(99)
+    values = [rng.randbytes(3000), b"x" * 2000, b"\x00" * 40]
+    blob = build_dotnet_resources([("A", "bytes", values[0]), ("B", "stream", values[1]),
+                                   ("C", "bitmap", values[2])])
+    found = resources_module.resources_entries(resources_module.bytes_reader(blob), 0, len(blob))
+    assert [blob[s:s + n] for s, n in found] == values
