@@ -14320,6 +14320,59 @@ def test_every_mutation_of_a_dotnet_resources_file_is_read_without_raising():
         resources_module.managed_values(resources_module.bytes_reader(pe), len(pe))
 
 
+def _value_lengths(pe):
+    return [n for _, n in resources_module.managed_values(resources_module.bytes_reader(pe),
+                                                          len(pe))]
+
+
+def test_managed_resources_padded_to_eight_bytes_are_all_read():
+    """The C# compiler pads each managed resource to 8 bytes. A reader that
+    took the next length straight after a value of odd length read a few
+    zero bytes and part of the real length as a huge number and stopped, so
+    only the values before the first odd one were seen (v0.7.28)."""
+    blobs = [b"a" * 1001, b"b" * 2003, b"c" * 3005, b"d" * 4000]
+    assert _value_lengths(build_pe(managed_resources=blobs)) == [1001, 2003, 3005, 4000]
+
+
+def test_managed_resources_packed_back_to_back_are_still_read():
+    blobs = [b"a" * 1001, b"b" * 2003, b"c" * 3005]
+    assert _value_lengths(build_pe(managed_resources=blobs, managed_alignment=1)) == \
+        [1001, 2003, 3005]
+
+
+def test_a_packed_value_whose_next_length_starts_with_zeros_is_not_misread():
+    """Packed back to back, the bytes after an odd value are the next
+    length, whose low bytes can be zero, as 0x100 is. The padded place is
+    taken only when what is there also fits."""
+    blobs = [b"a" * 1003, b"b" * 0x100, b"c" * 0x10000]
+    assert _value_lengths(build_pe(managed_resources=blobs, managed_alignment=1)) == \
+        [1003, 0x100, 0x10000]
+    # And only when the bytes skipped are zeros: here the next length is
+    # 0x105, and the place 8 bytes on would read it as 1.
+    blobs = [b"a" * 1003, bytes(0x105), b"c" * 3000]
+    assert _value_lengths(build_pe(managed_resources=blobs, managed_alignment=1)) == \
+        [1003, 0x105, 3000]
+
+
+@needs_pefile
+def test_compressed_libraries_after_an_odd_length_one_explain_the_section(write):
+    """The shape of the compressed test program: several raw-deflated
+    libraries, the first of odd length, so the later ones sit after padding."""
+    blobs = [_raw_deflate(_words(seed, 60000)) for seed in (1, 2, 3)]
+    blobs[0] += b"\0" if len(blobs[0]) % 2 == 0 else b""
+    finding, clr, _ = _clr_seh(write, "app.exe", blobs)
+    assert clr["managed_resources"] == 3
+    assert finding["severity"] == "low"
+
+
+@needs_pefile
+def test_random_bytes_after_padded_compressed_data_stay_hot(write):
+    rng = random.Random(100)
+    blobs = [_raw_deflate(_words(7, 30000)) + b"\0", rng.randbytes(120000)]
+    finding, clr, _ = _clr_seh(write, "app.exe", blobs)
+    assert finding["severity"] == "medium"
+
+
 def test_the_resources_reader_agrees_with_the_fixture():
     rng = random.Random(99)
     values = [rng.randbytes(3000), b"x" * 2000, b"\x00" * 40]

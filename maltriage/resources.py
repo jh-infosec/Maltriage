@@ -264,8 +264,25 @@ def _managed_values(read: Read, size: int) -> list[tuple[int, int]]:
             out.extend(inside)
         elif item:
             out.append((start, item))
-        position += 4 + item
+        position = _next_value(read, blob_at, position + 4 + item, length)
     return out
+
+
+def _next_value(read: Read, blob_at: int, position: int, length: int) -> int:
+    """Where the next managed resource starts. The C# compiler pads each
+    value with zeros to 8 bytes (the ManifestResource offsets point at the
+    padded places) and the runtime header's size ends where the last value
+    does; a writer that packs values back to back is still read, because
+    the padded place is taken only when the bytes skipped are zeros and the
+    length found there fits in what is left."""
+    aligned = (position + 7) & ~7
+    if aligned == position or aligned + 4 > length:
+        return position
+    skipped = read(blob_at + position, aligned - position)
+    if skipped.strip(b"\0"):
+        return position
+    item = struct.unpack("<I", read(blob_at + aligned, 4))[0]
+    return aligned if aligned + 4 + item <= length else position
 
 
 def locate(read: Read, size: int) -> list[tuple[int, int, str]]:

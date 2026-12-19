@@ -190,7 +190,7 @@ def build_pe(sections=None, imports=None, overlay=b"", machine=MACHINE_I386,
              timestamp=0x5D2C0000, subsystem=3, characteristics=0x0102,
              entry_section=".text", tls_callbacks=None, pdb_path=None,
              certificate=None, entry_point=None, clr=None, resources=None,
-             managed_resources=None):
+             managed_resources=None, managed_alignment=8):
     """Build a structurally valid PE32 executable.
 
     `sections` is a list of (name, characteristics, body). `imports` is a
@@ -210,7 +210,10 @@ def build_pe(sections=None, imports=None, overlay=b"", machine=MACHINE_I386,
 
     `managed_resources` is a list of blobs, carried after the CLR header's
     metadata as a .NET assembly's managed resources (each a 32-bit length
-    and its bytes); it implies `clr="valid"`.
+    and its bytes); it implies `clr="valid"`. Each value is padded with
+    zeros to `managed_alignment` bytes, as the C# compiler does (8); 1 is a
+    writer that packs them back to back. The size the runtime header gives
+    ends where the last value does, padding after it not counted.
 
     `resources` is a list of (type id, data) and adds a `.rsrc` section
     holding a real resource directory, one name and one language per entry,
@@ -238,8 +241,10 @@ def build_pe(sections=None, imports=None, overlay=b"", machine=MACHINE_I386,
         extra["tls"] = len(sections)
         sections.append((".tls", SECTION_RDATA,
                          bytes(TLS_DIRECTORY_SIZE + (len(tls_callbacks) + 1) * 4)))
-    managed_blob = b"".join(struct.pack("<I", len(blob)) + blob
-                            for blob in (managed_resources or []))
+    managed_blob = b""
+    for blob in managed_resources or []:
+        managed_blob += bytes(-len(managed_blob) % managed_alignment)
+        managed_blob += struct.pack("<I", len(blob)) + blob
     if managed_resources and not clr:
         clr = "valid"
     if clr:

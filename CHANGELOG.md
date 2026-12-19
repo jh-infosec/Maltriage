@@ -1,5 +1,41 @@
 # Changelog
 
+## Version 0.7.28 - managed resources after padding
+
+### What the run found
+
+v0.7.27 released 13 programs in Program Files (3.0% to 2.4%, as expected)
+and 2 of the 3 ordinary .NET test programs it was expected to. The third,
+three libraries compressed with raw deflate the way bundlers embed them,
+stayed held with the section exactly as hot as before: only the first two
+libraries had been read.
+
+The C# compiler pads each managed resource to 8 bytes. maltriage read the
+next length straight after a value, so after the first value of odd length
+it read the padding and part of the real length as one huge number and
+stopped. Every value after that one was never looked at, in any .NET
+assembly with more than one managed resource. The drill behind v0.7.27 had
+the same walk, so its count of programs with "a third or less explained"
+may include programs whose later resources were never read.
+
+### The change
+
+After each managed resource the reader moves to the next 8-byte boundary,
+when the bytes skipped are zeros and the length found there fits in what is
+left; otherwise it reads on straight after the value, so a writer that
+packs values back to back is still read. The test fixture now pads values
+as the compiler does.
+
+### Tests
+
+Five new: values of odd length padded to 8 bytes are all read; values
+packed back to back are too; a packed value whose next length starts with
+a zero byte, or whose padded place would read a small plausible length, is
+not misread; several deflated libraries after an odd-length one explain
+their section; random bytes after padded compressed data stay medium.
+Mutants: not moving to the boundary, moving whenever the skipped bytes are
+zeros, and moving without checking them each fail a test.
+
 ## Version 0.7.27 - what a .NET assembly's resources hold
 
 ### What the drill found
