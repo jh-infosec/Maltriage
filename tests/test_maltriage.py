@@ -175,6 +175,46 @@ def write(tmp_path):
 
 # entropy
 
+def test_a_held_file_is_retried_until_it_can_be_removed(tmp_path):
+    """tests/conftest.py removes a passed test's directory, retrying while a
+    scanner holds a file. Here the first three attempts are refused."""
+    from conftest import remove_tree
+    target = tmp_path / "held"
+    target.mkdir()
+    (target / "a.exe").write_bytes(b"MZ")
+    real, refusals, waits = shutil.rmtree, [3], []
+
+    def refusing(path, *args, **kwargs):
+        if refusals[0]:
+            refusals[0] -= 1
+            raise PermissionError("held by another process")
+        real(path, *args, **kwargs)
+
+    shutil.rmtree = refusing
+    try:
+        assert remove_tree(target, sleep=waits.append)
+    finally:
+        shutil.rmtree = real
+    assert not target.exists() and len(waits) == 3
+
+
+def test_a_file_held_for_good_is_given_up_on(tmp_path):
+    from conftest import remove_tree
+    target = tmp_path / "held"
+    target.mkdir()
+    real, waits = shutil.rmtree, []
+
+    def refusing(path, *args, **kwargs):
+        raise PermissionError("held by another process")
+
+    shutil.rmtree = refusing
+    try:
+        assert not remove_tree(target, retry_seconds=0.5, sleep=waits.append)
+    finally:
+        shutil.rmtree = real
+    assert target.exists() and 4 <= len(waits) <= 6
+
+
 def test_shannon_uniform_bytes_is_zero():
     assert shannon(b"\x00" * 4096) == 0.0
 

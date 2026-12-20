@@ -1,5 +1,32 @@
 # Changelog
 
+## Version 0.7.29 - nothing left behind for a scanner to find
+
+### What happened
+
+Malwarebytes reported three files in pytest's temp folder as
+Malware.Heuristic: the `a.exe` fixtures of three tests that build
+deliberately odd PEs (no imports, a random writable and executable section).
+They were left by one run eleven days earlier, along with twelve other test
+directories, although `tmp_path_retention_policy = "failed"` should have
+deleted every passed test's directory. pytest deletes with errors ignored,
+and on Windows a file an antivirus engine has open to scan cannot be
+deleted, so a test torn down milliseconds after writing an executable can
+leave it behind without a word.
+
+### The change
+
+`tests/conftest.py` removes a passed test's directory itself before pytest
+does, retrying a held file for up to two seconds. A failed test's directory
+is kept, as the policy says. Nothing in maltriage changes.
+
+### Tests
+
+Two new: a directory refused three times is removed on the fourth attempt;
+one refused for good is given up on after the retry time. Checked by hand
+that in a run with a failing test, the passing test's files are gone and the
+failing test's are kept.
+
 ## Version 0.7.28 - managed resources after padding
 
 ### What the run found
