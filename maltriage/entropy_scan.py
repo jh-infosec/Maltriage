@@ -95,7 +95,11 @@ class EntropyExtractor(StreamExtractor):
         self._members_analysed = ctx.get("family") in config_list(
             config, "member_analysed_families", [])
         self._exclude: tuple[int, int] | None = None
-        found = ctx.get("certificate_range")
+        # Only the signature itself (v0.7.31): `signature_range` is the
+        # certificate table's first entry, as long as its DER says, so what
+        # the table carries after it is scored. A table whose signature
+        # cannot be read excludes nothing.
+        found = ctx.get("signature_range")
         if found:
             # Validated by `certificate_range` against the section table and
             # the end of the file before it reaches here, because an exclusion

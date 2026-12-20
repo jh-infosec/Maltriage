@@ -1,5 +1,50 @@
 # Changelog
 
+## Version 0.7.31 - what a certificate table carries after the signature
+
+### What the test programs found
+
+64 harmless loader-shaped test programs (8 places a payload is kept, 4 ways
+it is encoded, a small and an ordinary host) were held 22 times. Eight of
+the misses had the payload inside the certificate table, after a real
+signature copied from a signed program: nothing fired at all, whatever the
+encoding. Since v0.1 the entropy pass skipped the whole table, because a
+signature is random by nature, and the table's length is a field the file
+sets. Windows checks the signature without bytes after it unless its strict
+padding check (EnableCertPaddingCheck) is on, so they can be changed or
+added without breaking it.
+
+### The change
+
+`signature_extent` reads the first WIN_CERTIFICATE entry's DER header and
+returns how long the signature really is. The entropy pass now skips only
+that (`signature_range`, read through the pipeline's handle); everything
+after it in the table is scored like any other byte. A signature whose DER
+cannot be read (not a SEQUENCE, indefinite length, longer than its entry)
+excludes nothing, so making it unreadable buys a payload nothing.
+
+The certificate data now has `signature_bytes`, `after_signature_bytes`,
+`after_signature_zero` and `after_signature_entropy_ratio`. A new finding,
+`data_after_signature`, names non-zero bytes after the signature beyond the
+alignment padding: `medium` from `pe_after_signature_bytes` (16 KiB), `low`
+below, since some installers write a download tag of a few hundred bytes
+there. `certificate_range` still names the whole table for the overlay and
+PyInstaller checks, which need where it starts.
+
+The `build_certificate` fixture now wraps its names in a DER SEQUENCE, and
+`build_signature(content, after)` builds an entry with bytes after its
+signature.
+
+### Tests
+
+Nine new: the signature's length from its DER (short and long forms);
+unreadable signatures; a plain signature carries nothing; random bytes
+after it are scored and held; XOR and base64 payloads after it are held by
+size; a download tag is low; zero padding is not named; an unreadable table
+is scored whole. Four tests now build a real signature entry instead of
+random bytes, and expect the exclusion to be the signature's length. Six
+mutants each fail a test.
+
 ## Version 0.7.30 - data a section carries past what is mapped
 
 ### What the drills found

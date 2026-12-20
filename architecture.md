@@ -284,7 +284,8 @@ counts on them:
   `virtual_size_mismatch`, `known_packer_section`, `no_imports`,
   `entry_point_in_writable_section`, `nonstandard_section_name`,
   `few_imports`, `implausible_timestamp`, `large_overlay`,
-  `unmapped_section_data`, `tls_callbacks_present`, `overlay_present`,
+  `unmapped_section_data`, `data_after_signature`, `tls_callbacks_present`,
+  `overlay_present`,
   `signature_present`
 - elf: `writable_executable_segment`, `section_entropy_high`,
   `no_section_headers`, `entry_point_outside_segments`,

@@ -55,6 +55,7 @@ from .archives import Budget, budget_from
 from .models import Report
 from .filetype import signature_reach
 from . import pyinstaller, resources
+from .pe import signature_extent
 from .config import DEFAULT_CONFIG, config_int, config_str, validate_config
 
 log = logging.getLogger(__name__)
@@ -168,6 +169,15 @@ def analyse(
             signature = ctx.get("certificate_range")
             if pyinstaller.locate(fh, size, signature[0] if signature else None):
                 ctx["container"] = "pyinstaller"
+        # The entropy pass skips a signed program's signature, and only that:
+        # what the certificate table carries after the signature's own end
+        # is scored like any other byte (v0.7.31). Read through this handle
+        # for the same reason as the PyInstaller check above.
+        if ctx.get("family") == "pe" and ctx.get("certificate_range"):
+            start, length = ctx["certificate_range"]
+            extent = signature_extent(resources.handle_reader(fh), start, length)
+            if extent is not None:
+                ctx["signature_range"] = (start, extent)
         # Archives a program keeps in its resources: opened in phase 3 too.
         if ctx.get("family") == "pe" and size:
             found = resources.locate(resources.handle_reader(fh), size)
