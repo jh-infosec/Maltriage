@@ -1,5 +1,50 @@
 # Changelog
 
+## Version 0.7.30 - data a section carries past what is mapped
+
+### What the drills found
+
+Nothing left in the hot sections that still hold Program Files programs
+decodes: no LZMA, zlib or deflate at the start of any unexplained resource
+or hot run, or after a custom header of up to 256 bytes, and no format
+header. What is left there is data of no format this tool can read.
+
+All 4 programs held in Downloads by `section_entropy_high` alone are signed
+and have a resource section that is almost all bytes on disk past the
+section's virtual size: 1 to 16 MiB at 0.99 of random, with no header,
+which the loader never maps and the program must read from its own file.
+
+Building that shape showed a gap. A payload placed past the virtual size of
+a large ordinary section was held only `low`: the entropy pass counted it as
+inside a standard section, where compilers keep constants. The same payload
+appended as an overlay is `medium`. Hiding it inside a section was the
+better place.
+
+### The change
+
+A section's range for the entropy pass now ends where the loader stops
+mapping it: its virtual size rounded up to a page (the file's own
+SectionAlignment is not used, because the sample sets it), or its raw size
+when the virtual size is zero. A hot window past that is outside the
+program's standard sections, as an overlay's is.
+
+Each section now reports `unmapped_bytes` and, when there are 256 or more,
+`unmapped_entropy_ratio` over their first MiB. A new finding,
+`unmapped_section_data`, names sections carrying at least
+`pe_unmapped_section_bytes` (4096) such bytes: `low` when they are at the
+section threshold, `info` otherwise. All-zero padding is not named. The
+fixture's fourth section element may now be smaller than the body.
+
+### Tests
+
+Eight new: the mapping rule; a section's span ends where mapping does; a
+payload past a cool section's virtual size is held medium and named low; the
+same payload mapped stays low; a stub with most of the file past its virtual
+size is held; padding is not named; quiet data is information; a huge
+SectionAlignment does not stretch what is mapped. Mutants: the span ending
+at the raw size, no page rounding, naming zero padding, and naming quiet
+data low each fail a test.
+
 ## Version 0.7.29 - nothing left behind for a scanner to find
 
 ### What happened

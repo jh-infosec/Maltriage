@@ -12435,6 +12435,84 @@ def test_a_claimed_range_past_the_end_is_clipped_to_the_file():
         (n, min(s, 0x1000), min(e, 0x1000)) for n, s, e in spans if min(e, 0x1000) > min(s, 0x1000)]
 
 
+# v0.7.30: data on disk past a section's virtual size, which no loader maps.
+
+from maltriage.pe import mapped_length
+
+
+def _hidden_pe(tail, loaded=False, stub=False):
+    """A quiet program whose `.text` carries `tail` after its code, past its
+    virtual size unless `loaded`. With `stub`, the code is small and the
+    tail is most of the file."""
+    code = b"\x90" * 0x400 + _quiet(0x2000 if stub else 256 * 1024)
+    body = code + tail
+    entry = (".text", SECTION_CODE, body) if loaded else (".text", SECTION_CODE, body, len(code))
+    return build_pe(sections=[entry, (".rdata", SECTION_RDATA, _quiet(0x2000))])
+
+
+def test_the_loader_maps_no_more_than_the_virtual_size_rounded_to_a_page():
+    assert mapped_length(0x10000, 0) == 0x10000
+    assert mapped_length(0x10000, 0x2001) == 0x3000
+    assert mapped_length(0x10000, 0x3000) == 0x3000
+    assert mapped_length(0x1000, 0x5000) == 0x1000
+
+
+def test_a_sections_span_ends_where_the_loader_stops_mapping():
+    pe = _hidden_pe(random.Random(1).randbytes(96 * 1024))
+    spans = dict((n, (a, b)) for n, a, b in section_spans(pe[:4096], len(pe)))
+    start, end = spans[".text"]
+    code = 0x400 + 256 * 1024
+    assert end - start == (code + 4095) // 4096 * 4096 < code + 96 * 1024
+
+
+def test_a_payload_past_a_cool_sections_virtual_size_is_held(write):
+    """Hidden in a large ordinary section, past what is mapped: until v0.7.30
+    its hot windows counted as inside a standard section, constants a
+    compiler put there, and were held only low."""
+    report = analyse(write("a.exe", _hidden_pe(random.Random(2).randbytes(96 * 1024))))
+    assert _pe_hotspot(report)["severity"] == "medium"
+    assert report.data["entropy"]["hot_outside_standard_sections"] > 0
+    hidden = next(f for f in report.findings if f["key"] == "unmapped_section_data")
+    assert hidden["severity"] == "low" and ".text" in hidden["detail"]
+
+
+def test_the_same_payload_mapped_is_still_judged_as_constants(write):
+    report = analyse(write("a.exe", _hidden_pe(random.Random(2).randbytes(96 * 1024),
+                                               loaded=True)))
+    assert _pe_hotspot(report)["severity"] == "low"
+    assert not any(f["key"] == "unmapped_section_data" for f in report.findings)
+
+
+def test_a_stub_with_most_of_the_file_past_its_virtual_size_is_held(write):
+    report = analyse(write("a.exe", _hidden_pe(random.Random(3).randbytes(512 * 1024),
+                                               stub=True)))
+    held = {f["key"] for f in report.findings if f["severity"] == "medium"}
+    assert held & {"section_entropy_high", "entropy_hotspot"}
+
+
+def test_padding_past_the_virtual_size_is_not_named(write):
+    report = analyse(write("a.exe", _hidden_pe(bytes(64 * 1024))))
+    assert not any(f["key"] == "unmapped_section_data" for f in report.findings)
+    text = next(s for s in report.data["pe"]["sections"] if s["name"] == ".text")
+    assert text["unmapped_bytes"] >= 60 * 1024
+
+
+def test_quiet_data_past_the_virtual_size_is_named_as_information(write):
+    report = analyse(write("a.exe", _hidden_pe(_quiet(64 * 1024))))
+    hidden = next(f for f in report.findings if f["key"] == "unmapped_section_data")
+    assert hidden["severity"] == "info"
+
+
+def test_a_large_section_alignment_does_not_stretch_what_is_mapped(write):
+    """SectionAlignment is the sample's to set; the page is the rounding."""
+    pe = bytearray(_hidden_pe(random.Random(4).randbytes(96 * 1024)))
+    pe_at = struct.unpack_from("<I", pe, 0x3C)[0]
+    struct.pack_into("<I", pe, pe_at + 24 + 32, 0x10000000)
+    report = analyse(write("a.exe", bytes(pe)))
+    assert any(f["key"] == "unmapped_section_data" and f["severity"] == "low"
+               for f in report.findings)
+
+
 @pytest.mark.parametrize("where", ["rdata", "data"])
 def test_a_hot_block_inside_the_standard_sections_is_low(write, where):
     """The shape of 188 of the 283 Program Files programs this finding held

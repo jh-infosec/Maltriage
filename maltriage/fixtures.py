@@ -263,11 +263,12 @@ def build_pe(sections=None, imports=None, overlay=b"", machine=MACHINE_I386,
         PE_HEADER_OFFSET + 4 + 20 + 224 + count * 40, FILE_ALIGNMENT)
 
     # A section entry is (name, characteristics, body) or, when the section
-    # should claim more memory than the file provides for it,
+    # should claim more or less memory than the file provides for it,
     # (name, characteristics, body, virtual_size). That fourth element is how
     # the unpacker shape - a large VirtualSize over a small SizeOfRawData -
-    # is built, and it is the only way to build it: everywhere else the two
-    # are derived from the body and therefore agree by construction.
+    # is built, and, smaller than the body, data on disk that the loader
+    # never maps (v0.7.30). Everywhere else the two are derived from the
+    # body and therefore agree by construction.
     placed = [{"name": entry[0], "chars": entry[1], "body": entry[2],
                "virtual_size": entry[3] if len(entry) > 3 else None}
               for entry in sections]
@@ -279,7 +280,7 @@ def build_pe(sections=None, imports=None, overlay=b"", machine=MACHINE_I386,
             entry["rva"] = rva
             entry["raw_pointer"] = raw_pointer
             raw = max(len(entry["body"]), 1)
-            virtual = max(entry["virtual_size"] or 0, raw)
+            virtual = entry["virtual_size"] or raw
             rva = _align(rva + virtual, SECTION_ALIGNMENT)
             raw_pointer += _align(raw, FILE_ALIGNMENT)
         return rva, raw_pointer
@@ -386,7 +387,7 @@ def build_pe(sections=None, imports=None, overlay=b"", machine=MACHINE_I386,
         struct.pack_into(
             "<8sIIIIIIHHI", out, offset,
             entry_["name"].encode()[:8],
-            max(entry_["virtual_size"] or 0, len(body), 1), entry_["rva"],
+            entry_["virtual_size"] or max(len(body), 1), entry_["rva"],
             _align(max(len(body), 1), FILE_ALIGNMENT), entry_["raw_pointer"],
             0, 0, 0, 0, entry_["chars"])
         offset += 40
