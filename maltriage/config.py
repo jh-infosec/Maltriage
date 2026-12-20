@@ -208,6 +208,10 @@ DEFAULT_CONFIG = {
 
     "pe_few_imports": 6,
     "pe_large_overlay_bytes": 1048576,
+    # Bytes of a section on disk past what the loader maps (its virtual size,
+    # rounded up to a page), from which a section is named for carrying them.
+    # Fewer is the padding a linker leaves to reach the file alignment.
+    "pe_unmapped_section_bytes": 4096,
 
     # 1993-01-01. Earlier than any genuine PE compile timestamp, so anything
     # below it was stripped or forged rather than merely old.
@@ -723,6 +727,7 @@ def validate_config(config):
     check_int("pe_virtual_size_percent", minimum=100)
     check_int("pe_few_imports")
     check_int("pe_large_overlay_bytes")
+    check_int("pe_unmapped_section_bytes")
     check_int("pe_min_timestamp")
     check_ratio("pe_section_entropy_ratio")
 

@@ -133,8 +133,27 @@ def certificate_range(header: bytes, size: int) -> tuple[int, int] | None:
 
 
 
+#: The granularity the loader maps a section's file bytes in.
+_PAGE = 4096
+
+
+def mapped_length(raw_size: int, virtual_size: int) -> int:
+    """How many of a section's raw bytes the loader maps: no more than its
+    virtual size, rounded up to a page, or all of them when the virtual
+    size is zero, because the loader then takes the raw size.
+
+    The page, not the file's own SectionAlignment, is the rounding: the
+    alignment is a header field the sample sets, and a large one would
+    stretch "mapped" over whatever the sample hid past its virtual size.
+    """
+    if not virtual_size:
+        return raw_size
+    return min(raw_size, (virtual_size + _PAGE - 1) // _PAGE * _PAGE)
+
+
 def section_spans(header: bytes, size: int) -> list[tuple[str, int, int]] | None:
-    """Each section's name and raw data range, from the header alone.
+    """Each section's name and the range of its raw data the loader maps,
+    from the header alone.
 
     For the entropy pass, which runs in the stream phase and cannot ask
     pefile: whether a hot window lies in the program's own sections, and in
@@ -146,6 +165,10 @@ def section_spans(header: bytes, size: int) -> list[tuple[str, int, int]] | None
     The table is the sample's, and nothing here trusts it for more than it
     states: a section that claims the overlay as its raw data has made the
     overlay part of the mapped image, which is what the loader would do too.
+    Bytes past a section's virtual size are on disk but never mapped, so
+    they are not in its range (v0.7.30): like an overlay, they are read by
+    a program from its own file, and a hot window there is not a compiler's
+    constants.
     """
     try:
         if header[:2] != b"MZ":
@@ -162,9 +185,11 @@ def section_spans(header: bytes, size: int) -> list[tuple[str, int, int]] | None
             if len(record) < 40:
                 return None
             name = record[:8].split(b"\x00", 1)[0].decode("latin-1").lower()
+            virtual_size = int.from_bytes(record[8:12], "little")
             raw_size = int.from_bytes(record[16:20], "little")
             raw_pointer = int.from_bytes(record[20:24], "little")
-            start, end = min(raw_pointer, size), min(raw_pointer + raw_size, size)
+            start = min(raw_pointer, size)
+            end = min(raw_pointer + mapped_length(raw_size, virtual_size), size)
             if end > start:
                 out.append((name, start, end))
         return out
@@ -460,6 +485,15 @@ class PEExtractor(RandomAccessExtractor):
                     pe.__data__, section.PointerToRawData, length, grant)
                 if not scored:
                     skipped = "unreadable"
+            # On disk past what the loader maps (v0.7.30): read only by a
+            # program opening its own file, like an overlay. Scored over its
+            # first MiB, which says whether it is padding, data or random.
+            mapped = mapped_length(length, section.Misc_VirtualSize)
+            unmapped = length - mapped
+            unmapped_ratio = None
+            if unmapped >= floor:
+                _, unmapped_ratio, _, _ = region_entropy(
+                    pe.__data__, section.PointerToRawData + mapped, unmapped, 1 << 20)
             out.append({
                 "name": name,
                 "virtual_address": section.VirtualAddress,
@@ -482,6 +516,8 @@ class PEExtractor(RandomAccessExtractor):
                 # facts, and a null with no reason attached is the shape of a
                 # report that looks clean because nobody looked.
                 "entropy_skipped": skipped,
+                "unmapped_bytes": unmapped,
+                "unmapped_entropy_ratio": unmapped_ratio,
             })
         return out
 
@@ -942,6 +978,30 @@ class PEExtractor(RandomAccessExtractor):
                 f"compile timestamp {timestamp} ({data.get('timestamp_iso')}) is "
                 "zero, older than the format, or in the future, so it has been "
                 "stripped or forged", "low"))
+
+        # Data inside a section that the loader never maps (v0.7.30). A
+        # program reads it from its own file, as an installer reads its
+        # overlay, and it is a place to keep a payload that the section's
+        # mapped contents say nothing about. Zero padding is not named.
+        least = config_int(config, "pe_unmapped_section_bytes", 4096)
+        threshold = config_ratio(config, "pe_section_entropy_ratio", 0.94)
+        hidden = [s for s in data.get("sections") or []
+                  if (s.get("unmapped_bytes") or 0) >= least
+                  and s.get("unmapped_entropy_ratio")]
+        if hidden:
+            hot = any(s["unmapped_entropy_ratio"] >= threshold for s in hidden)
+            out.append(mk_finding(self.name, "unmapped_section_data",
+                ", ".join(f"{s['name']} carries {s['unmapped_bytes']} bytes past its "
+                          f"virtual size, at {s['unmapped_entropy_ratio']} of random"
+                          for s in hidden) +
+                "; the loader never maps them, so the program reads them from its "
+                "own file, as it would an overlay",
+                "low" if hot else "info",
+                evidence=[{"name": f"{s['name']}.unmapped_bytes", "value": s["unmapped_bytes"]}
+                          for s in hidden] +
+                         [{"name": f"{s['name']}.unmapped_entropy_ratio",
+                           "value": s["unmapped_entropy_ratio"]} for s in hidden],
+                discriminator=", ".join(s["name"] for s in hidden)))
 
         overlay = data.get("overlay")
         if overlay:
