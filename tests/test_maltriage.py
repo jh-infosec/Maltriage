@@ -93,6 +93,7 @@ from maltriage.config import (
     validate_config,
 )
 from maltriage.fixtures import (
+    build_signature,
     EM_AARCH64,
     ET_DYN,
     PE_HEADER_OFFSET,
@@ -6059,12 +6060,97 @@ def test_code_without_an_entry_point_is_not_resource_only(write):
 def _quiet_signed_pe(blob=None, body=None):
     """A PE whose own bytes are dull and whose signature is not."""
     return build_pe(sections=[(".text", SECTION_CODE, body or bytes(0x2000))],
-                    certificate=blob if blob is not None else os.urandom(0x1800))
+                    certificate=blob if blob is not None else build_signature(os.urandom(0x1800)))
+
+
+# v0.7.31: what a certificate table carries after the signature.
+
+from maltriage.pe import signature_extent
+
+
+def _extent(blob):
+    return signature_extent(resources_module.bytes_reader(blob), 0, len(blob))
+
+
+def test_the_signature_is_as_long_as_its_der_says():
+    for size in (0x10, 0x90, 0x1234, 0x12345):
+        blob = build_signature(bytes(size), after=b"tag" * 10)
+        width = 0 if size < 0x80 else (size.bit_length() + 7) // 8
+        assert _extent(blob) == 8 + 2 + width + size
+
+
+def test_a_signature_that_cannot_be_read_has_no_extent():
+    good = build_signature(bytes(0x200))
+    assert _extent(good[:11]) is None                               # too short
+    assert _extent(good[:8] + b"\x31" + good[9:]) is None            # not a SEQUENCE
+    assert _extent(good[:9] + b"\x80" + good[10:]) is None           # indefinite length
+    assert _extent(good[:9] + b"\x85" + good[10:]) is None           # length of 5 bytes
+    longer = bytearray(good)
+    struct.pack_into(">H", longer, 10, 0x2000)                       # DER past the entry
+    assert _extent(bytes(longer)) is None
+    assert _extent(struct.pack("<I", 0x10000) + good[4:]) is None    # entry past the table
+
+
+def _signed(after=b"", content=None, code=0x8000):
+    return build_pe(sections=[(".text", SECTION_CODE, _quiet(code))],
+                    certificate=build_signature(content or os.urandom(0x1800), after=after))
+
+
+def _after(report):
+    return next((f for f in report.findings if f["key"] == "data_after_signature"), None)
+
+
+@needs_pefile
+def test_a_plain_signature_carries_nothing_after_it(write):
+    report = analyse(write("a.exe", _signed()))
+    assert _after(report) is None
+    assert report.data["pe"]["certificate"]["after_signature_bytes"] <= 7
+    assert report.data["entropy"]["excluded"]["size"] == 8 + 4 + 0x1800
+
+
+@needs_pefile
+def test_a_payload_stuffed_after_the_signature_is_scored_and_held(write):
+    """Until v0.7.31 the entropy pass skipped the whole certificate table,
+    so 128 KiB of random bytes after a real signature raised nothing."""
+    report = analyse(write("a.exe", _signed(after=random.Random(5).randbytes(128 * 1024),
+                                            code=1 << 20)))
+    assert _after(report)["severity"] == "medium"
+    assert report.data["pe"]["certificate"]["after_signature_entropy_ratio"] > 0.99
+    assert _pe_hotspot(report)["severity"] == "medium"
+
+
+@pytest.mark.parametrize("encoding", ["xor", "base64"])
+def test_a_quiet_payload_after_the_signature_is_held_by_its_size(write, encoding):
+    plain = _quiet(96 * 1024)
+    payload = bytes(b ^ 0x5A for b in plain) if encoding == "xor" else base64.b64encode(plain)
+    assert _after(analyse(write("a.exe", _signed(after=payload))))["severity"] == "medium"
+
+
+@needs_pefile
+def test_a_download_tag_after_the_signature_is_low(write):
+    report = analyse(write("a.exe", _signed(after=b"Gact2.0Omaha" + b"&appguid=x" * 40)))
+    assert _after(report)["severity"] == "low"
+
+
+@needs_pefile
+def test_zero_padding_after_the_signature_is_not_named(write):
+    assert _after(analyse(write("a.exe", _signed(after=bytes(512))))) is None
+
+
+@needs_pefile
+def test_a_table_whose_signature_cannot_be_read_is_scored_whole(write):
+    """Malformed, it excludes nothing, so making the DER unreadable does not
+    buy a payload the old whole-table exclusion."""
+    report = analyse(write("a.exe", build_pe(
+        sections=[(".text", SECTION_CODE, _quiet(0x8000))],
+        certificate=struct.pack("<IHH", 8 + 0x8000, 0x200, 2) + os.urandom(0x8000))))
+    assert report.data["entropy"]["excluded"] is None
+    assert _pe_hotspot(report)["severity"] == "medium"
 
 
 @needs_pefile
 def test_the_certificate_range_is_found_from_the_header_alone(write):
-    blob = os.urandom(0x1800)
+    blob = build_signature(os.urandom(0x1800))
     body = _quiet_signed_pe(blob=blob)
     found = extractors_module.certificate_range(body, len(body))
     assert found is not None
@@ -6136,8 +6222,8 @@ def test_a_signature_is_not_scored_as_a_hotspot(write):
     entropy = report.data["entropy"]
 
     assert entropy["excluded"]["reason"] == "authenticode_certificate"
-    assert entropy["excluded"]["size"] == 0x1800
-    assert entropy["bytes_scanned"] == report.size_bytes - 0x1800
+    assert entropy["excluded"]["size"] == 8 + 4 + 0x1800   # header, DER header, DER
+    assert entropy["bytes_scanned"] == report.size_bytes - (8 + 4 + 0x1800)
     assert entropy["high_entropy_windows"] == 0
     assert "entropy_hotspot" not in {f["key"] for f in report.findings}
 
@@ -6194,7 +6280,7 @@ def test_the_rendered_report_says_the_signature_was_skipped(write):
     report = analyse(write("signed.exe", _quiet_signed_pe()))
     line = next(l for l in cli.render_human(report).splitlines()
                 if l.strip().startswith("entropy"))
-    assert "skipping a 6,144B signature" in line
+    assert "skipping a 6,156B signature" in line
 
 
 def test_the_rendered_report_is_silent_when_nothing_was_skipped(write):
@@ -11617,7 +11703,7 @@ def test_regions_line_up_with_the_file_across_a_cut_out_span():
     length. Until v0.7.14 the regions were dropped instead, which made them
     unusable on every signed program; now each window is mapped back."""
     extractor = EntropyExtractor()
-    extractor.begin(Path("x"), {"size": 100000, "certificate_range": (1000, 500),
+    extractor.begin(Path("x"), {"size": 100000, "signature_range": (1000, 500),
                                 "format_regions": [(0, 50000)]}, DEFAULT_CONFIG)
     assert extractor._regions == [(0, 50000)]
     assert extractor._in_file(0, 800) == [(0, 800)]
@@ -12537,7 +12623,7 @@ def test_a_long_coff_section_name_is_not_a_standard_one(write):
 def test_the_signature_does_not_move_a_block_into_a_section(write):
     """A signed program is read the same way: the signature is cut out of
     the scan and the windows still line up with the section table."""
-    certificate = random.Random(3).randbytes(4096)
+    certificate = build_signature(random.Random(3).randbytes(4096))
     signed = analyse(write("a.exe", _blob_pe("overlay", certificate)))
     assert signed.data["entropy"]["excluded"] is not None
     assert _pe_hotspot(signed)["severity"] == "medium"

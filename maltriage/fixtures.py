@@ -182,7 +182,23 @@ def build_certificate(common_names=("Example Signing Ltd",), revision=0x0200,
     for name in common_names:
         raw = name.encode("ascii")
         body += CN_OID + bytes([0x13, len(raw)]) + raw
-    blob = struct.pack("<IHH", 8 + len(body), revision, cert_type) + bytes(body)
+    return build_signature(bytes(body), revision=revision, cert_type=cert_type)
+
+
+def build_signature(content: bytes, after: bytes = b"", revision=0x0200, cert_type=2):
+    """A WIN_CERTIFICATE entry whose certificate is one DER SEQUENCE around
+    `content`, as a PKCS#7 signature is, followed inside the same entry by
+    `after`: nothing for a plain signature, a tag or a payload for one with
+    bytes stuffed past its end (v0.7.31). The entry's length covers both and
+    is padded to 8 bytes, as entries are."""
+    n = len(content)
+    if n < 0x80:
+        der = bytes([0x30, n]) + content
+    else:
+        width = (n.bit_length() + 7) // 8
+        der = bytes([0x30, 0x80 | width]) + n.to_bytes(width, "big") + content
+    body = der + after
+    blob = struct.pack("<IHH", 8 + len(body), revision, cert_type) + body
     return blob + bytes(-len(blob) % 8)  # entries are 8-byte aligned
 
 

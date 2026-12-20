@@ -133,6 +133,49 @@ def certificate_range(header: bytes, size: int) -> tuple[int, int] | None:
 
 
 
+def signature_extent(read, offset: int, length: int) -> int | None:
+    """How many bytes at the start of a certificate table are the signature:
+    the first WIN_CERTIFICATE entry's 8-byte header and the DER-encoded
+    PKCS#7 it carries, as long as the DER's own length says (v0.7.31).
+
+    The table's length is a header field, and the signature inside it has a
+    length of its own. Bytes between the two are inside the table and so,
+    until v0.7.31, were never scored: a payload stuffed after a real
+    signature was invisible to the entropy pass. Windows' strict signature
+    check (EnableCertPaddingCheck) rejects a file with such bytes; by
+    default it does not.
+
+    `None` when the entry or its DER cannot be read: an indefinite length, a
+    header that is not a SEQUENCE, or a length past the entry. The caller
+    then excludes nothing, so a malformed signature is scored rather than
+    skipped.
+    """
+    if length < 12:
+        return None
+    head = read(offset, 14)
+    if len(head) < 12:
+        return None
+    entry_length = struct.unpack_from("<I", head, 0)[0]
+    if entry_length < 10 or entry_length > length or head[8] != 0x30:
+        return None
+    first = head[9]
+    if first < 0x80:
+        header, content = 2, first
+    elif 0x81 <= first <= 0x84:
+        count = first & 0x7F
+        if len(head) < 10 + count:
+            head = read(offset, 10 + count)
+            if len(head) < 10 + count:
+                return None
+        header, content = 2 + count, int.from_bytes(head[10:10 + count], "big")
+    else:
+        return None
+    extent = 8 + header + content
+    if extent > entry_length:
+        return None
+    return extent
+
+
 #: The granularity the loader maps a section's file bytes in.
 _PAGE = 4096
 
@@ -714,10 +757,24 @@ class PEExtractor(RandomAccessExtractor):
         scanned = min(length, size - offset,
                       config_int(config, "pe_max_certificate_bytes", 1048576))
         blob = bytes(pe.__data__[offset: offset + scanned])
+        # What the table carries after the signature itself (v0.7.31):
+        # alignment padding, a download tag, or something stuffed there.
+        table = min(length, size - offset)
+        extent = signature_extent(resources.bytes_reader(pe.__data__), offset, table)
+        after = table - extent if extent is not None else None
+        after_ratio = None
+        if after and after >= config_int(config, "entropy_min_window_bytes", 256):
+            _, after_ratio, _, _ = region_entropy(pe.__data__, offset + extent, after, 1 << 20)
+        after_zero = bool(after) and not any(
+            bytes(pe.__data__[offset + extent: offset + extent + min(after, 1 << 20)]))
         return {
             "present": True,
             "offset": offset,
             "size": entry.Size,
+            "signature_bytes": extent,
+            "after_signature_bytes": after,
+            "after_signature_zero": after_zero,
+            "after_signature_entropy_ratio": after_ratio,
             "scanned_bytes": len(blob),
             # A name past the ceiling is a name this scan did not look for,
             # and a report that says so is the difference between "no other
@@ -1024,6 +1081,24 @@ class PEExtractor(RandomAccessExtractor):
                 "point and therefore before a debugger breaking on it", "low"))
 
         certificate = data.get("certificate")
+        after = (certificate or {}).get("after_signature_bytes") or 0
+        if after > 7 and not certificate.get("after_signature_zero"):
+            # Bytes inside the certificate table past the signature's own
+            # end (v0.7.31). Some installers write a download tag here, a few
+            # hundred bytes; anything larger is a payload kept where a
+            # signature check, by default, does not look.
+            large = config_int(config, "pe_after_signature_bytes", 16384)
+            ratio_text = (f", at {certificate['after_signature_entropy_ratio']} of random"
+                          if certificate.get("after_signature_entropy_ratio") is not None
+                          else "")
+            out.append(mk_finding(self.name, "data_after_signature",
+                f"{after} bytes in the certificate table after the signature "
+                f"ends{ratio_text}; Windows checks the signature without them unless "
+                "its strict padding check is on, so they can change without "
+                "breaking it", "medium" if after >= large else "low",
+                evidence=[{"name": "after_signature_bytes", "value": after},
+                          {"name": "signature_bytes",
+                           "value": certificate.get("signature_bytes")}]))
         if certificate and certificate.get("present"):
             names = certificate.get("common_names") or []
             detail = "an embedded certificate table is present"

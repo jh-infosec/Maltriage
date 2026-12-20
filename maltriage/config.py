@@ -212,6 +212,10 @@ DEFAULT_CONFIG = {
     # rounded up to a page), from which a section is named for carrying them.
     # Fewer is the padding a linker leaves to reach the file alignment.
     "pe_unmapped_section_bytes": 4096,
+    # Bytes in the certificate table after the signature's own end, from
+    # which `data_after_signature` is medium. A download tag some installers
+    # write there is a few hundred bytes; below this it is low.
+    "pe_after_signature_bytes": 16384,
 
     # 1993-01-01. Earlier than any genuine PE compile timestamp, so anything
     # below it was stripped or forged rather than merely old.
@@ -728,6 +732,7 @@ def validate_config(config):
     check_int("pe_few_imports")
     check_int("pe_large_overlay_bytes")
     check_int("pe_unmapped_section_bytes")
+    check_int("pe_after_signature_bytes")
     check_int("pe_min_timestamp")
     check_ratio("pe_section_entropy_ratio")
 
