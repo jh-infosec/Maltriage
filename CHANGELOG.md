@@ -1,5 +1,49 @@
 # Changelog
 
+## Version 0.7.32 - a program hidden inside a program
+
+### What was missed
+
+Of the 64 loader-shaped test programs, 16 carry a Windows DLL XOR-ed with one
+byte. The 2 in the certificate table are held since v0.7.31; the other 14
+raised nothing at all, because XOR with a short key leaves data no hotter
+than the code it came from.
+
+### The change
+
+A new stream extractor, `embedded`, looks for a whole program inside a
+program. Two bytes encoded with the same key byte keep their difference
+whatever the key is, so the sentence linkers put in every DOS stub is
+searched for by the differences of its bytes sixteen apart, once, for every
+repeating key of 1, 2, 4, 8 or 16 bytes. Finding it gives the key, and the
+hit counts only when the bytes before it decode to a DOS header that points
+at a PE header that makes sense. An encoder that leaves zeros and its own key
+byte alone is followed too.
+
+- `encoded_program`, `medium`: a program under such a key.
+- `embedded_program`, `low`: a program stored as it is, which installers do.
+
+It adds about 3 ms a MiB, in the pipeline's one read, and is limited to
+programs (`embedded_program_families`). Base64 is left to the
+`base64_encoded_pe_header` YARA rule, which already holds a program in base64
+wherever it is kept. Not found: a program whose DOS stub was removed, keys of
+other lengths, and encodings other than XOR. The key is never reported, only
+its length.
+
+### Also
+
+The entropy pass skips a signature up to its 8-byte boundary. v0.7.31 scored
+the up to 7 bytes of padding, which belong to no section, and so moved one
+Program Files program's last hot window out of the section it is in and held
+it.
+
+### Tests
+
+26 new cases: every one-byte key; each key length; both linkers' sentences;
+zeros and the key left alone, including when the key is `M` or `Z`; the
+sentence without a program; six headers that make no sense; programs across a
+block boundary; a flood of sentences; the padding.
+
 ## Version 0.7.31 - what a certificate table carries after the signature
 
 ### What the test programs found

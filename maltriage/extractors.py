@@ -71,6 +71,7 @@ from .entropy import (
     expected_random_entropy,
     shannon,
 )
+from .embedded import EmbeddedProgramExtractor
 from .entropy_scan import EntropyExtractor, entropy_window_size
 from .filetype import FileTypeExtractor
 from .hashes import HAVE_SSDEEP, FuzzyHashExtractor, HashExtractor
@@ -116,7 +117,7 @@ __all__ = [
     "ParserUnavailable", "CONTROL_CHARACTERS", "region_entropy", "safe_text",
     "BYTE_VALUES", "HAVE_NUMPY", "byte_counts", "entropy_from_counts",
     "expected_random_entropy", "shannon",
-    "EntropyExtractor", "entropy_window_size",
+    "EntropyExtractor", "entropy_window_size", "EmbeddedProgramExtractor",
     "FileTypeExtractor",
     "HashExtractor", "FuzzyHashExtractor", "HAVE_SSDEEP",
     "StringsExtractor", "PRINTABLE", "ASCII_RUN", "WIDE_RUN", "IOC_PATTERNS",
@@ -139,7 +140,7 @@ def default_extractors() -> list[Extractor]:
     """Order matters for the header phase: file type runs first so the stream
     phase can gate on the family it publishes."""
     return [FileTypeExtractor(), HashExtractor(), EntropyExtractor(),
-            StringsExtractor(),
+            EmbeddedProgramExtractor(), StringsExtractor(),
             PEExtractor(), ElfExtractor(), ArchiveExtractor(), OleExtractor(),
             ScriptExtractor(),
             LnkExtractor(),
