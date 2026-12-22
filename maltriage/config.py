@@ -114,6 +114,12 @@ DEFAULT_CONFIG = {
     # Office document stores its XML and deflates the rest), so a hot window
     # at the container was a member's, said again at `medium`.
     "member_analysed_families": ["tar", "iso", "fat", "onenote", "chm", "zip", "gzip", "cab"],
+    # Files searched for a whole program inside them, as it is or XOR-ed
+    # (v0.7.32). Programs only: that is what was measured.
+    "embedded_program_families": ["pe", "elf", "macho"],
+    # Copies of the DOS stub sentence looked at per file, and programs listed.
+    "embedded_max_candidates": 65536,
+    "embedded_max_listed": 64,
     # Extensions whose name promises the file may carry macros. The point of
     # the list is the disagreement: a `.docx` holding a compiled VBA project
     # is a document whose name says it cannot run code and whose content says
@@ -733,6 +739,8 @@ def validate_config(config):
     check_int("pe_large_overlay_bytes")
     check_int("pe_unmapped_section_bytes")
     check_int("pe_after_signature_bytes")
+    check_int("embedded_max_candidates")
+    check_int("embedded_max_listed")
     check_int("pe_min_timestamp")
     check_ratio("pe_section_entropy_ratio")
 
@@ -776,6 +784,7 @@ def validate_config(config):
     for key in ("executable_families", "document_extensions", "signatures",
                 "pe_packer_sections", "pe_standard_sections", "yara_rule_paths",
                 "strings_run_keys", "member_analysed_families",
+                "embedded_program_families",
                 "elf_packer_sections", "elf_standard_sections"):
         if key in config and not isinstance(config[key], list):
             problems.append(f"{key} is not a list, default used")

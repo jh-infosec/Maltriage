@@ -177,7 +177,11 @@ def analyse(
             start, length = ctx["certificate_range"]
             extent = signature_extent(resources.handle_reader(fh), start, length)
             if extent is not None:
-                ctx["signature_range"] = (start, extent)
+                # To its 8-byte boundary, as the table pads it (v0.7.32).
+                # The up to 7 bytes of padding are outside every section, and
+                # scoring them moved the window before the signature out of
+                # the section it is in.
+                ctx["signature_range"] = (start, min((extent + 7) // 8 * 8, length))
         # Archives a program keeps in its resources: opened in phase 3 too.
         if ctx.get("family") == "pe" and size:
             found = resources.locate(resources.handle_reader(fh), size)

@@ -6105,7 +6105,7 @@ def test_a_plain_signature_carries_nothing_after_it(write):
     report = analyse(write("a.exe", _signed()))
     assert _after(report) is None
     assert report.data["pe"]["certificate"]["after_signature_bytes"] <= 7
-    assert report.data["entropy"]["excluded"]["size"] == 8 + 4 + 0x1800
+    assert report.data["entropy"]["excluded"]["size"] == 8 + 4 + 0x1800 + 4   # to 8 bytes
 
 
 @needs_pefile
@@ -6222,8 +6222,8 @@ def test_a_signature_is_not_scored_as_a_hotspot(write):
     entropy = report.data["entropy"]
 
     assert entropy["excluded"]["reason"] == "authenticode_certificate"
-    assert entropy["excluded"]["size"] == 8 + 4 + 0x1800   # header, DER header, DER
-    assert entropy["bytes_scanned"] == report.size_bytes - (8 + 4 + 0x1800)
+    assert entropy["excluded"]["size"] == 8 + 4 + 0x1800 + 4   # header, DER header, DER, padding
+    assert entropy["bytes_scanned"] == report.size_bytes - (8 + 4 + 0x1800 + 4)
     assert entropy["high_entropy_windows"] == 0
     assert "entropy_hotspot" not in {f["key"] for f in report.findings}
 
@@ -6280,7 +6280,7 @@ def test_the_rendered_report_says_the_signature_was_skipped(write):
     report = analyse(write("signed.exe", _quiet_signed_pe()))
     line = next(l for l in cli.render_human(report).splitlines()
                 if l.strip().startswith("entropy"))
-    assert "skipping a 6,156B signature" in line
+    assert "skipping a 6,160B signature" in line
 
 
 def test_the_rendered_report_is_silent_when_nothing_was_skipped(write):
@@ -14584,3 +14584,148 @@ def test_the_resources_reader_agrees_with_the_fixture():
                                    ("C", "bitmap", values[2])])
     found = resources_module.resources_entries(resources_module.bytes_reader(blob), 0, len(blob))
     assert [blob[s:s + n] for s, n in found] == values
+
+
+# v0.7.32: a whole program inside another, and the signature's own padding.
+
+from maltriage import embedded as embedded_module
+from maltriage.embedded import EmbeddedProgramExtractor
+
+_XOR_KEYS = {1: b"\x5a", 2: b"\x5a\x13", 4: b"\x11\x22\x83\x44",
+             8: b"\x01\x92\x03\x74\x05\x66\x07\x18", 16: bytes(range(0x81, 0x91))}
+
+
+def _inner(stub=None):
+    program = build_pe(sections=[(".text", SECTION_CODE, _quiet(0x3000))])
+    if stub:
+        old = b"This program cannot be run in DOS mode"
+        assert old in program
+        program = program.replace(old, stub.ljust(len(old), b"\x00"))
+    return program
+
+
+def _xor(data, key):
+    return bytes(b ^ key[i % len(key)] for i, b in enumerate(data))
+
+
+def _embedded(data, chunk=65536, config=None):
+    extractor = EmbeddedProgramExtractor()
+    config = {**DEFAULT_CONFIG, **(config or {})}
+    extractor.begin(Path("x"), {"family": "pe"}, config)
+    for at in range(0, len(data), chunk):
+        extractor.feed(data[at:at + chunk])
+    found = extractor.finish(Path("x"), {"family": "pe"}, config)
+    return found, {f["key"]: f for f in extractor.findings(found, config)}
+
+
+@pytest.mark.parametrize("length", sorted(_XOR_KEYS))
+def test_a_program_under_a_repeating_key_is_found_with_its_key_length(length):
+    data = _quiet(0x1235) + _xor(_inner(), _XOR_KEYS[length]) + _quiet(0x900)
+    found, findings = _embedded(data)
+    assert [(p["offset"], p["key_bytes"]) for p in found["programs"]] == [(0x1235, length)]
+    assert findings["encoded_program"]["severity"] == "medium"
+    assert "embedded_program" not in findings
+
+
+def test_every_one_byte_key_is_found():
+    inner = _inner()[:0x400]
+    for key in range(1, 256):
+        found, _ = _embedded(b"\x00" * 64 + _xor(inner, bytes([key])))
+        assert found["encoded"] == 1, key
+
+
+def test_a_program_stored_as_it_is_is_low():
+    found, findings = _embedded(_quiet(0x700) + _inner() + _inner())
+    assert found["count"] == 2 and found["encoded"] == 0
+    assert list(findings) == ["embedded_program"]
+    assert findings["embedded_program"]["severity"] == "low"
+
+
+def test_the_other_linkers_sentence_is_known_too():
+    inner = _inner(b"This program must be run under Win32")
+    assert _embedded(_quiet(99) + _xor(inner, b"\xc3"))[0]["encoded"] == 1
+
+
+@pytest.mark.parametrize("key", [0x4D, 0x5A, 0xAA])
+def test_an_encoder_that_leaves_zeros_and_its_key_alone_is_followed(key):
+    """`M` and `Z` are keys too: the header's own letter is then left alone."""
+    hidden = bytes(b if b in (0, key) else b ^ key for b in _inner())
+    found, _ = _embedded(_quiet(500) + hidden)
+    assert [p["keeps_zeros"] for p in found["programs"]] == [True]
+
+
+def test_the_file_is_not_a_program_inside_itself():
+    assert _embedded(_inner())[0]["count"] == 0
+
+
+def test_the_sentence_without_a_program_around_it_is_not_one():
+    """What a linker carries, and what this package's own fixture does."""
+    sentence = b"This program cannot be run in DOS mode.\r\r\n$"
+    for key in (b"\x00", b"\x5a"):
+        assert _embedded(_xor(_quiet(0x800) + sentence + _quiet(0x2000), key))[0]["count"] == 0
+
+
+@pytest.mark.parametrize("field,value", [
+    (0, b"NZ"), (0x3C, b"\xff\xff\x00\x00"), ("pe", b"PX\x00\x00"),
+    ("pe+4", b"\x00\x00"), ("pe+6", b"\x00\x00"), ("pe+24", b"\x00\x00")])
+def test_a_header_that_makes_no_sense_is_not_a_program(field, value):
+    inner = bytearray(_inner())
+    pe_at = struct.unpack_from("<I", inner, 0x3C)[0]
+    at = field if isinstance(field, int) else pe_at + int(field[3:] or 0)
+    inner[at:at + len(value)] = value
+    assert _embedded(_quiet(200) + _xor(bytes(inner), b"\x5a"))[0]["count"] == 0
+
+
+def test_a_program_across_a_block_boundary_is_found_once():
+    inner = _xor(_inner(), _XOR_KEYS[4])
+    block = embedded_module._BLOCK
+    for start in (block - 0x2000, block - 0x800, block - 0x81, block - 0x50, block - 0x41, block - 8, block):
+        found, _ = _embedded(_quiet(start) + inner + _quiet(block))
+        assert [p["offset"] for p in found["programs"]] == [start]
+
+
+@pytest.mark.parametrize("gap,count", [(0xF00, 1), (0x1000, 0)])
+def test_how_far_the_pe_header_may_be_does_not_depend_on_the_blocks(gap, count):
+    inner = bytearray(_inner())
+    pe_at = struct.unpack_from("<I", inner, 0x3C)[0]
+    inner[pe_at:pe_at] = bytes(gap)
+    struct.pack_into("<I", inner, 0x3C, pe_at + gap)
+    hidden, block = _xor(bytes(inner), _XOR_KEYS[2]), embedded_module._BLOCK
+    for start in (300, block - pe_at - gap - 25, block - pe_at - gap - 26, block - 0x100):
+        assert _embedded(_quiet(start) + hidden + _quiet(block))[0]["count"] == count
+
+
+def test_a_flood_of_sentences_is_bounded_and_said():
+    sentence = b"This program cannot be run in DOS mode."
+    found, _ = _embedded(sentence * 500 + _inner(), config={"embedded_max_candidates": 100})
+    assert found["count"] == 0
+    assert "100 copies" in found["parse_errors"][0]
+    assert "parse_errors" not in _embedded(sentence * 50 + _inner())[0]
+
+
+def test_a_program_xored_into_quiet_constants_is_held(write):
+    """The shape that raised nothing at v0.7.31: no hotter than code."""
+    outer = [(".text", SECTION_CODE, _quiet(0x4000))]
+    report = analyse(write("a.exe", build_pe(sections=outer + [
+        (".rdata", SECTION_RDATA, _quiet(0x4000) + _xor(_inner(), b"\x5a"))])))
+    assert _pe_keys(report)["encoded_program"]["severity"] == "medium"
+    clean = analyse(write("b.exe", build_pe(sections=outer)))
+    assert not {"encoded_program", "embedded_program"} & set(_pe_keys(clean))
+
+
+def test_only_programs_are_searched(write):
+    report = analyse(write("notes.bin", b"\x01\x02\x03" + _quiet(300) + _xor(_inner(), b"\x5a")))
+    assert "embedded" not in report.data
+
+
+def test_the_padding_of_a_signature_is_part_of_it(write):
+    """One Program Files program went to medium at v0.7.31: its last hot
+    window is in a section, and up to 7 zero bytes of the certificate table's
+    padding had joined it."""
+    hot = random.Random(11).randbytes(64 * 1024)
+    pe = build_pe(sections=[(".text", SECTION_CODE, _quiet(512 * 1024)),
+                            (".rdata", SECTION_RDATA, hot)],
+                  certificate=build_signature(random.Random(12).randbytes(0x1801)))
+    report = analyse(write("a.exe", pe))
+    assert report.data["entropy"]["excluded"]["size"] % 8 == 0
+    assert _pe_hotspot(report)["severity"] == "low"
