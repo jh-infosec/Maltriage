@@ -194,7 +194,7 @@ plus the names everything imports:
 | `filetype.py` | 99 | format identification from magic bytes |
 | `hashes.py` | 85 | cryptographic hashing and optional fuzzy hashing |
 | `entropy_scan.py` | 188 | the windowed scan; the arithmetic stays in `entropy.py`, which the secret engine shares |
-| `embedded.py` | 202 | a whole program inside another, as it is or XOR-ed with a key of 1, 2, 4, 8 or 16 bytes |
+| `embedded.py` | 249 | a whole program inside another, as it is or XOR-ed with a key of 1, 2, 4, 8 or 16 bytes, and the reader that decodes it |
 | `strings.py` | 804 | ASCII and UTF-16 extraction, IOCs, the run scanner, and long runs read in blocks |
 | `pe.py` | 923 | PE structure, and `certificate_range` for phase 1 |
 | `elf.py` | 703 | ELF structure |

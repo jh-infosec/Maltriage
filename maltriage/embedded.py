@@ -18,6 +18,10 @@ so does this module. A hit counts only when the bytes before it, decoded with
 the same key, are a DOS header that points at a PE header with a machine, a
 section count and an optional header that make sense.
 
+Each program found is opened like a member of an archive (v0.7.33): cut out
+where its own section table says it ends, its key taken off, and analysed as
+a file. What it carries after its sections is lost unless it is signed.
+
 What this does not find: a program whose DOS stub was removed or changed, a
 key of any other length, any encoding but XOR, and, when the encoder leaves
 zeros and its own key byte alone, a key that is one of the sentence's letters. A program in base64 is the
@@ -26,6 +30,7 @@ zeros and its own key byte alone, a key that is one of the sentence's letters. A
 
 from __future__ import annotations
 
+import io
 import struct
 from pathlib import Path
 from typing import Any
@@ -112,8 +117,45 @@ def program_at(data, at: int, stub: bytes) -> dict[str, Any] | None:
         found, keeps_zeros = _header(data, at, sparing, bytes([mark]) * _LAG), True
     if found is None:
         return None
+    turn = (found[0] - at) % _LAG
     return {"offset": found[0], "machine": found[1],
-            "key_bytes": period if any(key) else 0, "keeps_zeros": keeps_zeros}
+            "key_bytes": period if any(key) else 0, "keeps_zeros": keeps_zeros,
+            # Turned to start with the program. For the archive extractor to
+            # decode it with; `finish` takes it out of what is reported.
+            "key": key[turn:] + key[:turn]}
+
+
+class Decoded(io.RawIOBase):
+    """A program inside an open file, as a file of its own that reads as the
+    program does once its key is taken off."""
+
+    def __init__(self, handle, start: int, length: int, key: bytes, keeps_zeros: bool):
+        super().__init__()
+        self._handle, self._start, self._length, self._at = handle, start, length, 0
+        self._key = key if any(key) else b""
+        self._table = (bytes(b if b in (0, key[0]) else b ^ key[0] for b in range(256))
+                       if keeps_zeros else None)
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        size = min(len(buffer), self._length - self._at)
+        if size <= 0:
+            return 0
+        self._handle.seek(self._start + self._at)
+        chunk = self._handle.read(size)
+        if self._table is not None:
+            chunk = chunk.translate(self._table)
+        elif self._key and chunk:
+            turn = self._at % _LAG
+            stream = ((self._key[turn:] + self._key[:turn])
+                      * (len(chunk) // _LAG + 1))[:len(chunk)]
+            chunk = (int.from_bytes(chunk, "little")
+                     ^ int.from_bytes(stream, "little")).to_bytes(len(chunk), "little")
+        buffer[:len(chunk)] = chunk
+        self._at += len(chunk)
+        return len(chunk)
 
 
 class EmbeddedProgramExtractor(StreamExtractor):
@@ -167,6 +209,11 @@ class EmbeddedProgramExtractor(StreamExtractor):
         self._buffer = bytearray()
         found = [self._found[offset] for offset in sorted(self._found)]
         listed = config_int(config, "embedded_max_listed", 64)
+        # Opened in phase 3 as members of this file (v0.7.33).
+        if found:
+            ctx["embedded_programs"] = [dict(p) for p in found[:listed]]
+        for program in found:
+            del program["key"]
         data = {"count": len(found),
                 "encoded": sum(1 for p in found if p["key_bytes"]),
                 "programs": sorted(found, key=lambda p: not p["key_bytes"])[:listed]}
