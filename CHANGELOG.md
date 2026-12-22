@@ -1,5 +1,55 @@
 # Changelog
 
+## Version 0.7.34 - a payload written as text
+
+### What was missed
+
+14 of the 64 loader-shaped test programs carry random bytes as base64 and
+raised no more than `secret_candidate`, `low`. Base64 of encrypted bytes is
+three quarters as random as the bytes, so the entropy pass passes over it.
+
+### What it would cost
+
+Measured before it was built: of 1,955 distinct programs in Program Files, 2
+carry a base64 run that decodes to 4 KiB or more of random-looking data of no
+known format. Of 59 in a Downloads folder, none does. Certificates, pictures,
+text and tables in base64 are common, and are not that.
+
+### The change
+
+A new stream extractor, `encoded`, decodes each base64 run in a program that
+stands for 4 KiB or more (`base64_min_decoded_bytes`), ASCII or UTF-16, line
+breaks allowed, and judges the bytes. As random as a hot window and not a
+picture walked to its end, they are `encoded_data`, `medium`. A program is
+looked at every 1 KiB and read in full only where that lands in text, so most
+of a file costs next to nothing.
+
+Not found: the URL-safe and other alphabets, a payload in pieces shorter than
+the limit, and base64 of data that is not hot. A whole program in base64 is
+still the `base64_encoded_pe_header` YARA rule's.
+
+### Also: a clean carried program no longer holds its host
+
+v0.7.33 opened carried programs, but the entropy pass still counted their
+hot bytes against the program around them. A Windows DLL kept after the last
+section, in a section of its own or past a virtual size held its host for
+the DLL's own signature: 6 of 16 test programs carrying a clean one. A hot
+window that is half or more in a carried program is now that program's, and
+is judged in its own report by where it is there (`hot_in_members`). Only
+when every program found will be opened: with recursion off, at the depth
+limit or without the budget for them, nothing is explained.
+
+### Tests
+
+21 new cases, among them: every way a run is written; the shortest one at
+every place it can lie; pictures, and a payload after one; runs across blocks
+and too long to wait for; a payload beside a carried program; a program that
+will not be opened.
+
+A test given a long value is now named after its size, not the value: two of
+the new ones had names past the 32,767 characters Windows allows in an
+environment variable, where pytest keeps the name, and could not start there.
+
 ## Version 0.7.33 - a carried program is opened
 
 ### Why

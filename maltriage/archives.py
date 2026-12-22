@@ -56,7 +56,6 @@ from .config import config_bool, config_int, config_list
 from .models import mk_finding
 from . import cab, chm, disk, onenote, pyinstaller, rtf, xlm
 from .embedded import Decoded
-from .pe import image_length, is_library
 
 #: Families this extractor will open. RAR and 7z are recognised by the
 #: signature table and deliberately not opened: both need a third-party
@@ -76,9 +75,6 @@ _UNSUPPORTED_REASONS = {
 }
 
 FINDING_KEY = "archive_member"
-#: Read of a program inside another for its headers: a section table of 96
-#: entries after a PE header as far in as `embedded` accepts one.
-_PROGRAM_HEADER = 16384
 
 
 class _Slice(io.RawIOBase):
@@ -920,12 +916,7 @@ class ArchiveExtractor(RandomAccessExtractor):
                     data["truncated"] = True
                     return
 
-                def decoded(length: int) -> Decoded:
-                    return Decoded(handle, start, length, program["key"],
-                                   program["keeps_zeros"])
-                left = size - start
-                header = decoded(min(left, _PROGRAM_HEADER)).read(_PROGRAM_HEADER)
-                length = image_length(header, left)
+                left, length = size - start, program["length"]
                 if length is None:
                     info["unreadable"] += 1
                     data["parse_errors"].append(
@@ -937,12 +928,13 @@ class ArchiveExtractor(RandomAccessExtractor):
                         f"programs: program {number} is cut short by the end of the file")
                     length = left
                 opened.append((start, start + length))
-                kind = "dll" if is_library(header) else "exe"
+                kind = "dll" if program["library"] else "exe"
                 name = f"program {number}.{kind}"
                 data["member_count"] += 1
                 entry = {"name": name, "declared_size": length, "compressed_size": None,
                          "encrypted": False}
-                self._stage(decoded(length), name, entry, staging, budget, data)
+                source = Decoded(handle, start, length, program["key"], program["keeps_zeros"])
+                self._stage(source, name, entry, staging, budget, data)
                 info["opened"] += bool(entry["staged"])
                 if data["truncated"]:
                     return

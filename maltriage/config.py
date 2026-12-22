@@ -120,6 +120,9 @@ DEFAULT_CONFIG = {
     # Copies of the DOS stub sentence looked at per file, and programs listed.
     "embedded_max_candidates": 65536,
     "embedded_max_listed": 64,
+    # Bytes a base64 run has to decode to before it is judged (v0.7.34).
+    # Never less than 4096, the smallest the search is sure to land in.
+    "base64_min_decoded_bytes": 4096,
     # Extensions whose name promises the file may carry macros. The point of
     # the list is the disagreement: a `.docx` holding a compiled VBA project
     # is a document whose name says it cannot run code and whose content says
@@ -741,6 +744,7 @@ def validate_config(config):
     check_int("pe_after_signature_bytes")
     check_int("embedded_max_candidates")
     check_int("embedded_max_listed")
+    check_int("base64_min_decoded_bytes")
     check_int("pe_min_timestamp")
     check_ratio("pe_section_entropy_ratio")
 
