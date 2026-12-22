@@ -1,4 +1,6 @@
-"""Removing what a passed test wrote, even while something holds it open.
+"""Two things every test here needs on Windows: a short name, and a clean temp.
+
+Removing what a passed test wrote, even while something holds it open.
 
 `tmp_path_retention_policy = "failed"` (pyproject.toml) has pytest delete a
 passed test's directory, but it deletes with errors ignored. On Windows a
@@ -13,6 +15,11 @@ three of their files were reported as malware.
 So a passed test's directory is removed here first, retrying a file that is
 held for up to two seconds. A failed test's directory is kept, as the policy
 says, because that is the one somebody would want to open.
+
+A test's name is kept short because pytest puts it in an environment
+variable, which Windows caps at 32,767 characters, and by default a
+parametrized test is named after its values. Two tests given 8 KB and 20 KB
+of data could not start there at all, though both passed on Linux.
 """
 
 import shutil
@@ -24,6 +31,15 @@ import pytest
 #: How long a held file is retried before it is left to pytest.
 _RETRY_SECONDS = 2.0
 _RETRY_STEP = 0.1
+
+#: The longest value a test is named after; a longer one gives its size.
+_LONGEST_NAMED = 64
+
+
+def pytest_make_parametrize_id(config, val, argname):
+    if isinstance(val, (bytes, str)) and len(val) > _LONGEST_NAMED:
+        return f"{argname} of {len(val)}"
+    return None     # pytest's own name for it
 
 
 @pytest.hookimpl(hookwrapper=True)

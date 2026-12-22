@@ -119,6 +119,10 @@ class EntropyExtractor(StreamExtractor):
         self._standard: list[tuple[int, int]] | None = (
             _merged([(start, end - start) for name, start, end in sections
                      if name in standard]) if sections is not None else None)
+        # Where they are, so that `finish` can tell the ones in a program
+        # this one carries (v0.7.34). Bounded: past the limit none is told
+        # apart, and every one counts.
+        self._unusual: list[list[tuple[int, int]]] = []
         self._hot_unusual = 0
         # What the file is, for a hot window in a file nothing identified:
         # its family, and its first bytes, to tell text from binary data.
@@ -150,6 +154,25 @@ class EntropyExtractor(StreamExtractor):
             if self._standard is not None and not all(
                     _inside(piece, self._standard) for piece in pieces):
                 self._hot_unusual += 1
+                if len(self._unusual) <= _MAX_UNUSUAL:
+                    self._unusual.append(pieces)
+
+    def _in_members(self, ctx: dict[str, Any]) -> int:
+        """How many of the hot windows outside the standard sections are, by
+        half or more, in a program carried here and opened on its own.
+
+        Its signature, a picture in it, a packed section: whatever is hot
+        there is judged in its own report, by where it is in that program. By
+        half, because windows are cut without regard to where it starts; a
+        payload beside it that fills a window still has one of its own.
+        """
+        spans = _merged(ctx.get("member_spans") or [])
+        if not spans or len(self._unusual) > _MAX_UNUSUAL:
+            return 0
+        return sum(1 for pieces in self._unusual
+                   if 2 * sum(max(0, min(high, end) - max(low, start))
+                              for low, high in pieces for start, end in spans)
+                   >= sum(high - low for low, high in pieces))
 
     def _in_file(self, start: int, length: int) -> list[tuple[int, int]]:
         """A window's bytes as file ranges, across the cut-out signature.
@@ -205,6 +228,7 @@ class EntropyExtractor(StreamExtractor):
 
         overall = entropy_from_counts(self._totals, self._size)
         window_max = self._window_max
+        in_members = self._in_members(ctx)
 
         return {
             "overall": round(overall, 4),
@@ -239,7 +263,10 @@ class EntropyExtractor(StreamExtractor):
             #: Hot windows not wholly inside a PE's standard sections, or
             #: `None` when this is not a PE whose section table was read.
             "hot_outside_standard_sections": (
-                self._hot_unusual if self._standard is not None else None),
+                self._hot_unusual - in_members if self._standard is not None else None),
+            #: Hot windows in a program carried here, which is opened on its
+            #: own. Not counted in the line above.
+            "hot_in_members": in_members,
             "excluded": (
                 {"reason": "authenticode_certificate",
                  "offset": self._exclude[0],
@@ -282,6 +309,9 @@ class EntropyExtractor(StreamExtractor):
                 + ("inside a container whose members are analysed on their own" if members
                    else f"every one inside {data.get('format_regions_kind') or 'a region'} "
                         "the file declares" if framed
+                   else "every one inside the program's standard sections or a program it "
+                        "carries, which is analysed on its own"
+                   if compiled and unusual == 0 and data.get("hot_in_members")
                    else "every one inside the program's standard sections, where compilers "
                         "put constant data" if compiled and unusual == 0
                    else "in a program, held low by entropy_hotspot_pe_mode" if compiled
@@ -301,6 +331,8 @@ class EntropyExtractor(StreamExtractor):
 
 #: How much of the start of a file is kept to tell text from binary data.
 _HEAD_BYTES = 4096
+#: Hot windows outside the standard sections whose places are kept.
+_MAX_UNUSUAL = 4096
 
 
 def _mostly_inside(window: bytes, pieces: list[tuple[int, int]],

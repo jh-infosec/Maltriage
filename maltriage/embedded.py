@@ -36,8 +36,9 @@ from pathlib import Path
 from typing import Any
 
 from .base import StreamExtractor
-from .config import config_int, config_list
+from .config import config_bool, config_int, config_list
 from .models import mk_finding
+from .pe import image_length, is_library
 
 _LAG = 16
 _STUBS = (b"This program cannot be run in DOS mode",
@@ -60,9 +61,12 @@ _BEFORE = 0x200
 #: How far after the DOS header the PE header may start, and what is read of it.
 _MAX_LFANEW = 0x1000
 _PE_BYTES = 26
-#: Bytes kept from one block to the next. A program not seen whole in this
-#: block has its PE header past the end, so it starts this close to it.
-_KEEP = _MAX_LFANEW + _PE_BYTES
+#: What is read of a program to say how long it is: a section table of 96
+#: entries after the farthest PE header.
+_HEADERS = _MAX_LFANEW + 24 + 240 + 96 * 40
+#: Bytes kept from one block to the next. A program whose headers are not seen
+#: whole in this block has them past its end, so it starts this close to it.
+_KEEP = _HEADERS
 _BLOCK = 1 << 20
 
 _MACHINES = {0x014C: "x86", 0x8664: "x64", 0x01C0: "ARM", 0x01C4: "ARM", 0xAA64: "ARM64"}
@@ -93,9 +97,10 @@ def _header(data, at: int, decode, marks: bytes) -> tuple[int, str] | None:
     return None
 
 
-def program_at(data, at: int, stub: bytes) -> dict[str, Any] | None:
+def program_at(data, at: int, stub: bytes, remaining: int) -> dict[str, Any] | None:
     """The program whose DOS stub sentence is at `at` in `data`, under
-    whatever key turns the bytes there into `stub`."""
+    whatever key turns the bytes there into `stub`. `remaining` is how much of
+    the file there is from the start of `data`."""
     key = bytes(data[at + i] ^ stub[i] for i in range(_LAG))
     if bytes(data[at + i] ^ key[i % _LAG] for i in range(len(stub))) != stub:
         return None
@@ -105,6 +110,7 @@ def program_at(data, at: int, stub: bytes) -> dict[str, Any] | None:
                      for i, byte in enumerate(data[offset:offset + size]))
 
     period, keeps_zeros = _period(key), False
+    decode = plain
     found = _header(data, at, plain, bytes(0x4D ^ byte for byte in key))
     if found is None and period == 1 and key[0]:
         # The usual refinement: zeros are left alone, because a run of them
@@ -115,10 +121,16 @@ def program_at(data, at: int, stub: bytes) -> dict[str, Any] | None:
                          for byte in data[offset:offset + size])
         mark = 0x4D if key[0] == 0x4D else 0x4D ^ key[0]
         found, keeps_zeros = _header(data, at, sparing, bytes([mark]) * _LAG), True
+        decode = sparing
     if found is None:
         return None
     turn = (found[0] - at) % _LAG
+    headers = decode(found[0], _HEADERS)
     return {"offset": found[0], "machine": found[1],
+            # To the end of its sections or of its certificate table, or
+            # `None` when its headers do not say.
+            "length": image_length(headers, remaining - found[0]),
+            "library": is_library(headers),
             "key_bytes": period if any(key) else 0, "keeps_zeros": keeps_zeros,
             # Turned to start with the program. For the archive extractor to
             # decode it with; `finish` takes it out of what is reported.
@@ -174,6 +186,7 @@ class EmbeddedProgramExtractor(StreamExtractor):
     def begin(self, path: Path, ctx: dict[str, Any], config: dict[str, Any]) -> None:
         self._buffer = bytearray()
         self._base = 0
+        self._size = ctx.get("size") or 0
         self._found: dict[int, dict[str, Any]] = {}
         self._left = config_int(config, "embedded_max_candidates", 65536)
         self._truncated = False
@@ -197,11 +210,14 @@ class EmbeddedProgramExtractor(StreamExtractor):
                     return
                 self._left -= 1
                 if at + len(stub) <= len(data):
-                    program = program_at(data, at, stub)
+                    program = program_at(data, at, stub, self._size - self._base)
                     # The first bytes of the file are the file's own header.
                     if program and self._base + program["offset"] > 0:
                         program["offset"] += self._base
-                        self._found.setdefault(program["offset"], program)
+                        # Seen again with more of its headers in the block.
+                        known = self._found.get(program["offset"])
+                        if known is None or known["length"] is None:
+                            self._found[program["offset"]] = program
                 at = differences.find(needle, at + 1)
 
     def finish(self, path: Path, ctx: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
@@ -212,8 +228,13 @@ class EmbeddedProgramExtractor(StreamExtractor):
         # Opened in phase 3 as members of this file (v0.7.33).
         if found:
             ctx["embedded_programs"] = [dict(p) for p in found[:listed]]
+            if self._will_open(ctx, config):
+                # For the entropy pass, which finishes after this one: a hot
+                # window in these is a member's, and is judged there (v0.7.34).
+                ctx["member_spans"] = [(p["offset"], p["length"])
+                                       for p in found[:listed] if p["length"]]
         for program in found:
-            del program["key"]
+            del program["key"], program["library"]
         data = {"count": len(found),
                 "encoded": sum(1 for p in found if p["key_bytes"]),
                 "programs": sorted(found, key=lambda p: not p["key_bytes"])[:listed]}
@@ -223,6 +244,19 @@ class EmbeddedProgramExtractor(StreamExtractor):
                 f"{config_int(config, 'embedded_max_candidates', 65536):,} copies of the "
                 "DOS stub sentence"]
         return data
+
+    @staticmethod
+    def _will_open(ctx: dict[str, Any], config: dict[str, Any]) -> bool:
+        """Whether the archive extractor has the depth and the budget left to
+        open every program found here."""
+        budget, programs = ctx.get("budget"), ctx["embedded_programs"]
+        return (config_bool(config, "archive_recursion", True) and budget is not None
+                and ctx.get("depth", 0) < budget.max_depth
+                and budget.entries_used + len(programs) <= budget.max_entries
+                and budget.listed_used + len(programs) <= budget.max_listed
+                and all((p["length"] or 0) <= budget.max_member_bytes for p in programs)
+                and budget.bytes_used + sum(p["length"] or 0 for p in programs)
+                <= budget.max_total_bytes)
 
     def findings(self, data: dict[str, Any], config: dict[str, Any]) -> list[dict[str, Any]]:
         out = []

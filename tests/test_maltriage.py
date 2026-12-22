@@ -14679,9 +14679,10 @@ def test_a_header_that_makes_no_sense_is_not_a_program(field, value):
 def test_a_program_across_a_block_boundary_is_found_once():
     inner = _xor(_inner(), _XOR_KEYS[4])
     block = embedded_module._BLOCK
-    for start in (block - 0x2000, block - 0x800, block - 0x81, block - 0x50, block - 0x41, block - 8, block):
+    for start in (block - 0x2000, block - 0x800, block - 0x100, block - 0x81, block - 0x50, block - 0x41, block - 8, block):
         found, _ = _embedded(_quiet(start) + inner + _quiet(block))
         assert [p["offset"] for p in found["programs"]] == [start]
+        assert found["programs"][0]["length"] == len(inner)
 
 
 @pytest.mark.parametrize("gap,count", [(0xF00, 1), (0x1000, 0)])
@@ -14847,7 +14848,8 @@ def test_a_carried_library_is_named_as_one(write):
 def test_the_key_is_not_in_the_report(write):
     report = analyse(write("a.exe", _carrying(_xor(_hot_program(), _XOR_KEYS[16]))))
     programs = report.data["embedded"]["programs"]
-    assert set(programs[0]) == {"offset", "machine", "key_bytes", "keeps_zeros"}
+    assert set(programs[0]) == {"offset", "machine", "length", "key_bytes", "keeps_zeros"}
+    assert programs[0]["length"] == len(_hot_program())
 
 
 def test_a_carried_program_is_not_opened_when_recursion_is_off(write):
@@ -14875,3 +14877,152 @@ def test_the_length_of_a_program_survives_headers_that_lie():
             mutated[rng.randrange(0x3C, 0x400)] = rng.randrange(256)
         length = image_length(bytes(mutated), len(whole))
         assert length is None or length > 0
+
+
+# v0.7.34: base64 that decodes to random data, and hot windows in a member.
+
+from maltriage import encoded as encoded_module
+from maltriage.encoded import EncodedDataExtractor
+
+
+def _runs(data, chunk=65536, config=None):
+    extractor = EncodedDataExtractor()
+    config = {**DEFAULT_CONFIG, **(config or {})}
+    extractor.begin(Path("x"), {"family": "pe"}, config)
+    for at in range(0, len(data), chunk):
+        extractor.feed(data[at:at + chunk])
+    found = extractor.finish(Path("x"), {"family": "pe"}, config)
+    return found, extractor.findings(found, config)
+
+
+def _wrapped(text, width=76):
+    return b"\r\n".join(text[i:i + width] for i in range(0, len(text), width))
+
+
+_SECRET = random.Random(31).randbytes(6000)
+
+
+@pytest.mark.parametrize("name,text", [
+    ("plain", base64.b64encode(_SECRET)),
+    ("wrapped", _wrapped(base64.b64encode(_SECRET))),
+    ("wide", base64.b64encode(_SECRET).decode().encode("utf-16-le")),
+])
+def test_base64_of_random_data_is_found_however_it_is_written(name, text):
+    for lead in (0x1001, 0x1002):
+        found, findings = _runs(_quiet(lead) + b"\x00" + text + b"\x00" + _quiet(0x900))
+        assert found["base64_payloads"] == 1, name
+        assert found["spans"][0]["offset"] in (lead, lead + 1)
+        assert abs(found["largest_decoded_bytes"] - 6000) <= 3
+        assert [f["severity"] for f in findings] == ["medium"]
+
+
+def test_every_test_has_a_name_windows_can_hold(request):
+    """pytest puts the name in an environment variable, capped at 32,767."""
+    longest = max(len(item.nodeid.encode("unicode_escape")) for item in request.session.items)
+    assert longest < 1000
+
+
+def test_the_shortest_run_judged_is_found_wherever_it_lies():
+    text = base64.b64encode(random.Random(32).randbytes(4200))
+    for lead in range(1, 2400, 97):
+        assert _runs(b"\x00" * lead + text + b"\x00" * 2000)[0]["base64_payloads"] == 1
+
+
+@pytest.mark.parametrize("name,data", [
+    ("under the limit", random.Random(33).randbytes(4000)),
+    ("under it, however many line breaks", random.Random(33).randbytes(4001)),
+    ("text", _quiet(20000)),
+    ("a picture", None),
+])
+def test_ordinary_base64_is_not_a_payload(name, data):
+    if data is None:
+        for size in (9000, 9001, 9002):     # each way base64 can end
+            data = build_png(zlib.compress(random.Random(34).randbytes(size)))
+            assert _runs(b"\x00" + base64.b64encode(data) + b"\x00")[0]["base64_payloads"] == 0
+        return
+    text = _wrapped(base64.b64encode(data), 8 if len(data) == 4001 else 1 << 30)
+    assert _runs(b"\x00" + text + b"\x00")[0]["base64_payloads"] == 0
+
+
+def test_a_picture_with_a_payload_after_it_is_not_taken_for_one():
+    picture = build_png(zlib.compress(b"\x11" * 900))
+    data = picture + random.Random(35).randbytes(9000)
+    assert _runs(b"\x00" + base64.b64encode(data) + b"\x00")[0]["base64_payloads"] == 1
+
+
+def test_hexadecimal_and_one_letter_are_not_base64():
+    digits = random.Random(36).randbytes(9000).hex().encode()
+    assert _runs(b"\x00" + digits + b"\x00" + b"A" * 20000)[0]["base64_payloads"] == 0
+
+
+def test_a_run_across_blocks_is_one_run():
+    block = encoded_module._BLOCK
+    text = base64.b64encode(random.Random(37).randbytes(300_000))
+    for start in (block - 200_000, block - 5000, block - 10, block, 2 * block - 5000):
+        for chunk in (65536, block):
+            found, _ = _runs(b"\x00" * start + text + b"\x00" * block, chunk)
+            assert found["base64_payloads"] == 1
+            assert (found["spans"][0]["offset"], found["spans"][0]["length"]) == (start, len(text))
+
+
+def test_a_picture_across_blocks_is_waited_for_whole():
+    block = encoded_module._BLOCK
+    text = base64.b64encode(build_png(zlib.compress(random.Random(42).randbytes(200_000))))
+    assert _runs(b"\x00" * (block - 100_000) + text + b"\x00" * block)[0]["base64_payloads"] == 0
+
+
+def test_a_run_too_long_to_wait_for_is_still_one_run(monkeypatch):
+    monkeypatch.setattr(encoded_module, "_MAX_RUN", 1 << 20)
+    text = base64.b64encode(random.Random(38).randbytes(3_000_000))
+    found, _ = _runs(b"\x00" * 5000 + text + b"\x00" * 5000)
+    assert found["base64_payloads"] == 1
+    assert found["spans"][0] == {"offset": 5000, "length": len(text),
+                                 "decoded_bytes": found["largest_decoded_bytes"]}
+
+
+def test_a_base64_payload_in_a_program_is_held(write):
+    program = _carrying(base64.b64encode(random.Random(39).randbytes(32 * 1024)))
+    assert _pe_keys(analyse(write("a.exe", program)))["encoded_data"]["severity"] == "medium"
+    assert "encoded_data" not in _pe_keys(analyse(write("b.exe", _carrying(b""))))
+
+
+def _warm_program():
+    """A program hot only in its constants, which is `low` in its own right."""
+    return build_pe(imports=DEMO_IMPORTS, sections=[
+        (".text", SECTION_CODE, _quiet(0x40000)),
+        (".rdata", SECTION_RDATA, _quiet(0x40000) + random.Random(40).randbytes(0x10000))])
+
+
+def _with_overlay(overlay):
+    return build_pe(imports=DEMO_IMPORTS, overlay=overlay,
+                    sections=[(".text", SECTION_CODE, _quiet(0x40000))])
+
+
+def test_a_hot_window_in_a_carried_program_is_judged_there(write):
+    """A clean DLL kept after the last section held its host: its hot bytes
+    are in its own constants, and in nobody's section of the outer file."""
+    assert _pe_hotspot(analyse(write(
+        "b.exe", _with_overlay(_warm_program() + b"\x00" * 64))))["severity"] == "low"
+    report = analyse(write("a.exe", _with_overlay(_warm_program())))
+    assert _pe_hotspot(report)["severity"] == "low"
+    assert "carries" in _pe_hotspot(report)["detail"]
+    assert report.data["entropy"]["hot_in_members"] > 0
+    assert report.data["entropy"]["hot_outside_standard_sections"] == 0
+    assert _pe_hotspot(report.children[0])["severity"] == "low"
+
+
+def test_a_payload_beside_a_carried_program_is_still_the_hosts(write):
+    payload = random.Random(41).randbytes(0x8000)
+    # The last is a window's worth, which shares both its windows with others.
+    for overlay in (_warm_program() + payload, payload + _warm_program(),
+                    _warm_program() + payload[:8192]):
+        assert _pe_hotspot(analyse(write("a.exe", _with_overlay(overlay))))["severity"] == "medium"
+
+
+@pytest.mark.parametrize("config,depth", [
+    ({"archive_recursion": False}, 0), ({}, DEFAULT_CONFIG["archive_max_depth"]),
+    ({"archive_max_member_bytes": 0x20000}, 0), ({"archive_max_total_bytes": 0x20000}, 0)])
+def test_a_program_that_will_not_be_opened_explains_nothing(write, config, depth):
+    report = analyse(write("a.exe", _with_overlay(_warm_program())),
+                     config={**DEFAULT_CONFIG, **config}, _depth=depth)
+    assert _pe_hotspot(report)["severity"] == "medium"

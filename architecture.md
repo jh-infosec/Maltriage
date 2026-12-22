@@ -194,7 +194,8 @@ plus the names everything imports:
 | `filetype.py` | 99 | format identification from magic bytes |
 | `hashes.py` | 85 | cryptographic hashing and optional fuzzy hashing |
 | `entropy_scan.py` | 188 | the windowed scan; the arithmetic stays in `entropy.py`, which the secret engine shares |
-| `embedded.py` | 249 | a whole program inside another, as it is or XOR-ed with a key of 1, 2, 4, 8 or 16 bytes, and the reader that decodes it |
+| `embedded.py` | 283 | a whole program inside another, as it is or XOR-ed with a key of 1, 2, 4, 8 or 16 bytes, and the reader that decodes it |
+| `encoded.py` | 155 | long base64 runs in a program, judged as the bytes they decode to |
 | `strings.py` | 804 | ASCII and UTF-16 extraction, IOCs, the run scanner, and long runs read in blocks |
 | `pe.py` | 923 | PE structure, and `certificate_range` for phase 1 |
 | `elf.py` | 703 | ELF structure |
@@ -274,7 +275,7 @@ environment would be worse than being slow.
 
 Current extractors: `filetype` and `hashes` and `entropy` from v0.1, `pe` and
 `fuzzy` from v0.2, `yara` from v0.3, `elf` from v0.3.1, `strings` from v0.4,
-`embedded` from v0.7.32.
+`embedded` from v0.7.32, `encoded` from v0.7.34.
 
 Finding keys, which are a bounded and stable set on purpose - the findings
 envelope at v0.4 describes them as one, and a consumer groups, filters and
@@ -283,6 +284,7 @@ counts on them:
 - filetype: `unrecognised_format`, `extension_mismatch`
 - entropy: `high_file_entropy`, `entropy_hotspot`
 - embedded: `embedded_program`, `encoded_program`
+- encoded: `encoded_data`
 - pe: `section_entropy_high`, `writable_executable_section`,
   `virtual_size_mismatch`, `known_packer_section`, `no_imports`,
   `entry_point_in_writable_section`, `nonstandard_section_name`,
