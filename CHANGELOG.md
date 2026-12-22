@@ -1,5 +1,41 @@
 # Changelog
 
+## Version 0.7.33 - a carried program is opened
+
+### Why
+
+v0.7.32 says when a program carries another one, and holds it only when the
+carried one is hidden under a key. One stored as it is stays `low`, because
+ordinary software does it: 11 of 63 programs in a Downloads folder and 8 of
+2,000 in Program Files. What tells a dropper from an installer is what the
+carried program is, and nothing looked.
+
+### The change
+
+Each program `embedded` finds is opened as a member, as the files in a ZIP
+are: "program N.exe" or "program N.dll", analysed as a file of its own, under
+the budget and depth limit every container shares. One hidden under a key is
+decoded first. A program that carries a loader is now held because of the
+loader; one that carries a clean library is not.
+
+- Where a carried program ends is read from its own section table, and its
+  certificate table when it has one. What an unsigned one carries after its
+  sections is not included, because nothing tells it from what follows.
+- One inside another is left for the outer one's analysis. One inside an
+  archive that is already opened is that archive's member.
+- One that runs past the end of the file is analysed as far as the file goes,
+  and the report says so.
+- `archive.embedded_programs` counts opened, nested, cut short and
+  unreadable. The key is used and never reported.
+- `archive_recursion` off turns this off too.
+
+### Tests
+
+19 new cases, among them: the member is the carried program byte for byte
+under every key length; a program longer than one block; a signed one with
+data before its signature; one inside another; one in a ZIP already opened;
+headers that lie.
+
 ## Version 0.7.32 - a program hidden inside a program
 
 ### What was missed

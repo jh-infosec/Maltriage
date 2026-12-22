@@ -14729,3 +14729,149 @@ def test_the_padding_of_a_signature_is_part_of_it(write):
     report = analyse(write("a.exe", pe))
     assert report.data["entropy"]["excluded"]["size"] % 8 == 0
     assert _pe_hotspot(report)["severity"] == "low"
+
+
+# v0.7.33: a program inside a program is opened as a member.
+
+from maltriage.pe import image_length
+
+
+def _carrying(body, signed=False):
+    """A quiet program with `body` in its constants."""
+    return build_pe(sections=[(".text", SECTION_CODE, _quiet(0x4000)),
+                              (".rdata", SECTION_RDATA, _quiet(0x1003) + body)])
+
+
+def _hot_program():
+    """A small program held by itself: its data is random. Its DOS stub
+    sentence is 0x4E bytes in, where Microsoft's linker puts it."""
+    program = bytearray(build_pe(sections=[
+        (".text", SECTION_CODE, _quiet(0x2000)),
+        (".data", SECTION_DATA, random.Random(21).randbytes(0x8000))]))
+    program[0x4E:0x80] = program[0x40:0x72]
+    program[0x40:0x4E] = b"\x0e\x1f\xba\x0e\x00\xb4\x09\xcd\x21\xb8\x01\x4c\xcd\x21"
+    return bytes(program)
+
+
+def _members_opened(report):
+    return [(c.path.split("!/", 1)[1], c.data["hashes"]["sha256"]) for c in report.children]
+
+
+def _sha256_of(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+@pytest.mark.parametrize("length", [0] + sorted(_XOR_KEYS))
+def test_a_carried_program_is_analysed_as_the_program_it_is(write, length):
+    """Byte for byte, whatever it was under: the member is the program."""
+    inner = _hot_program()
+    body = _xor(inner, _XOR_KEYS[length]) if length else inner
+    report = analyse(write("a.exe", _carrying(body)))
+    assert _members_opened(report) == [("program 1.exe", _sha256_of(inner))]
+    assert _pe_keys(report.children[0])["section_entropy_high"]["severity"] == "medium"
+    assert report.data["archive"]["embedded_programs"]["opened"] == 1
+
+
+def test_a_program_under_a_key_that_leaves_zeros_alone_is_decoded_too(write):
+    inner = _inner()
+    hidden = bytes(b if b in (0, 0x5A) else b ^ 0x5A for b in inner)
+    assert _members_opened(analyse(write("a.exe", _carrying(hidden)))) == [("program 1.exe", _sha256_of(inner))]
+
+
+def test_a_large_program_is_decoded_whole(write):
+    """Longer than one copy block, so the key has to keep its place."""
+    inner = build_pe(sections=[(".text", SECTION_CODE, _quiet(300_001))])
+    for key in (_XOR_KEYS[4], _XOR_KEYS[16]):
+        assert _members_opened(analyse(write("a.exe", _carrying(_xor(inner, key))))) == \
+            [("program 1.exe", _sha256_of(inner))]
+
+
+def test_a_decoded_program_reads_the_same_in_any_pieces():
+    plain, key = random.Random(6).randbytes(1000), bytes(range(1, 17))
+    hidden = io.BytesIO(b"xyz" + _xor(plain, key) + b"after")
+    for size in (1, 7, 16, 33, 5000):
+        source, out = embedded_module.Decoded(hidden, 3, len(plain), key, False), b""
+        while piece := source.read(size):
+            out += piece
+        assert out == plain
+
+
+def test_what_a_carried_program_does_is_not_said_of_a_clean_one(write):
+    report = analyse(write("a.exe", _carrying(build_pe(
+        imports=DEMO_IMPORTS, sections=[(".text", SECTION_CODE, _quiet(0x2000))]))))
+    assert len(report.children) == 1
+    assert report.children[0].severity in ("info", "low")
+    assert _pe_keys(report)["embedded_program"]["severity"] == "low"
+
+
+def test_a_signed_program_is_cut_after_its_signature(write):
+    inner = build_pe(sections=[(".text", SECTION_CODE, _quiet(0x2000))], overlay=b"tail" * 99,
+                     certificate=build_signature(b"\x01" * 0x500))
+    assert _members_opened(analyse(write("a.exe", _carrying(inner + b"\x07" * 500)))) == \
+        [("program 1.exe", _sha256_of(inner))]
+
+
+def test_a_program_inside_a_carried_program_belongs_to_it(write):
+    middle = _carrying(_hot_program())
+    report = analyse(write("a.exe", _carrying(_xor(middle, b"\x21"))))
+    assert _members_opened(report) == [("program 1.exe", _sha256_of(middle))]
+    assert _members_opened(report.children[0]) == [("program 1.exe", _sha256_of(_hot_program()))]
+
+
+def test_a_program_in_an_archive_already_opened_is_not_opened_twice(write):
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("tool.exe", _hot_program())
+    report = analyse(write("a.exe", build_pe(
+        sections=[(".text", SECTION_CODE, _quiet(0x4000))],
+        resources=[(10, archive.getvalue()), (10, _inner())])))
+    assert [name for name, _ in _members_opened(report)] == ["resource 1.zip/tool.exe", "program 2.exe"]
+    assert report.data["archive"]["embedded_programs"]["nested"] == 1
+
+
+def test_a_program_the_file_ends_inside_says_so(write):
+    report = analyse(write("a.exe", build_pe(
+        sections=[(".text", SECTION_CODE, _quiet(0x4000))], overlay=_hot_program()[:0x3000])))
+    assert report.data["archive"]["embedded_programs"]["cut_short"] == 1
+    assert any("cut short" in p for p in report.data["archive"]["parse_errors"])
+    assert len(report.children) == 1
+
+
+def test_a_carried_library_is_named_as_one(write):
+    library = build_pe(sections=[(".text", SECTION_CODE, _quiet(0x2000))],
+                       characteristics=0x2102)
+    assert _members_opened(analyse(write("a.exe", _carrying(library)))) == \
+        [("program 1.dll", _sha256_of(library))]
+
+
+def test_the_key_is_not_in_the_report(write):
+    report = analyse(write("a.exe", _carrying(_xor(_hot_program(), _XOR_KEYS[16]))))
+    programs = report.data["embedded"]["programs"]
+    assert set(programs[0]) == {"offset", "machine", "key_bytes", "keeps_zeros"}
+
+
+def test_a_carried_program_is_not_opened_when_recursion_is_off(write):
+    report = analyse(write("a.exe", _carrying(_hot_program())),
+                     config={**DEFAULT_CONFIG, "archive_recursion": False})
+    assert report.children == [] and "embedded_program" in _pe_keys(report)
+
+
+def test_a_certificate_past_the_end_does_not_lengthen_a_program():
+    signed = build_pe(sections=[(".text", SECTION_CODE, _quiet(0x2000))],
+                      certificate=build_signature(b"\x01" * 0x500))
+    whole = image_length(signed, len(signed))
+    assert whole == len(signed) > image_length(signed, len(signed) - 1)
+
+
+def test_the_length_of_a_program_survives_headers_that_lie():
+    whole = _hot_program()
+    assert image_length(whole, len(whole)) == len(whole)
+    for end in range(0, 0x200, 7):
+        image_length(whole[:end], len(whole))
+    rng = random.Random(5)
+    for _ in range(300):
+        mutated = bytearray(whole[:0x400])
+        for _ in range(4):
+            mutated[rng.randrange(0x3C, 0x400)] = rng.randrange(256)
+        length = image_length(bytes(mutated), len(whole))
+        assert length is None or length > 0

@@ -55,6 +55,8 @@ from .base import RandomAccessExtractor
 from .config import config_bool, config_int, config_list
 from .models import mk_finding
 from . import cab, chm, disk, onenote, pyinstaller, rtf, xlm
+from .embedded import Decoded
+from .pe import image_length, is_library
 
 #: Families this extractor will open. RAR and 7z are recognised by the
 #: signature table and deliberately not opened: both need a third-party
@@ -74,6 +76,9 @@ _UNSUPPORTED_REASONS = {
 }
 
 FINDING_KEY = "archive_member"
+#: Read of a program inside another for its headers: a section table of 96
+#: entries after a PE header as far in as `embedded` accepts one.
+_PROGRAM_HEADER = 16384
 
 
 class _Slice(io.RawIOBase):
@@ -371,7 +376,8 @@ class ArchiveExtractor(RandomAccessExtractor):
             return False
         family = ctx.get("family")
         return (family in ARCHIVE_FAMILIES or family in UNSUPPORTED_FAMILIES
-                or ctx.get("container") == "pyinstaller" or bool(ctx.get("resource_archives")))
+                or ctx.get("container") == "pyinstaller" or bool(ctx.get("resource_archives"))
+                or bool(ctx.get("embedded_programs")))
 
     def parse(self, path: Path, ctx: dict[str, Any],
               config: dict[str, Any]) -> dict[str, Any]:
@@ -424,7 +430,8 @@ class ArchiveExtractor(RandomAccessExtractor):
                 with path.open("rb") as handle:
                     self._cabinet(cab.Window(handle, 0, ctx.get("size") or path.stat().st_size),
                                   "", Path(staging) if staging else None, budget, data, config)
-            elif ctx.get("container") == "pyinstaller" or ctx.get("resource_archives"):
+            elif (ctx.get("container") == "pyinstaller" or ctx.get("resource_archives")
+                  or ctx.get("embedded_programs")):
                 if ctx.get("container") == "pyinstaller":
                     data["format"] = "pyinstaller"
                     self._pyinstaller(path, ctx, Path(staging) if staging else None, budget, data)
@@ -433,6 +440,11 @@ class ArchiveExtractor(RandomAccessExtractor):
                         data["format"] = "resources"
                     self._resource_archives(path, ctx, Path(staging) if staging else None,
                                             budget, data, config)
+                if ctx.get("embedded_programs") and not data["truncated"]:
+                    if data["format"] not in ("pyinstaller", "resources"):
+                        data["format"] = "programs"
+                    self._embedded_programs(path, ctx, Path(staging) if staging else None,
+                                            budget, data)
             elif family in disk.READERS:
                 self._disk(path, family, Path(staging) if staging else None, budget, data)
             else:
@@ -876,6 +888,64 @@ class ArchiveExtractor(RandomAccessExtractor):
                 described.append({"kind": kind, "bytes": length,
                                   "files": data["member_count"] - before})
         data["resource_archives"] = described
+
+    def _embedded_programs(self, path: Path, ctx: dict[str, Any], staging: Path | None,
+                           budget: Budget, data: dict[str, Any]) -> None:
+        """The whole programs `embedded` found inside this one, each decoded
+        and staged as "program N.exe" or "program N.dll", N counting in file
+        order (v0.7.33).
+
+        One inside another is left for the outer one's own analysis to find,
+        and one inside an archive already opened here is that archive's
+        member. A program that says it is longer than what is left of the
+        file is analysed as far as the file goes, and said to be cut short.
+        """
+        size = ctx.get("size") or path.stat().st_size
+        opened = [(start, start + length)
+                  for start, length, _ in ctx.get("resource_archives") or []]
+        if ctx.get("container") == "pyinstaller":
+            signature = ctx.get("certificate_range")
+            package = pyinstaller.locate(path, size, signature[0] if signature else None)
+            if package:
+                opened.append((package.start, package.start + package.length))
+        info = data["embedded_programs"] = {"opened": 0, "nested": 0, "cut_short": 0,
+                                            "unreadable": 0}
+        with path.open("rb") as handle:
+            for number, program in enumerate(ctx["embedded_programs"], start=1):
+                start = program["offset"]
+                if any(lo <= start < hi for lo, hi in opened):
+                    info["nested"] += 1
+                    continue
+                if budget.out_of_time() or not budget.take_listing():
+                    data["truncated"] = True
+                    return
+
+                def decoded(length: int) -> Decoded:
+                    return Decoded(handle, start, length, program["key"],
+                                   program["keeps_zeros"])
+                left = size - start
+                header = decoded(min(left, _PROGRAM_HEADER)).read(_PROGRAM_HEADER)
+                length = image_length(header, left)
+                if length is None:
+                    info["unreadable"] += 1
+                    data["parse_errors"].append(
+                        f"programs: the headers of program {number} do not say how long it is")
+                    continue
+                if length > left:
+                    info["cut_short"] += 1
+                    data["parse_errors"].append(
+                        f"programs: program {number} is cut short by the end of the file")
+                    length = left
+                opened.append((start, start + length))
+                kind = "dll" if is_library(header) else "exe"
+                name = f"program {number}.{kind}"
+                data["member_count"] += 1
+                entry = {"name": name, "declared_size": length, "compressed_size": None,
+                         "encrypted": False}
+                self._stage(decoded(length), name, entry, staging, budget, data)
+                info["opened"] += bool(entry["staged"])
+                if data["truncated"]:
+                    return
 
     def _stage(self, handle, raw_name: str, entry: dict[str, Any],
                staging: Path | None, budget: Budget, data: dict[str, Any]) -> None:

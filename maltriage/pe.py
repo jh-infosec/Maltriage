@@ -133,6 +133,44 @@ def certificate_range(header: bytes, size: int) -> tuple[int, int] | None:
 
 
 
+def image_length(header: bytes, available: int) -> int | None:
+    """How long the program starting with `header` is, by its own section
+    table: to the end of the last section's bytes, and on to the end of its
+    certificate table when it has one inside `available` (v0.7.33).
+
+    For a program found inside another file, where nothing else says where it
+    ends. What an unsigned program carries after its sections cannot be told
+    from what the outer file keeps next, so it is not counted. `None` when
+    the headers do not say.
+    """
+    try:
+        pe_at = struct.unpack_from("<I", header, 0x3C)[0]
+        count, optional_size = (struct.unpack_from("<H", header, pe_at + 6)[0],
+                                struct.unpack_from("<H", header, pe_at + 20)[0])
+        optional_at = pe_at + 24
+        magic = struct.unpack_from("<H", header, optional_at)[0]
+        end = struct.unpack_from("<I", header, optional_at + 60)[0]      # SizeOfHeaders
+        for index in range(count):
+            raw_size, raw_at = struct.unpack_from(
+                "<II", header, optional_at + optional_size + index * 40 + 16)
+            if raw_size and raw_at:
+                end = max(end, raw_at + raw_size)
+        directories = optional_at + {0x10B: 96, 0x20B: 112}[magic]
+        if struct.unpack_from("<I", header, directories - 4)[0] > SECURITY_DIRECTORY:
+            at, size = struct.unpack_from("<II", header, directories + SECURITY_DIRECTORY * 8)
+            if size and end <= at and at + size <= available:
+                end = at + size
+    except (struct.error, KeyError):
+        return None
+    return end or None
+
+
+def is_library(header: bytes) -> bool:
+    """Whether the program starting with `header` says it is a DLL."""
+    pe_at = struct.unpack_from("<I", header, 0x3C)[0]
+    return bool(struct.unpack_from("<H", header, pe_at + 22)[0] & FILE_DLL)
+
+
 def signature_extent(read, offset: int, length: int) -> int | None:
     """How many bytes at the start of a certificate table are the signature:
     the first WIN_CERTIFICATE entry's 8-byte header and the DER-encoded
