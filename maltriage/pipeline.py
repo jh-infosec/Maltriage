@@ -52,7 +52,7 @@ from .extractors import (
     default_extractors,
 )
 from .archives import Budget, budget_from
-from .models import Report
+from .models import Report, machine_fault, reason
 from .filetype import signature_reach
 from . import pyinstaller, resources
 from .pe import signature_extent
@@ -74,7 +74,7 @@ def _file(report: Report, extractor: Extractor, data: dict[str, Any],
     except Exception as exc:
         log.warning("findings for %s failed on %s: %s",
                     extractor.name, report.filename, exc)
-        report.errors[f"{extractor.name}.findings"] = f"{type(exc).__name__}: {exc}"
+        _failed(report, f"{extractor.name}.findings", exc)
 
 
 def analyse(
@@ -155,7 +155,7 @@ def analyse(
                 data = extractor.read_header(header, path, ctx, config)
             except Exception as exc:  # isolation is the point
                 log.warning("extractor %s failed on %s: %s", extractor.name, path, exc)
-                report.errors[extractor.name] = f"{type(exc).__name__}: {exc}"
+                _failed(report, extractor.name, exc)
                 continue
             _file(report, extractor, data, config)
 
@@ -202,7 +202,7 @@ def analyse(
             except Exception as exc:
                 log.warning("extractor %s failed to start on %s: %s",
                             extractor.name, path, exc)
-                report.errors[extractor.name] = f"{type(exc).__name__}: {exc}"
+                _failed(report, extractor.name, exc)
 
         if active:
             # The header was the first slice of this read, so it is fed in
@@ -217,7 +217,7 @@ def analyse(
                         # keep receiving chunks.
                         log.warning("extractor %s failed on %s: %s",
                                     extractor.name, path, exc)
-                        report.errors[extractor.name] = f"{type(exc).__name__}: {exc}"
+                        _failed(report, extractor.name, exc)
                         active.remove(extractor)
                 chunk = fh.read(chunk_bytes)
 
@@ -226,7 +226,7 @@ def analyse(
                     data = extractor.finish(path, ctx, config)
                 except Exception as exc:
                     log.warning("extractor %s failed on %s: %s", extractor.name, path, exc)
-                    report.errors[extractor.name] = f"{type(exc).__name__}: {exc}"
+                    _failed(report, extractor.name, exc)
                     continue
                 _file(report, extractor, data, config)
 
@@ -246,14 +246,28 @@ def analyse(
         # elsewhere; the directory is still created fresh, used once and
         # deleted, wherever it lives.
         root = config_str(config, "archive_staging_dir", "") or None
-        with tempfile.TemporaryDirectory(prefix="maltriage-", dir=root) as staging:
-            ctx["staging"] = staging
+        try:
+            staging = tempfile.TemporaryDirectory(prefix="maltriage-", dir=root)
+        except OSError as exc:
+            # Nowhere to unpack to. What the file itself says is still read,
+            # and the rest of a directory still scanned.
+            _failed(report, "staging", exc)
             _parse_phase(report, random_access, path, ctx, config)
-            _recurse(report, config, extractors, budget, _depth)
+        else:
+            with staging as directory:
+                ctx["staging"] = directory
+                _parse_phase(report, random_access, path, ctx, config)
+                _recurse(report, config, extractors, budget, _depth)
     else:
         _parse_phase(report, random_access, path, ctx, config)
 
     return report
+
+
+def _failed(report: Report, label: str, exc: BaseException) -> None:
+    report.errors[label] = reason(exc)
+    if machine_fault(exc):
+        report.unfinished.append(label)
 
 
 def _recurse(report: Report, config: dict[str, Any],
@@ -271,6 +285,8 @@ def _recurse(report: Report, config: dict[str, Any],
     directory of the scanning machine into a report that gets shared.
     """
     archive = report.data.get("archive") or {}
+    if archive.get("unwritten_members"):
+        report.unfinished.append("archive.unpacking")
     staged = archive.get("staged") or []
     if not staged:
         archive.pop("staged", None)
@@ -294,14 +310,13 @@ def _recurse(report: Report, config: dict[str, Any],
             report.errors[label] = (
                 "unpacked, then gone before it could be analysed; an antivirus "
                 "removing it from the staging directory is the usual cause")
+            report.unfinished.append(label)
             continue
         try:
             child = analyse(child_path, config, extractors,
                             _depth=depth + 1, _budget=budget)
         except OSError as exc:
-            # `strerror` rather than `str(exc)`: the second quotes the path.
-            report.errors[label] = (
-                f"{type(exc).__name__}: {exc.strerror or 'could not be read'}")
+            _failed(report, label, exc)
             continue
         child.path = f"{report.filename}!/{member['inside']}"
         report.children.append(child)
@@ -342,7 +357,7 @@ def _parse_phase(report: Report, extractors: list[RandomAccessExtractor],
             data = extractor.parse(path, ctx, config)
         except Exception as exc:
             log.warning("extractor %s failed on %s: %s", extractor.name, path, exc)
-            report.errors[extractor.name] = f"{type(exc).__name__}: {exc}"
+            _failed(report, extractor.name, exc)
             continue
         _file(report, extractor, data, config)
 

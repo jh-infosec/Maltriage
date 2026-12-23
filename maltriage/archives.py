@@ -42,6 +42,7 @@ from __future__ import annotations
 import html
 import io
 import re
+import shutil
 import struct
 import tarfile
 import time
@@ -52,7 +53,7 @@ from typing import Any
 
 from .base import RandomAccessExtractor
 from .config import config_bool, config_int, config_list
-from .models import mk_finding
+from .models import machine_fault, mk_finding, reason
 from . import cab, chm, disk, onenote, pyinstaller, rtf, xlm, zips
 from .embedded import Decoded
 
@@ -576,7 +577,10 @@ class ArchiveExtractor(RandomAccessExtractor):
             # A container that will not open is a fact about the sample, not a
             # failure of the scan: a truncated ZIP and a PE wearing a .zip
             # extension both land here.
-            data["parse_errors"].append(f"{family}: {type(exc).__name__}: {exc}")
+            data["parse_errors"].append(f"{family}: {reason(exc)}")
+            if machine_fault(exc):
+                data["unwritten_members"] = data.get("unwritten_members", 0) + 1
+                data.setdefault("_unwritten", reason(exc))
 
         queues = data.pop("_queues", [])
         data["unopened_files"] = (
@@ -587,6 +591,11 @@ class ArchiveExtractor(RandomAccessExtractor):
             data["parse_errors"].append(
                 f"members: {len(damage)} member(s) could not be read to the end, the first "
                 f"because of {damage[0]}; each was analysed as far as it was read")
+        unwritten = data.pop("_unwritten", None)
+        if unwritten:
+            data["parse_errors"].append(
+                f"unpacking: {data['unwritten_members']} member(s) could not be unpacked on this "
+                f"computer and were not analysed, the first because of {unwritten}")
         if data.get("unsound_members"):
             data["parse_errors"].append(
                 f"members: {data['unsound_members']} member(s) are not the size or do not have "
@@ -1156,12 +1165,22 @@ class ArchiveExtractor(RandomAccessExtractor):
         # unique within this container, and each container stages into a
         # directory of its own.
         slot = staging / f"{data['member_count']:06d}"
-        slot.mkdir(exist_ok=False)
         target = slot / staging_name(raw_name)
 
         with handle:
             try:
+                slot.mkdir(exist_ok=False)
                 written, truncated = _copy_bounded(handle, target, budget)
+            except (OSError, MemoryError) as exc:
+                # This computer's fault, as `_copy_bounded` keeps the member's
+                # to itself. What was written is given back, so that a smaller
+                # member after this one may still fit (v0.7.36).
+                shutil.rmtree(slot, ignore_errors=True)
+                data["unwritten_members"] = data.get("unwritten_members", 0) + 1
+                data.setdefault("_unwritten", reason(exc))
+                entry["staged"] = False
+                data["entries"].append(entry)
+                return
             except _Damaged as damage:
                 # Analysed as far as it was read, which is what is left on
                 # the disk of somebody who extracts it.

@@ -25,6 +25,14 @@ import logging
 import sys
 from pathlib import Path
 
+if sys.version_info < (3, 10):
+    # Before anything newer is imported: 3.8 failed on a `TypeError` in the
+    # configuration, which says nothing about what to do (v0.7.36). Not 1,
+    # which is what a scan that found something exits with.
+    sys.stderr.write("maltriage needs Python 3.10 or newer, and this is %d.%d.\n"
+                     % sys.version_info[:2])
+    sys.exit(2)
+
 from . import __version__
 from . import html_report, known
 from .models import SEVERITY_RANK, Report, at_gate, max_severity
@@ -53,6 +61,8 @@ GATE_SEVERITY = "medium"
 EXIT_CLEAN = 0
 EXIT_FINDINGS = 1
 EXIT_USAGE = 2
+#: The scan could not be finished, which is a way of not having run.
+EXIT_UNFINISHED = EXIT_USAGE
 
 
 # Rendering
@@ -312,6 +322,15 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
     if any(at_gate(report, GATE_SEVERITY) for report in reports):
         return EXIT_FINDINGS
+    # After the findings: something found is found, however short the scan.
+    # But nothing found by a scan this computer cut short is not a clean
+    # file, and until v0.7.36 a full disk made it exit as one.
+    short = sum(report.is_unfinished and not (report.data.get("known_good") or {}).get("matched")
+                for report in reports)
+    if short:
+        print(f"{APP_NAME}: {short} file(s) could not be analysed in full on this computer; "
+              "the report says what was cut short and why", file=sys.stderr)
+        return EXIT_UNFINISHED
     return EXIT_CLEAN
 
 

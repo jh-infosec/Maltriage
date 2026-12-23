@@ -404,7 +404,7 @@ def test_failing_header_extractor_does_not_lose_other_results(write):
 def test_report_serialises_to_json(write):
     report = analyse(write("invoice.pdf", b"MZ" + b"\x00" * 100))
     parsed = json.loads(report.to_json())
-    assert parsed["schema_version"] == "1.7"
+    assert parsed["schema_version"] == "1.8"
     assert parsed["severity"] == "high"
 
 
@@ -4413,7 +4413,8 @@ def test_every_command_the_readme_documents_is_one_this_tool_accepts():
         # `python -m pytest`. Model what a shell does rather than matching one
         # spelling of it, or the allowlist grows a literal per invocation.
         command = re.sub(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+", "", command)
-        if command.startswith(("pip install", "git config")):
+        if command.startswith(("pip install", "git config", "git clone", "sudo apt install",
+                               "python3 -m venv")):
             continue
         tokens = shlex.split(command)
         if tokens[:1] == ["python"] and "-m" in tokens:
@@ -14921,7 +14922,7 @@ _SECRET = random.Random(31).randbytes(6000)
 def test_base64_of_random_data_is_found_however_it_is_written(name, text):
     for lead in (0x1001, 0x1002):
         found, findings = _runs(_quiet(lead) + b"\x00" + text + b"\x00" + _quiet(0x900))
-        assert found["base64_payloads"] == 1, name
+        assert found["payloads"] == 1, name
         assert found["spans"][0]["offset"] in (lead, lead + 1)
         assert abs(found["largest_decoded_bytes"] - 6000) <= 3
         assert [f["severity"] for f in findings] == ["medium"]
@@ -14936,7 +14937,7 @@ def test_every_test_has_a_name_windows_can_hold(request):
 def test_the_shortest_run_judged_is_found_wherever_it_lies():
     text = base64.b64encode(random.Random(32).randbytes(4200))
     for lead in range(1, 2400, 97):
-        assert _runs(b"\x00" * lead + text + b"\x00" * 2000)[0]["base64_payloads"] == 1
+        assert _runs(b"\x00" * lead + text + b"\x00" * 2000)[0]["payloads"] == 1
 
 
 @pytest.mark.parametrize("name,data", [
@@ -14949,21 +14950,20 @@ def test_ordinary_base64_is_not_a_payload(name, data):
     if data is None:
         for size in (9000, 9001, 9002):     # each way base64 can end
             data = build_png(zlib.compress(random.Random(34).randbytes(size)))
-            assert _runs(b"\x00" + base64.b64encode(data) + b"\x00")[0]["base64_payloads"] == 0
+            assert _runs(b"\x00" + base64.b64encode(data) + b"\x00")[0]["payloads"] == 0
         return
     text = _wrapped(base64.b64encode(data), 8 if len(data) == 4001 else 1 << 30)
-    assert _runs(b"\x00" + text + b"\x00")[0]["base64_payloads"] == 0
+    assert _runs(b"\x00" + text + b"\x00")[0]["payloads"] == 0
 
 
 def test_a_picture_with_a_payload_after_it_is_not_taken_for_one():
     picture = build_png(zlib.compress(b"\x11" * 900))
     data = picture + random.Random(35).randbytes(9000)
-    assert _runs(b"\x00" + base64.b64encode(data) + b"\x00")[0]["base64_payloads"] == 1
+    assert _runs(b"\x00" + base64.b64encode(data) + b"\x00")[0]["payloads"] == 1
 
 
-def test_hexadecimal_and_one_letter_are_not_base64():
-    digits = random.Random(36).randbytes(9000).hex().encode()
-    assert _runs(b"\x00" + digits + b"\x00" + b"A" * 20000)[0]["base64_payloads"] == 0
+def test_one_letter_is_not_base64():
+    assert _runs(b"\x00" + b"A" * 20000 + b"\x00")[0]["payloads"] == 0
 
 
 def test_a_run_across_blocks_is_one_run():
@@ -14972,22 +14972,22 @@ def test_a_run_across_blocks_is_one_run():
     for start in (block - 200_000, block - 5000, block - 10, block, 2 * block - 5000):
         for chunk in (65536, block):
             found, _ = _runs(b"\x00" * start + text + b"\x00" * block, chunk)
-            assert found["base64_payloads"] == 1
+            assert found["payloads"] == 1
             assert (found["spans"][0]["offset"], found["spans"][0]["length"]) == (start, len(text))
 
 
 def test_a_picture_across_blocks_is_waited_for_whole():
     block = encoded_module._BLOCK
     text = base64.b64encode(build_png(zlib.compress(random.Random(42).randbytes(200_000))))
-    assert _runs(b"\x00" * (block - 100_000) + text + b"\x00" * block)[0]["base64_payloads"] == 0
+    assert _runs(b"\x00" * (block - 100_000) + text + b"\x00" * block)[0]["payloads"] == 0
 
 
 def test_a_run_too_long_to_wait_for_is_still_one_run(monkeypatch):
     monkeypatch.setattr(encoded_module, "_MAX_RUN", 1 << 20)
     text = base64.b64encode(random.Random(38).randbytes(3_000_000))
     found, _ = _runs(b"\x00" * 5000 + text + b"\x00" * 5000)
-    assert found["base64_payloads"] == 1
-    assert found["spans"][0] == {"offset": 5000, "length": len(text),
+    assert found["payloads"] == 1
+    assert found["spans"][0] == {"offset": 5000, "length": len(text), "form": "base64",
                                  "decoded_bytes": found["largest_decoded_bytes"]}
 
 
@@ -15252,7 +15252,7 @@ def test_base64_of_a_picture_that_starts_a_letter_late_is_a_picture(name):
             "gif": b"GIF89a" + struct.pack("<HHBBB", 90, 90, 0, 0, 0) + b"\x2c"
                    + struct.pack("<HHHHB", 0, 0, 90, 90, 0) + b"\x08" + blocks + b"\x00\x3b"}[name]
     for early in (b"", b"A", b"zQ", b"b0c"):
-        assert _runs(b"\x00" + early + base64.b64encode(data) + b"\x00")[0]["base64_payloads"] == 0
+        assert _runs(b"\x00" + early + base64.b64encode(data) + b"\x00")[0]["payloads"] == 0
 
 
 def test_an_icon_does_not_hide_what_its_frames_do_not_cover():
@@ -15261,7 +15261,7 @@ def test_an_icon_does_not_hide_what_its_frames_do_not_cover():
     gap = bytearray(icon[:-0x428] + noise + icon[-0x428:])
     struct.pack_into("<I", gap, 6 + 16 + 12, len(gap) - 0x428)
     for data in (icon + noise, bytes(gap), build_ico([_quiet(0x428), noise])):
-        assert _runs(b"\x00" + base64.b64encode(data) + b"\x00")[0]["base64_payloads"] == 1
+        assert _runs(b"\x00" + base64.b64encode(data) + b"\x00")[0]["payloads"] == 1
 
 
 # v0.7.35: what a container's budget is spent on, and programs padded past a limit.
@@ -15605,3 +15605,306 @@ def test_the_search_for_hidden_files_is_bounded():
     archive = zips_module.Archive(io.BytesIO(marks))
     assert archive.unlisted(9) == []
     assert any("not all of it was searched" in note for note in archive.problems)
+
+
+# v0.7.36: a payload written some other way than base64, and a scan this
+# computer cut short.
+
+import errno
+
+
+_BODY = random.Random(41).randbytes(40_000)
+
+
+def _each(data, size):
+    return [data[i:i + size] for i in range(0, len(data) - size + 1, size)]
+
+
+_WRITTEN = {
+    "hexadecimal": _BODY.hex().encode(),
+    "hexadecimal, capitals, lines": _wrapped(_BODY.hex().upper().encode(), 80),
+    "url-safe": base64.urlsafe_b64encode(_BODY),
+    "base32": base64.b32encode(_BODY),
+    "base32, small letters": base64.b32encode(_BODY).lower(),
+    "base85": base64.b85encode(_BODY),
+    "ascii85, lines": base64.a85encode(_BODY, wrapcol=76),
+    "base64 in strings": b"\x00".join(_each(base64.b64encode(_BODY), 200)),
+    "base64 in short strings": b"\x00\x00\x00".join(_each(base64.b64encode(_BODY), 48)),
+    "hexadecimal in strings": b"\", \"".join(_each(_BODY.hex().encode(), 64)),
+    "0x": b", ".join(b"0x%02x" % b for b in _BODY),
+    "0x, no leading zeros": b",".join(b"0x%x" % b for b in _BODY),
+    "backslash x": b"".join(b"\\x%02x" % b for b in _BODY),
+    "assembler": b",".join(b"0%02Xh" % b for b in _BODY),
+    "Basic": b",".join(b"&H%02X" % b for b in _BODY),
+    "decimal": b",".join(b"%d" % b for b in _BODY),
+    "decimal, signed": b", ".join(b"%d" % (b - 256 if b > 127 else b) for b in _BODY),
+    "decimal, 32 bits": b", ".join(b"%d" % int.from_bytes(w, "little") for w in _each(_BODY, 4)),
+    "uuids": b"\x00".join(str(uuid.UUID(bytes_le=u)).encode() for u in _each(_BODY, 16)),
+    "ipv4": b"\x00".join(b"%d.%d.%d.%d" % tuple(a) for a in _each(_BODY, 4)),
+    "mac": b"\x00".join(b"-".join(b"%02X" % b for b in m) for m in _each(_BODY, 6)),
+}
+_BYTES = {
+    "a zero after every byte": b"".join(bytes((b, 0)) for b in _BODY),
+    "a zero before every byte": b"".join(bytes((0, b)) for b in _BODY),
+    "4 zeros after every 4": b"".join(w + bytes(4) for w in _each(_BODY, 4)),
+    "32-bit numbers": b"".join(bytes((b, 0, 0, 0)) for b in _BODY),
+    "half bytes": b"".join(bytes((b >> 4, b & 15)) for b in _BODY),
+}
+
+
+@pytest.mark.parametrize("wide", [False, True], ids=["ascii", "utf-16"])
+@pytest.mark.parametrize("name", sorted(_WRITTEN))
+def test_a_payload_is_found_however_it_is_written(name, wide):
+    text = _WRITTEN[name]
+    text = text.decode().encode("utf-16-le") if wide else text
+    for lead in (0x1001, 0x1002):
+        found, findings = _runs(_quiet(lead) + b"\x00" * 40 + text + b"\x00" * 40 + _quiet(0x900))
+        assert found["payloads"] == 1, found
+        span = found["spans"][0]
+        assert abs(span["offset"] - lead - 40) <= 40
+        assert abs(span["length"] - len(text)) <= 40
+        assert 0.75 * len(_BODY) < span["decoded_bytes"] < 1.3 * len(_BODY)
+        assert [f["severity"] for f in findings] == ["medium"]
+
+
+@pytest.mark.parametrize("name", sorted(_BYTES))
+def test_a_payload_is_found_however_it_is_spread(name):
+    for lead in range(0x1000, 0x1009):
+        found, _ = _runs(bytes(range(1, 128)) * 40 + _quiet(lead) + _BYTES[name] + _quiet(0x900))
+        assert found["payloads"] == 1, found
+        assert abs(found["largest_decoded_bytes"] - len(_BODY)) < 0.1 * len(_BODY)
+
+
+@pytest.mark.parametrize("name", sorted(_WRITTEN) + sorted(_BYTES))
+def test_a_written_payload_across_blocks_is_one(name):
+    block = encoded_module._BLOCK
+    text = {**_WRITTEN, **_BYTES}[name]
+    for start in (block - len(text) // 2, block - 3000, block - 70_000):
+        found, _ = _runs(b"\x11" * start + b"\x00" * 40 + text + b"\x00" * 40 + b"\x11" * block, block)
+        assert found["payloads"] == 1, (start, found)
+        assert abs(found["largest_decoded_bytes"] - len(_BODY)) < 0.3 * len(_BODY)
+
+
+@pytest.mark.parametrize("name", sorted(_BYTES))
+def test_a_spread_payload_may_end_the_file_anywhere(name):
+    for cut in range(9):
+        found, _ = _runs(_quiet(5000) + _BYTES[name][:len(_BYTES[name]) - cut])
+        assert found["payloads"] == 1, (cut, found)
+
+
+def test_a_net_string_heap_of_uuids_is_one_payload():
+    """Each string has its length before it and a flag after it."""
+    heap = b"".join(b"I" + str(uuid.UUID(bytes_le=u)).encode("utf-16-le") + b"\x00"
+                    for u in _each(_BODY, 16))
+    found, _ = _runs(_quiet(5000) + heap + _quiet(5000))
+    assert found["forms"] == ["a list of numbers"]
+
+
+def _pairs():
+    """A table of a character set's pairs: even as base85, one letter of
+    every two hardly changing."""
+    few, letters = random.Random(43), range(33, 127)
+    return b"".join(bytes((few.choice(letters), few.choice(row)))
+                    for row in (few.sample(letters, 14) for _ in range(80)) for _ in range(200))
+
+
+@pytest.mark.parametrize("name,data", [
+    ("prose", _quiet(60_000)),
+    ("prose, UTF-16", b"".join(bytes((b, 0)) for b in _quiet(60_000))),
+    ("names", b"\x00".join(b"_ZN%dstd6vectorIiSaIiEE%dpush_back_and_the_rest_of_it%dEv" % (i, i, i)
+                         for i in range(3000))),
+    ("sixteen-bit table", b"".join(struct.pack("<H", i % 251) for i in range(60_000))),
+    ("a small table that is as random", b"".join(
+        bytes((b, 0)) for _ in range(20) for b in random.Random(_).sample(range(256), 256))),
+    ("counting", b",".join(b"%d" % i for i in range(30_000))),
+    ("two hundred hashes", b"\x00".join(h.hex().encode() for h in _each(_BODY[:6400], 32))),
+    ("versions", b"\x00".join(b"1.%d.0.%d" % (i % 9, i) for i in range(8000))),
+    ("zeros", bytes(200_000)),
+    ("a character set", _pairs()),
+    ("minified code", b"function(a,b){return(a[b]||(a[b]={}))};" * 2000),
+    ("strings nearly as random as encrypted data", b"\x00".join(
+        _each(base64.b64encode(bytes(b % 190 for b in _BODY)), 200))),
+    ("base64 with a random stretch", base64.b64encode(
+        _quiet(60_000) + _BODY[:12_000] + _quiet(60_000))),
+    ("a small font in base85", base64.b85encode(_BODY[:9584])),
+])
+def test_what_ordinary_programs_carry_is_not_a_payload(name, data):
+    found, _ = _runs(_quiet(5000) + b"\x00" * 40 + data + b"\x00" * 40 + _quiet(5000))
+    assert found["payloads"] == 0, found
+
+
+@pytest.mark.parametrize("name,size,write_it", [
+    ("list", 8800, lambda d: b", ".join(b"0x%02x" % b for b in d).decode().encode("utf-16-le")),
+    ("zeros", 17_000, lambda d: b"".join(bytes((b, 0, 0, 0)) for b in d)),
+    ("base85", 13_800, lambda d: base64.b85encode(d).decode().encode("utf-16-le")),
+])
+def test_the_smallest_of_each_is_found_across_blocks(name, size, write_it):
+    text, block = write_it(_BODY[:size]), encoded_module._BLOCK
+    for part in range(1, 8):
+        start = block - len(text) * part // 8
+        found, _ = _runs(b"\x11" * start + b"\x00" * 40 + text + b"\x00" * 40 + b"\x11" * block, block)
+        assert found["payloads"] == 1, (part, found)
+
+
+def test_a_few_letters_beside_a_decimal_list_do_not_make_it_hexadecimal():
+    text = b"deadbeef, facade, " + _WRITTEN["decimal"]
+    assert encoded_module._numbers(text)[-1000:] == _BODY[-1000:]
+
+
+def _written_zip(*members):
+    return b"\x00".join(_each(base64.b64encode(_zip_bytes(list(members))) + b"=" * 200, 200))
+
+
+def test_an_archive_written_as_text_is_judged_by_its_files():
+    script = ("a.py", b"\n".join(b"def f%d(x): return x * %d" % (i, i * i) for i in range(6000)))
+    assert _runs(b"\x00" + _written_zip(script) + b"\x00")[0]["payloads"] == 0
+    for other in (("b.txt", b"MZ" + b"\x00" * 100), ("c.txt", b"\x7fELF" + b"\x00" * 100),
+                  ("d.txt", _BODY[:9000])):
+        assert _runs(b"\x00" + _written_zip(script, other) + b"\x00")[0]["payloads"] == 1, other[0]
+
+
+def test_letters_after_a_base64_payload_do_not_hide_it():
+    text = base64.b64encode(_BODY[:39_999]) + b"A" * 400_000
+    assert _runs(b"\x00" + text + b"\x00")[0]["payloads"] == 1
+
+
+@pytest.mark.parametrize("name,unit", [
+    ("base64, no gaps", b"QUJD"), ("zeros between", b"\x01\x00" * 700 + b"\x01\x01"),
+    ("numbers that stop", b"12," * 1300 + b"zz"), ("long gaps", b"ab" + b" " * 17),
+    ("strings that stop", b"QUJD" * 12 + b"\x01" * 17), ("dense that stops", b"!z$Q" * 4000 + b" "),
+    ("half bytes that stop", b"\x01\x02" * 4000 + b"\x7f"), ("wide", b"A\x00B\x00C\x00\x01\x01"),
+    ("base64 that stops", b"QUJD" * 1360 + b"\x01"), ("wide that stops", b"Q\x00" * 5400 + b"\x01\x01"),
+    ("numbers that nearly end", b"12," * 1365 + b"zz"),
+])
+def test_no_shape_takes_long_over_text_made_to_be_slow(name, unit):
+    """One pattern tried again at every letter took 80 s over 100 KB."""
+    data = unit * ((2 << 20) // len(unit))
+    started = time.process_time()
+    _runs(data, 1 << 20)
+    assert time.process_time() - started < 6
+
+
+def test_a_payload_in_uuids_in_a_program_is_held(write):
+    report = analyse(write("a.exe", _carrying(_WRITTEN["uuids"])))
+    finding = _pe_keys(report)["encoded_data"]
+    assert finding["severity"] == "medium"
+    assert {e["name"]: e["value"] for e in finding["evidence"]}["forms"] == "a list of numbers"
+
+
+def _full_disk(monkeypatch, room):
+    """Files opened for writing hold `room` bytes between them."""
+    left = [room]
+    real = Path.open
+
+    class Out:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.handle.close()
+
+        def write(self, block):
+            if len(block) > left[0]:
+                raise OSError(errno.ENOSPC, "No space left on device", self.handle.name)
+            left[0] -= len(block)
+            return self.handle.write(block)
+
+    def opened(self, mode="r", *args, **kwargs):
+        handle = real(self, mode, *args, **kwargs)
+        return Out(handle) if mode == "wb" else handle
+
+    monkeypatch.setattr(Path, "open", opened)
+
+
+def test_a_full_disk_is_not_a_clean_file(write, monkeypatch, capsys):
+    path = write("a.zip", _zip_bytes([("readme.txt", b"words " * 3000), ("b.txt", b"more " * 3000)]))
+    assert cli.main(["scan", str(path), "-q"]) == 0
+    _full_disk(monkeypatch, 100)
+    assert cli.main(["scan", str(path), "-q"]) == 2
+    assert "could not be analysed in full" in capsys.readouterr().err
+    report = analyse(path)
+    assert report.severity == "info" and report.is_unfinished
+    assert report.unfinished == ["archive.unpacking"]
+    assert "2 member(s)" in report.thin()["archive.unpacking"]
+    assert json.loads(report.to_json())["unfinished"] == ["archive.unpacking"]
+
+
+@needs_pefile
+def test_a_member_that_does_not_fit_costs_only_itself(write, monkeypatch):
+    path = write("a.zip", _zip_bytes([("big.bin", b"words " * 30_000), ("b.exe", _HELD)]))
+    _full_disk(monkeypatch, 100_000)
+    given_back, real = [], archives_module.shutil.rmtree
+    monkeypatch.setattr(archives_module.shutil, "rmtree",
+                        lambda path, **kw: (given_back.append(path), real(path, **kw)))
+    report = analyse(path)
+    assert any(Path(slot).name == "000001" for slot in given_back)
+    assert [c.filename for c in report.children] == ["b.exe"]
+    assert report.severity == "medium" and report.is_unfinished
+    assert cli.main(["scan", str(path), "-q"]) == 1     # what was found comes first
+
+
+def test_no_memory_for_an_archive_is_not_a_clean_file(write, monkeypatch):
+    def refuse(*args):
+        raise MemoryError
+    monkeypatch.setattr(archives_module.ArchiveExtractor, "_zip", refuse)
+    assert analyse(write("a.zip", _zip_bytes([("b.txt", b"words")]))).unfinished == ["archive.unpacking"]
+
+
+def test_no_report_says_where_this_computer_unpacks(write, monkeypatch):
+    path = write("a.zip", _zip_bytes([("b.exe", _HELD)]))
+    _full_disk(monkeypatch, 0)
+    report = analyse(path)
+    text = report.to_json().replace(json.dumps(report.path), "") + json.dumps(list(envelope_module.envelopes_for(report)))
+    assert "No space left" in text and "maltriage-" not in text
+
+
+def test_nowhere_to_unpack_leaves_the_rest_of_the_scan(tmp_path, monkeypatch):
+    (tmp_path / "a.zip").write_bytes(_zip_bytes([("b.txt", b"words")]))
+    (tmp_path / "c.txt").write_bytes(b"words")
+    def refuse(*args, **kwargs):
+        raise PermissionError(errno.EACCES, "Permission denied", "/somewhere/maltriage-x")
+    monkeypatch.setattr("maltriage.pipeline.tempfile.TemporaryDirectory", refuse)
+    archive, words = analyse_directory(tmp_path)
+    assert archive.unfinished == ["staging"] and "somewhere" not in archive.to_json()
+    assert archive.data["archive"]["member_count"] == 1
+    assert not words.is_unfinished
+    assert cli.main(["scan", str(tmp_path), "-q"]) == 2
+
+
+def test_what_an_antivirus_took_is_not_a_clean_file(write, monkeypatch):
+    from maltriage import pipeline
+    path = write("a.zip", _zip_bytes([("in.zip", _zip_bytes([("b.txt", b"words")]))]))
+    real = pipeline._recurse
+    def taken(report, *args):
+        if report.filename == "in.zip":
+            for member in report.data["archive"]["staged"]:
+                Path(member["path"]).unlink()
+        real(report, *args)
+    monkeypatch.setattr(pipeline, "_recurse", taken)
+    report = analyse(path)
+    assert not report.unfinished and report.is_unfinished
+    assert cli.main(["scan", str(path), "-q"]) == 2
+
+
+def test_what_a_file_does_to_a_parser_is_not_the_computers_doing():
+    from maltriage.models import machine_fault
+    virus = OSError(errno.EINVAL, "virus")
+    virus.winerror = 225
+    for exc, expected in ((gzip.BadGzipFile("not gzip"), False), (ValueError("x"), False),
+                          (OSError(errno.EINVAL, "seek"), False), (OSError("no number"), False),
+                          (MemoryError(), True), (OSError(errno.ENOSPC, "full"), True),
+                          (PermissionError(errno.EACCES, "no"), True), (virus, True)):
+        assert machine_fault(exc) is expected, exc
+
+
+@pytest.mark.parametrize("module", ["__main__.py", "cli.py"])
+def test_an_old_python_is_told_so(module, monkeypatch, capsys):
+    source = (Path(encoded_module.__file__).parent / module).read_text(encoding="utf-8")
+    monkeypatch.setattr(sys, "version_info", (3, 8, 10))
+    with pytest.raises(SystemExit) as left:
+        exec(compile(source, module, "exec"), {"__name__": "maltriage.x", "__package__": "maltriage"})
+    assert left.value.code == 2
+    assert "needs Python 3.10 or newer, and this is 3.8" in capsys.readouterr().err

@@ -1,5 +1,68 @@
 # Changelog
 
+## Version 0.7.36 - a payload written some other way
+
+### What was missed
+
+A program carrying an encrypted payload as text was held only when the text
+was one run of base64. The same payload as hexadecimal, in the URL-safe
+alphabet, in base85, cut into short strings, as a list of numbers, as UUIDs,
+IP or MAC addresses, with a zero after every byte or as two halves of each
+byte was said to be nothing, wherever in the program it was put. Several of
+these are what published loader generators write.
+
+### The change
+
+`encoded_data` (`medium`) now covers all of them, in ASCII and UTF-16, across
+the strings of a .NET program too. Text is read back and judged as the bytes
+it stands for, 4 KiB at a time, so that what lies beside it does not matter.
+Base85 is judged as it stands: every program has an alphabet of its own for
+it, and nothing written is that even.
+
+Measured on 4,604 distinct Windows programs from 416 public packages (10.4
+GB), a set scanned for the first time for this release: 4 hold base64 that
+v0.7.35 holds already, and the new shapes add none. What they had to be told from:
+
+- tables of 16-bit numbers and lists of hashes, which are as random as a
+  payload but small, or go up in equal steps;
+- PySide's own Python files, a ZIP in base64 strings. An archive in text is
+  judged by its files: one that runs, is encrypted or is random-looking
+  itself makes it a payload;
+- character set tables in the `iconv` library, as even as base85, where every
+  other letter hardly changes;
+- a 12 KB font in base85 in the Dear ImGui library, by its size;
+- WebAssembly in base64 in Node.js, random-looking for 11 KiB at most.
+
+Letters added after a base64 payload to bring its average down no longer
+hide it. The search is linear in what it reads: an earlier draft of one
+pattern, tried again at every letter, took 80 s over 100 KB.
+
+Still not held: a payload written as words, one with something other than
+zeros between its bytes, strings of under 48 letters, base85 under 16 KiB,
+numbers under 8 KiB and zeros between under 16 KiB.
+
+The extractor's data changed with it: `base64_payloads` is `payloads`, and
+each span and the finding's evidence say which form it was written in.
+
+### Also: a full disk is not a clean file
+
+With no room to unpack an archive the report said `incomplete` and the exit
+code was 0, the same as for a clean file. A scan this computer cut short now
+exits 2, unless something was found, which is still 1. That covers a full
+disk, no memory, no temporary directory, and members an antivirus removed
+before they were read, which Windows users will see most. A member that does
+not fit costs only itself: the ones after it are still unpacked. Reports
+list what was cut short in `unfinished` (schema 1.8).
+
+Error texts in the JSON report could quote the temporary directory. The
+envelope had them removed; now they are not written.
+
+### Also: installing on Linux
+
+- `setuptools>=68` was wrong: the package's licence field needs 77.
+- Python 3.8 failed on a `TypeError`. It is told that 3.10 is needed.
+- The README says how to install on Ubuntu, and which versions were tried.
+
 ## Version 0.7.35 - a big payload, and archives that do not hold together
 
 ### What was missed
