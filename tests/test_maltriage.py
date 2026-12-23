@@ -6119,6 +6119,7 @@ def test_a_payload_stuffed_after_the_signature_is_scored_and_held(write):
     assert _pe_hotspot(report)["severity"] == "medium"
 
 
+@needs_pefile
 @pytest.mark.parametrize("encoding", ["xor", "base64"])
 def test_a_quiet_payload_after_the_signature_is_held_by_its_size(write, encoding):
     plain = _quiet(96 * 1024)
@@ -7827,8 +7828,8 @@ def test_relationships_are_read_only_in_a_document(write):
 
 
 def test_a_truncated_listing_cannot_prove_there_is_no_remote_template(write):
-    parts = _OOXML_PARTS + [(f"word/media/image{n}.png", b"\x89PNG\r\n\x1a\n" + bytes(64))
-                            for n in range(40)]
+    # Pictures would be opened last, and the template found (v0.7.35).
+    parts = _OOXML_PARTS + [(f"word/_rels/part{n}.xml.rels", _rels()) for n in range(40)]
     parts.append(("word/_rels/settings.xml.rels",
                   _rels(("attachedTemplate", "https://e/t", True))))
     report = analyse(write("report.docx", _zip_bytes(parts)),
@@ -11740,11 +11741,13 @@ def test_a_data_section_holding_its_bss_is_not_an_unpacking_stub(write):
     assert "virtual_size_mismatch" not in _pe_keys(analyse(write("a.exe", pe)))
 
 
+@needs_pefile
 def test_a_code_section_that_swells_in_memory_is_still_the_stub(write):
     pe = build_pe(sections=[(".text", SECTION_CODE, b"\x90" * 0x200, 0x8000)])
     assert _pe_keys(analyse(write("a.exe", pe)))["virtual_size_mismatch"]["severity"] == "medium"
 
 
+@needs_pefile
 def test_a_net_assembly_without_imports_is_managed_not_packed(write):
     """.NET Core assemblies have no import table and, as DLLs, no entry
     point; they were the `no_imports` hits on Program Files."""
@@ -11755,6 +11758,7 @@ def test_a_net_assembly_without_imports_is_managed_not_packed(write):
     assert "no_imports" not in keys and keys["managed_assembly"]["severity"] == "info"
 
 
+@needs_pefile
 @pytest.mark.parametrize("shape", ["no_metadata", "bad_size"])
 def test_a_clr_directory_alone_does_not_buy_a_native_file_out(write, shape):
     pe = build_pe(clr=shape, entry_point=0, characteristics=0x2102)
@@ -11763,6 +11767,7 @@ def test_a_clr_directory_alone_does_not_buy_a_native_file_out(write, shape):
     assert "no_imports" in _pe_keys(report)
 
 
+@needs_pefile
 def test_a_section_declared_as_code_counts_even_if_not_marked_executable(write):
     """A stub can flip a section's protection at runtime; what the section
     says it holds is code, and that is where code is unpacked to."""
@@ -12551,6 +12556,7 @@ def test_a_sections_span_ends_where_the_loader_stops_mapping():
     assert end - start == (code + 4095) // 4096 * 4096 < code + 96 * 1024
 
 
+@needs_pefile
 def test_a_payload_past_a_cool_sections_virtual_size_is_held(write):
     """Hidden in a large ordinary section, past what is mapped: until v0.7.30
     its hot windows counted as inside a standard section, constants a
@@ -12569,6 +12575,7 @@ def test_the_same_payload_mapped_is_still_judged_as_constants(write):
     assert not any(f["key"] == "unmapped_section_data" for f in report.findings)
 
 
+@needs_pefile
 def test_a_stub_with_most_of_the_file_past_its_virtual_size_is_held(write):
     report = analyse(write("a.exe", _hidden_pe(random.Random(3).randbytes(512 * 1024),
                                                stub=True)))
@@ -12576,6 +12583,7 @@ def test_a_stub_with_most_of_the_file_past_its_virtual_size_is_held(write):
     assert held & {"section_entropy_high", "entropy_hotspot"}
 
 
+@needs_pefile
 def test_padding_past_the_virtual_size_is_not_named(write):
     report = analyse(write("a.exe", _hidden_pe(bytes(64 * 1024))))
     assert not any(f["key"] == "unmapped_section_data" for f in report.findings)
@@ -12583,12 +12591,14 @@ def test_padding_past_the_virtual_size_is_not_named(write):
     assert text["unmapped_bytes"] >= 60 * 1024
 
 
+@needs_pefile
 def test_quiet_data_past_the_virtual_size_is_named_as_information(write):
     report = analyse(write("a.exe", _hidden_pe(_quiet(64 * 1024))))
     hidden = next(f for f in report.findings if f["key"] == "unmapped_section_data")
     assert hidden["severity"] == "info"
 
 
+@needs_pefile
 def test_a_large_section_alignment_does_not_stretch_what_is_mapped(write):
     """SectionAlignment is the sample's to set; the page is the rounding."""
     pe = bytearray(_hidden_pe(random.Random(4).randbytes(96 * 1024)))
@@ -14762,6 +14772,7 @@ def _sha256_of(data):
     return hashlib.sha256(data).hexdigest()
 
 
+@needs_pefile
 @pytest.mark.parametrize("length", [0] + sorted(_XOR_KEYS))
 def test_a_carried_program_is_analysed_as_the_program_it_is(write, length):
     """Byte for byte, whatever it was under: the member is the program."""
@@ -15026,3 +15037,571 @@ def test_a_program_that_will_not_be_opened_explains_nothing(write, config, depth
     report = analyse(write("a.exe", _with_overlay(_warm_program())),
                      config={**DEFAULT_CONFIG, **config}, _depth=depth)
     assert _pe_hotspot(report)["severity"] == "medium"
+
+
+# v0.7.35: an installer's data, told from a payload by its own structure.
+
+from maltriage import installers as installers_module
+from maltriage import zips as zips_module
+from maltriage.resources import bytes_reader
+
+_STUB = build_pe(imports=DEMO_IMPORTS)
+_BLOB = random.Random(50).randbytes(100_000)
+
+
+def _nsis_data(data, length=None):
+    head = struct.pack("<I", 0) + b"\xef\xbe\xad\xdeNullsoftInst" + struct.pack(
+        "<II", 512, len(data) + 28 if length is None else length)
+    return head + data
+
+
+def _inno_table(version, total, offsets, spoil=0):
+    head = b"rDlPtS\xcd\xe6\xd7\x7b\x0b\x2a" + struct.pack("<I", version)
+    program, first, second = offsets
+    body = (struct.pack("<IIIIII", total, program, 9, 9, first, second) if version == 1
+            else struct.pack("<qqIIqqI", total, program, 9, 9, first, second, 0))
+    return head + body + struct.pack("<I", zlib.crc32(head + body) ^ spoil)
+
+
+def _inno_setup(data, version=1, spoil=0, claim=None):
+    """An Inno Setup program around `data`. The table is a resource, so where
+    the data starts has to be known first: it does not move it."""
+    def build(table):
+        return build_pe(imports=DEMO_IMPORTS, overlay=data,
+                        resources=[(10, b"another", 7), (10, table, 11111)])
+    start = len(build(_inno_table(version, 0, (0, 0, 0)))) - len(data)
+    return build(_inno_table(version, start + (len(data) if claim is None else claim),
+                             (start, start + 9, start + 50), spoil))
+
+
+def _burn_program(containers, between=b"", magic=0x00F14300, sizes=None, off=0):
+    def build(stub, signature):
+        section = struct.pack("<II16s6I", magic, 2, bytes(16), stub, 0, signature, len(between),
+                              1, len(containers)) + struct.pack(
+            f"<{len(containers)}I", *(sizes or [len(c) for c in containers]))
+        return build_pe(imports=DEMO_IMPORTS, sections=[
+            (".text", SECTION_CODE, _quiet(0x400)), (".wixburn", SECTION_RDATA, section)],
+            overlay=containers[0] + between + b"".join(containers[1:]))
+    stub = len(build(0, 0)) - sum(map(len, containers)) - len(between)
+    return build(stub + off, stub + len(containers[0]) if between else 0)
+
+
+def _seven_zip_data(data, spoil=0):
+    rest = struct.pack("<QQI", len(data) - 20, 20, 0)
+    return (b"7z\xbc\xaf\x27\x1c\x00\x04" + struct.pack("<I", zlib.crc32(rest) ^ spoil)
+            + rest + data)
+
+
+def _rar5_data(data, end=True, encrypted=False):
+    def vint(value):
+        out = bytearray()
+        while value > 0x7F:
+            out.append(value & 0x7F | 0x80)
+            value >>= 7
+        return bytes(out) + bytes([value])
+
+    def block(body):
+        body = vint(len(body)) + body
+        return struct.pack("<I", zlib.crc32(body)) + body
+    return (b"Rar!\x1a\x07\x01\x00" + (block(b"\x04\x00\x00") if encrypted else b"")
+            + block(b"\x01\x00\x00") + block(b"\x02\x02" + vint(len(data)) + b"\x00") + data
+            + (block(b"\x05\x00\x00") if end else b""))
+
+
+def _rar4_data(data, end=True):
+    def block(kind, flags, rest=b""):
+        body = struct.pack("<BHH", kind, flags, 7 + len(rest)) + rest
+        return struct.pack("<H", zlib.crc32(body) & 0xFFFF) + body
+    return (b"Rar!\x1a\x07\x00" + block(0x73, 0, bytes(6))
+            + block(0x74, 0x8000, struct.pack("<I", len(data)) + bytes(21) + b"a") + data
+            + (block(0x7B, 0x4000) if end else b""))
+
+
+def _shifted_zip(prefix):
+    """A ZIP whose offsets count from the start of the program before it."""
+    out = io.BytesIO(prefix)
+    out.seek(0, 2)
+    with zipfile.ZipFile(out, "a") as z:
+        z.writestr("a.bin", _BLOB)
+    return out.getvalue()
+
+
+def _zip_data():
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        z.writestr("a.bin", _BLOB)
+    return out.getvalue()
+
+
+_INSTALLERS = {
+    "nsis": lambda: _STUB + _nsis_data(_BLOB),
+    "inno 1": lambda: _inno_setup(_BLOB, 1),
+    "inno 2": lambda: _inno_setup(_BLOB, 2),
+    "burn": lambda: _burn_program([build_cab([("a", _BLOB)])]),
+    "burn, signed before its second container": lambda: _burn_program(
+        [build_cab([("a", b"ui")]), build_cab([("b", _BLOB)])], between=bytes(range(64))),
+    "7-zip": lambda: _STUB + _seven_zip_data(_BLOB),
+    "7-zip after its settings": lambda: _STUB + b";!@Install@!UTF-8!\r\n" + _seven_zip_data(_BLOB),
+    "rar 5": lambda: _STUB + _rar5_data(_BLOB),
+    "rar 4": lambda: _STUB + _rar4_data(_BLOB),
+    "rar 2, with no end block": lambda: _STUB + _rar4_data(_BLOB, end=False),
+    "cabinet": lambda: _STUB + build_cab([("a", _BLOB)]),
+    "zip": lambda: _STUB + _zip_data(),
+    "zip counted from the program": lambda: _shifted_zip(_STUB),
+    "pyinstaller": lambda: _STUB + build_pyinstaller([("a", "s", _BLOB, False)]),
+    "program": lambda: _STUB + build_pe(imports=DEMO_IMPORTS, sections=[
+        (".text", SECTION_CODE, _quiet(0x20000)), (".rdata", SECTION_RDATA, _BLOB)]),
+}
+
+
+@needs_pefile
+@pytest.mark.parametrize("name", list(_INSTALLERS))
+def test_an_installers_own_data_is_not_a_payload_and_what_follows_it_is(write, name):
+    program = _INSTALLERS[name]()
+    assert "unexplained_overlay" not in _pe_keys(analyse(write("a.exe", program)))
+    # Past the end the format gives. RAR 2 has none to give.
+    if name in ("rar 2, with no end block", "pyinstaller"):
+        return
+    report = analyse(write("b.exe", program + random.Random(51).randbytes(80_000)))
+    assert _pe_keys(report)["unexplained_overlay"]["severity"] == "medium"
+    first = report.data["pe"]["overlay"]["first_hot_offset"]
+    if name.startswith("zip"):
+        return      # its end record is out of reach, so none of it is explained
+    assert abs(first - len(program)) < 8192
+
+
+_PRETENDERS = {
+    "nothing at all": lambda: _STUB + _BLOB,
+    "nsis longer than the file": lambda: _STUB + _nsis_data(_BLOB, length=len(_BLOB) + 29),
+    "nsis that claims little": lambda: _STUB + _nsis_data(_BLOB, length=600),
+    "nsis signature later on": lambda: _STUB + _BLOB[:64] + _nsis_data(_BLOB),
+    "inno with a wrong crc": lambda: _inno_setup(_BLOB, spoil=1),
+    "inno past the end": lambda: _inno_setup(_BLOB, claim=len(_BLOB) + 1),
+    "inno that claims little": lambda: _inno_setup(_BLOB, claim=600),
+    "burn with another magic": lambda: _burn_program([_BLOB], magic=1),
+    "burn that ends elsewhere": lambda: _burn_program(
+        [build_cab([("a", b"x")]), build_cab([("b", _BLOB)])], off=8),
+    "burn around no cabinet": lambda: _burn_program([_BLOB]),
+    "7-zip with a wrong crc": lambda: _STUB + _seven_zip_data(_BLOB, spoil=1),
+    "7-zip cut short": lambda: _STUB + _seven_zip_data(_BLOB)[:-1],
+    "rar 5 with no end": lambda: _STUB + _rar5_data(_BLOB, end=False),
+    "rar 5 with encrypted headers": lambda: _STUB + _rar5_data(_BLOB, encrypted=True),
+    "rar magic only": lambda: _STUB + b"Rar!\x1a\x07\x01\x00" + _BLOB,
+    "cabinet magic only": lambda: _STUB + b"MSCF\x00\x00\x00\x00" + _BLOB,
+    "zip magic only": lambda: _STUB + b"PK\x03\x04" + _BLOB,
+}
+
+
+@needs_pefile
+@pytest.mark.parametrize("name", list(_PRETENDERS))
+def test_what_only_looks_like_an_installers_data_is_held(write, name):
+    found = _pe_keys(analyse(write("a.exe", _PRETENDERS[name]())))
+    assert found["unexplained_overlay"]["severity"] == "medium"
+
+
+@needs_pefile
+def test_how_much_random_data_it_takes_and_that_padding_does_not_hide_it(write):
+    limit = DEFAULT_CONFIG["pe_unexplained_overlay_bytes"]
+    keys = lambda overlay, **kw: _pe_keys(analyse(write("a.exe", _STUB + overlay), **kw))
+    assert "unexplained_overlay" in keys(_BLOB[:limit])
+    assert "unexplained_overlay" not in keys(_BLOB[:limit - 4096])
+    assert "unexplained_overlay" not in keys(_quiet(400_000))
+    padded = b"".join(_BLOB[at:at + 16384] + bytes(65536) for at in range(0, 98304, 16384))
+    assert "unexplained_overlay" in keys(padded)
+    config = {**DEFAULT_CONFIG, "pe_unexplained_overlay_bytes": 1 << 20}
+    assert "unexplained_overlay" not in keys(_BLOB, config=config)
+
+
+@needs_pefile
+def test_a_signature_after_the_payload_is_not_part_of_it(write):
+    program = build_pe(imports=DEMO_IMPORTS, overlay=_BLOB,
+                       certificate=build_signature(os.urandom(0x1800)))
+    overlay = analyse(write("a.exe", program)).data["pe"]["overlay"]
+    assert overlay["unexplained_bytes"] == len(_BLOB)
+
+
+def test_the_recognisers_survive_anything():
+    """Every length, offset and count in them comes from the file."""
+    rng = random.Random(52)
+    for name, build in _INSTALLERS.items():
+        data = build()
+        starts = [at for at in range(0, len(data), 0x200)][:12]
+        for _ in range(40):
+            spoiled = bytearray(data[:rng.randrange(len(data))] if rng.random() < .3 else data)
+            for _ in range(rng.randrange(1, 9)):
+                if spoiled:
+                    at = min(len(spoiled) - 1, rng.choice(starts) + rng.randrange(96))
+                    spoiled[at] = rng.choice((0, 0xFF, 0x7F, 0x80, rng.randrange(256)))
+            start = rng.choice(starts)
+            for kind, low, high in installers_module.explain(
+                    bytes_reader(bytes(spoiled)), start, len(spoiled),
+                    inno_table=bytes(spoiled[start:start + 64]),
+                    burn_section=bytes(spoiled[start:start + 512])):
+                assert start <= low <= high <= len(spoiled), (name, kind)
+
+
+@pytest.mark.parametrize("name", ["gif", "icon", "png"])
+def test_base64_of_a_picture_that_starts_a_letter_late_is_a_picture(name):
+    """.NET writes a string's length before it, and the length can be a
+    base64 letter, which shifts what the run decodes to."""
+    noise = random.Random(53).randbytes(9000)
+    png = build_png(zlib.compress(noise))
+    blocks = b"".join(bytes([len(p)]) + p for p in
+                      (noise[i:i + 255] for i in range(0, len(noise), 255)))
+    data = {"png": png, "icon": build_ico([_quiet(0x428), png]),
+            "gif": b"GIF89a" + struct.pack("<HHBBB", 90, 90, 0, 0, 0) + b"\x2c"
+                   + struct.pack("<HHHHB", 0, 0, 90, 90, 0) + b"\x08" + blocks + b"\x00\x3b"}[name]
+    for early in (b"", b"A", b"zQ", b"b0c"):
+        assert _runs(b"\x00" + early + base64.b64encode(data) + b"\x00")[0]["base64_payloads"] == 0
+
+
+def test_an_icon_does_not_hide_what_its_frames_do_not_cover():
+    noise = random.Random(54).randbytes(9000)
+    icon = build_ico([_quiet(0x428), _quiet(0x428)])
+    gap = bytearray(icon[:-0x428] + noise + icon[-0x428:])
+    struct.pack_into("<I", gap, 6 + 16 + 12, len(gap) - 0x428)
+    for data in (icon + noise, bytes(gap), build_ico([_quiet(0x428), noise])):
+        assert _runs(b"\x00" + base64.b64encode(data) + b"\x00")[0]["base64_payloads"] == 1
+
+
+# v0.7.35: what a container's budget is spent on, and programs padded past a limit.
+
+_HELD = build_pe(imports=DEMO_IMPORTS, sections=[
+    (".text", SECTION_CODE, _quiet(0x400)), (".data", SECTION_DATA, random.Random(60).randbytes(0x4000))])
+
+
+_CONTAINERS = {
+    "zip": _zip_bytes, "tar": _tar_bytes, "cab": build_cab,
+    "iso": lambda files: build_iso([(name, data, False) for name, data in files]),
+    "resource": lambda files: build_pe(imports=DEMO_IMPORTS, resources=[(10, _zip_bytes(files))]),
+    "pyinstaller": lambda files: _STUB + build_pyinstaller(
+        [(name, "x", data, False) for name, data in files]),
+}
+
+
+@needs_pefile
+@pytest.mark.parametrize("kind", list(_CONTAINERS))
+@pytest.mark.parametrize("limit", ["archive_max_entries", "archive_max_total_bytes"])
+def test_junk_in_front_does_not_use_up_the_budget(write, kind, limit):
+    """1,500 text files before a dropper were all that was opened."""
+    junk = [(f"{n}.txt", b"x" * 3000) for n in range(40)]
+    config = {**DEFAULT_CONFIG, limit: {"archive_max_entries": 16,
+                                        "archive_max_total_bytes": 60_000}[limit]}
+    path = write("a.bin", _CONTAINERS[kind](junk + [("setup.exe", _HELD)]))
+    report = analyse(path, config=config)
+    assert report.data["archive"]["truncated"] is True
+    assert report.data["archive"]["unopened_files"] == 0
+    assert any(f["key"] == "section_entropy_high" for c in report.children for f in c.findings)
+    # What the opened files hold is opened too, whatever is beside them.
+    path = write("b.bin", _CONTAINERS[kind](junk + [("inner.zip", _zip_bytes([("a.exe", _HELD)]))]))
+    inner = next(c for c in analyse(path, config=config).children
+                 if c.data["filetype"]["family"] == "zip")
+    assert any(f["key"] == "section_entropy_high" for f in inner.children[0].findings)
+
+
+def test_a_container_the_budget_covers_is_opened_in_its_own_order(write):
+    files = [("b.txt", b"b"), ("a.exe", b"MZ"), ("c.doc", b"c")]
+    report = analyse(write("a.zip", _zip_bytes(files)))
+    assert [c.path.split("!/")[1] for c in report.children] == ["b.txt", "a.exe", "c.doc"]
+    assert not any(f["key"] == "archive_unopened_files" for f in report.findings)
+
+
+@pytest.mark.parametrize("kind", ["zip", "tar", "cab", "iso"])
+def test_what_could_run_and_was_not_opened_is_counted(write, kind):
+    files = ([(f"{n}.exe", b"MZ" + bytes([n]) * 9) for n in range(9)]
+             + [("a.txt", b"t"), ("b.dat", b"d"), ("c.doc", b"doc")])
+    report = analyse(write("a.bin", _CONTAINERS[kind](files)),
+                     config={**DEFAULT_CONFIG, "archive_max_entries": 6})
+    found = next(f for f in report.findings if f["key"] == "archive_unopened_files")
+    assert found["severity"] == "low"
+    assert report.data["archive"]["unopened_files"] == 4        # three programs and the .doc
+    assert len(report.children) == 6
+    assert not any(key.startswith("_") for key in report.data["archive"])
+
+
+def test_encrypted_files_are_not_counted_as_left_unopened(write):
+    data = bytearray(_zip_bytes([(f"{n}.exe", b"MZ%d" % n) for n in range(8)]))
+    for mark, at in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+        for match in re.finditer(re.escape(mark), bytes(data)):
+            data[match.start() + at] |= 1
+    report = analyse(write("a.zip", bytes(data)),
+                     config={**DEFAULT_CONFIG, "archive_max_listed_entries": 3})
+    assert report.data["archive"]["truncated"] is True
+    assert report.data["archive"]["unopened_files"] == 0
+
+
+@needs_pefile
+def test_a_program_padded_past_the_parse_limit_is_still_parsed(write):
+    """Loaders are padded to hundreds of megabytes to be passed over."""
+    path = write("a.exe", _HELD + bytes(1 << 20))
+    config = {**DEFAULT_CONFIG, "max_parse_bytes": 1 << 19}
+    report = analyse(path, config=config)
+    assert "pe" not in report.errors
+    assert _pe_keys(report)["section_entropy_high"]["severity"] == "medium"
+    refused = analyse(path, config={**config, "pe_max_parse_bytes": 1 << 19})
+    assert refused.errors["pe"].endswith("pe_max_parse_bytes=524288")
+
+
+@needs_pefile
+def test_the_overlay_is_read_for_a_bounded_number_of_bytes(write):
+    path = write("a.exe", _STUB + bytes(1 << 20) + _BLOB)
+    keys = lambda **kw: _pe_keys(analyse(path, config={**DEFAULT_CONFIG, **kw}))
+    assert "unexplained_overlay" in keys()
+    found = keys(pe_entropy_budget_bytes=1 << 19)
+    assert "unexplained_overlay" not in found
+    assert found["entropy_hotspot"]["severity"] == "medium"     # which reads all of it
+
+
+_WATCHED: dict = {"on": False, "events": []}
+_AUDITED = ("subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.spawn",
+            "os.startfile", "os.fork", "os.forkpty", "pty.spawn", "ctypes.dlopen",
+            "socket.__new__", "socket.connect", "socket.getaddrinfo", "urllib.Request")
+
+
+def _watch(event, args):
+    if _WATCHED["on"] and event in _AUDITED:
+        _WATCHED["events"].append(event)
+    if _WATCHED["on"] and event == "open" and args[1] and set(str(args[1])) & set("wax+"):
+        _WATCHED["events"].append(("write", str(args[0])))
+
+
+def test_nothing_is_run_no_connection_made_and_only_the_staging_folder_written(tmp_path):
+    """The promise the tool is trusted on, asked of the interpreter itself."""
+    samples, staging = tmp_path / "samples", tmp_path / "staging"
+    samples.mkdir()
+    staging.mkdir()
+    held = [("setup.exe", _HELD), ("run.vbs", b'CreateObject("WScript.Shell").Run "calc"')]
+    bodies = [_HELD, *(build() for build in _INSTALLERS.values()),
+              *(build(held) for build in _CONTAINERS.values())]
+    for number, body in enumerate(bodies):
+        (samples / f"{number}.exe").write_bytes(body)
+    analyse(samples / "0.exe")      # what is loaded once is loaded before
+    sys.addaudithook(_watch)
+    _WATCHED["on"] = True
+    try:
+        for path in sorted(samples.iterdir()):
+            analyse(path, config={**DEFAULT_CONFIG, "archive_staging_dir": str(staging)})
+    finally:
+        _WATCHED["on"] = False
+    written = [e[1] for e in _WATCHED["events"] if isinstance(e, tuple)]
+    assert [e for e in _WATCHED["events"] if isinstance(e, str)] == []
+    assert written and all(Path(name).is_relative_to(staging) for name in written)
+    assert list(staging.iterdir()) == []
+
+
+@pytest.mark.parametrize("kind", [zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA])
+def test_bzip2_and_lzma_members_are_read_whole_and_no_further(write, kind):
+    body = random.Random(61).randbytes(200_000) + b"words " * 100_000
+    report = analyse(write("a.zip", _zip_bytes([("a.bin", body)], kind)))
+    assert report.children[0].data["hashes"]["sha256"] == hashlib.sha256(body).hexdigest()
+    config = {**DEFAULT_CONFIG, "archive_max_member_bytes": 300_000}
+    report = analyse(write("b.zip", _zip_bytes([("a.bin", body)], kind)), config=config)
+    assert report.children[0].data["hashes"]["sha256"] == hashlib.sha256(
+        body[:300_000]).hexdigest()
+    assert report.data["archive"]["oversized_members"] == 1
+
+
+def test_a_member_cannot_choose_how_much_memory_it_is_read_with(monkeypatch, write):
+    """145 bytes asked for a 4 GiB dictionary."""
+    asked = []
+    real = zips_module.lzma.LZMADecompressor
+    monkeypatch.setattr(zips_module.lzma, "LZMADecompressor", lambda *args, **kw: (
+        asked.append(kw["filters"][0]["dict_size"]), real(*args, **kw))[1])
+    body = b"hello world " * 50
+    data = bytearray(_zip_bytes([("a.txt", body)], zipfile.ZIP_LZMA))
+    struct.pack_into("<I", data, 30 + 5 + 5, 0xFFFFFFFF)
+    report = analyse(write("a.zip", bytes(data)))
+    assert asked == [DEFAULT_CONFIG["archive_max_member_bytes"] + 1]
+    assert report.children[0].data["hashes"]["sha256"] == hashlib.sha256(body).hexdigest()
+
+
+@pytest.mark.parametrize("spoil", [lambda d: d[:70], lambda d: d[:39] + b"\xff" + d[40:]])
+def test_an_lzma_member_that_does_not_read_is_reported(write, spoil):
+    data = _zip_bytes([("a.txt", b"hello world " * 500)], zipfile.ZIP_LZMA)
+    end = data.index(b"PK\x01\x02")
+    broken = spoil(data[:end])
+    broken += bytes(end - len(broken)) + data[end:]
+    report = analyse(write("a.zip", broken))
+    assert report.data["archive"]["parse_errors"]
+
+
+def test_a_tar_is_opened_as_a_tar_and_nothing_else(write):
+    """A damaged one was tried as LZMA, its first name read as a header."""
+    data = bytearray(_tar_bytes([("0.txt", b"x" * 600)]))
+    data[148:156] = b"0000000\x00"
+    report = analyse(write("a.tar", bytes(data)))
+    assert report.data["filetype"]["family"] == "tar"
+    assert not any("xz" in e or "gz" in e for e in report.data["archive"]["parse_errors"])
+    assert report.data["archive"]["parse_errors"]
+
+
+# v0.7.35: archives that do not hold together.
+
+_TEXT = b"some text here " * 400
+
+
+def _spoiled(files, change, method=zipfile.ZIP_DEFLATED):
+    data = bytearray(_zip_bytes(files, method))
+    return bytes(change(data) or data)
+
+
+def _put(offset, value):
+    def change(data):
+        data[offset:offset + len(value)] = value
+    return change
+
+
+def _from_directory(name, at, value):
+    """Overwrite a field of `name`'s entry in the directory."""
+    def change(data):
+        entry = data.rindex(b"PK\x01\x02", 0, data.rindex(name))
+        data[entry + at:entry + at + len(value)] = value
+    return change
+
+
+def _drop_last_from_directory(data):
+    entry, end = data.rindex(b"PK\x01\x02"), data.rindex(b"PK\x05\x06")
+    kept = data[:entry] + data[end:]
+    at = kept.rindex(b"PK\x05\x06")
+    size = struct.unpack_from("<I", kept, at + 12)[0] - (end - entry)
+    struct.pack_into("<HHI", kept, at + 8, 1, 1, size)
+    return kept
+
+
+_BOTH = [("a.txt", _TEXT), ("b.exe", _HELD)]
+_STREAMED = 0x08
+
+
+def _streamed(files):
+    """A ZIP whose sizes follow the data, as one written to a pipe has."""
+    class Pipe(io.RawIOBase):
+        def __init__(self):
+            self.data = bytearray()
+
+        def writable(self):
+            return True
+
+        def write(self, piece):
+            self.data += piece
+            return len(piece)
+    pipe = Pipe()
+    with zipfile.ZipFile(pipe, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, body in files:
+            archive.writestr(name, body)
+    return bytes(pipe.data)
+
+
+_BROKEN = {
+    "zip, the first member's data": lambda: _spoiled(_BOTH, _put(35, b"\xff\xff\xff\xff")),
+    "zip, the first checksum": lambda: _spoiled(_BOTH, _put(40, b"?"), zipfile.ZIP_STORED),
+    "zip, a method nobody knows": lambda: _spoiled(_BOTH, _from_directory(b"a.txt", 10, b"\x63")),
+    "zip, an offset to nothing": lambda: _spoiled(_BOTH, _from_directory(b"a.txt", 42, b"\x05")),
+    "zip, two names for one file": lambda: _spoiled(_BOTH, _put(30, b"Z")),
+    "zip, the dropper's checksum": lambda: _spoiled(_BOTH, _from_directory(b"b.exe", 16, b"\1\2")),
+    "zip, the dropper's size": lambda: _spoiled(_BOTH, _from_directory(b"b.exe", 24, b"\1\0\0\0")),
+    "zip, said to be encrypted": lambda: _spoiled(_BOTH, _from_directory(b"b.exe", 8, b"\1")),
+    "zip, left out of the directory": lambda: _spoiled(_BOTH, _drop_last_from_directory),
+    "zip, no directory": lambda: _spoiled(_BOTH, lambda d: d[:d.index(b"PK\x01\x02")]),
+    "zip, no directory, sizes after": lambda: _streamed(_BOTH)[:-40],
+    "zip, data after its end": lambda: _zip_bytes(_BOTH) + bytes(70_000),
+    "zip joined to a zip": lambda: _zip_bytes(_BOTH[1:]) + _zip_bytes(_BOTH[:1]),
+    "streamed zip joined to a zip": lambda: _streamed(_BOTH[1:]) + _zip_bytes(_BOTH[:1]),
+    "tar, a header in the middle": lambda: _spoiled_tar(),
+    "tar joined to a tar": lambda: _tar_bytes(_BOTH[:1]) + _tar_bytes(_BOTH[1:]),
+    "tar cut short": lambda: _tar_bytes(_BOTH[1:] + [("c.txt", _TEXT * 4)])[:-12_000],
+    "gzip, its checksum": lambda: gzip.compress(_HELD)[:-8] + bytes(8),
+    "gzip cut short": lambda: gzip.compress(_HELD)[:-100],
+    "gzip, data after it": lambda: gzip.compress(_HELD) + b"more",
+    "gzip after an empty gzip": lambda: gzip.compress(b"") + gzip.compress(_HELD),
+}
+
+
+def _spoiled_tar():
+    data = bytearray(_tar_bytes([("0.txt", _TEXT), *_BOTH]))
+    data[512 + 6144 + 150] ^= 1
+    return bytes(data)
+
+
+@needs_pefile
+@pytest.mark.parametrize("name", list(_BROKEN))
+def test_one_bad_part_does_not_hide_the_rest_of_an_archive(write, name):
+    """One changed byte in any member left the whole archive unopened."""
+    report = analyse(write("a.bin", _BROKEN[name]()))
+    assert "archive" not in report.errors
+    held = [c for c in report.children if any(
+        f["key"] == "section_entropy_high" for f in c.findings)]
+    assert len(held) == 1, report.data["archive"]["parse_errors"]
+
+
+def test_a_sound_archive_says_nothing_of_the_kind(write):
+    for number, body in enumerate((_zip_bytes(_BOTH), _streamed(_BOTH), _tar_bytes(_BOTH),
+                                   gzip.compress(_HELD), gzip.compress(_HELD) + bytes(512),
+                                   _zip_bytes([("d/", b""), *_BOTH]))):
+        archive = analyse(write(f"{number}.bin", body)).data["archive"]
+        assert archive["parse_errors"] == [], number
+        assert not archive.get("unlisted_members") and not archive["damaged_members"]
+
+
+def test_files_a_zips_directory_does_not_list_are_named_as_such(write):
+    joined = _zip_bytes([("first.txt", _TEXT)]) + _zip_bytes([("second.txt", _TEXT)])
+    report = analyse(write("a.zip", joined))
+    assert sorted(c.path.split("!/")[1] for c in report.children) == ["first.txt", "second.txt"]
+    found = next(f for f in report.findings if f["key"] == "archive_unlisted_files")
+    assert found["severity"] == "low"
+    # A ZIP stored in a ZIP is that member's, and is opened as one.
+    inner = _zip_bytes([("x.txt", _TEXT)])
+    report = analyse(write("b.zip", _zip_bytes([("inner.zip", inner)], zipfile.ZIP_STORED)))
+    assert not any(f["key"] == "archive_unlisted_files" for f in report.findings)
+
+
+def test_a_zip_reader_and_zipfile_agree_on_sound_archives():
+    rng = random.Random(62)
+    for method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
+        files = [(f"{n}.bin", rng.choice((rng.randbytes(rng.randrange(90_000)),
+                                          bytes(rng.randrange(400_000)), b""))) for n in range(8)]
+        archive = zips_module.Archive(io.BytesIO(_zip_bytes(files, method)))
+        assert [m.name for m in archive.listed] == [name for name, _ in files]
+        assert archive.unlisted(10) == [] and archive.problems == []
+        for member, (_, body) in zip(archive.listed, files):
+            content = archive.contents(member, 1 << 20)
+            assert b"".join(iter(lambda: content.read(rng.randrange(1, 70_000)), b"")) == body
+            assert content.sound is True
+
+
+def test_an_empty_or_unreadable_tar_is_not_silent(write):
+    data = bytearray(_tar_bytes([("0.txt", b"x")]))
+    data[148:156] = b"0000000\x00"
+    archive = analyse(write("a.tar", bytes(data))).data["archive"]
+    assert any("no header in it reads" in note for note in archive["parse_errors"])
+
+
+@needs_pefile
+def test_a_pyinstaller_programs_own_script_is_opened_first(write):
+    """It has no extension, and is the program."""
+    members = [(f"lib{n}.dat", "x", bytes([n]) * 50, False) for n in range(30)]
+    program = _STUB + build_pyinstaller(members + [("main", "s", b"the script", False)])
+    report = analyse(write("a.exe", program), config={**DEFAULT_CONFIG, "archive_max_entries": 8})
+    assert report.children[0].path.endswith("!/main")
+
+
+def test_a_checksum_or_size_that_does_not_hold_is_said(write):
+    for name in ("zip, the dropper's checksum", "zip, the dropper's size", "gzip, its checksum"):
+        archive = analyse(write("a.bin", _BROKEN[name]())).data["archive"]
+        assert archive["unsound_members"] == 1, name
+        assert any("checksum" in note for note in archive["parse_errors"])
+
+
+def test_a_hidden_file_is_found_wherever_a_block_ends(monkeypatch):
+    joined = _zip_bytes([("first.txt", _TEXT)]) + _zip_bytes([("second.txt", b"x")])
+    for block in (64, 65, 66, 67, 97, 4096):
+        monkeypatch.setattr(zips_module, "_BLOCK", block)
+        for lead in (*range(4), *range(58, 70)):
+            archive = zips_module.Archive(io.BytesIO(bytes(lead) + joined))
+            assert [m.name for m in archive.unlisted(9)] == ["first.txt"], (block, lead)
+
+
+def test_the_search_for_hidden_files_is_bounded():
+    marks = b"PK\x03\x04" * 70_000 + _zip_bytes([("a.txt", b"x")])
+    archive = zips_module.Archive(io.BytesIO(marks))
+    assert archive.unlisted(9) == []
+    assert any("not all of it was searched" in note for note in archive.problems)

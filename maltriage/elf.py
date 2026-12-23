@@ -84,6 +84,7 @@ class ElfExtractor(RandomAccessExtractor):
     """
 
     name = "elf"
+    ceiling = "elf_max_parse_bytes"
 
     def applies_to(self, path: Path, ctx: dict[str, Any], config: dict[str, Any]) -> bool:
         return ctx.get("family") == "elf"

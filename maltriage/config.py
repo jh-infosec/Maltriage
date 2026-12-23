@@ -144,6 +144,12 @@ DEFAULT_CONFIG = {
     # above, so a sample larger than this is declined and the refusal is
     # recorded. 512 MiB is far above any plausible triage subject.
     "max_parse_bytes": 536870912,
+    # Programs are padded with zeros to hundreds of megabytes to be let
+    # through by tools with a limit like the one above. What the PE and ELF
+    # parsers read is bounded by their own settings, not by the size of the
+    # file, so theirs is the most a PE can be.
+    "pe_max_parse_bytes": 4294967296,
+    "elf_max_parse_bytes": 4294967296,
 
     # Entropy is scored as a ratio of what uniformly random data of the same
     # length actually reaches, not as an absolute bits-per-byte figure. See
@@ -217,6 +223,10 @@ DEFAULT_CONFIG = {
 
     "pe_few_imports": 6,
     "pe_large_overlay_bytes": 1048576,
+    # Random-looking bytes appended after the last section, not accounted for
+    # by an installer's or archive's own structure, from which
+    # `unexplained_overlay` is reported.
+    "pe_unexplained_overlay_bytes": 65536,
     # Bytes of a section on disk past what the loader maps (its virtual size,
     # rounded up to a page), from which a section is named for carrying them.
     # Fewer is the padding a linker leaves to reach the file alignment.
@@ -718,6 +728,8 @@ def validate_config(config):
     check_int("header_bytes")
     check_int("read_chunk_bytes")
     check_int("max_parse_bytes")
+    check_int("pe_max_parse_bytes")
+    check_int("elf_max_parse_bytes")
     check_int("entropy_window_bytes")
     check_int("entropy_min_window_bytes")
     check_int("entropy_target_windows")
@@ -741,6 +753,7 @@ def validate_config(config):
     check_int("pe_few_imports")
     check_int("pe_large_overlay_bytes")
     check_int("pe_unmapped_section_bytes")
+    check_int("pe_unexplained_overlay_bytes")
     check_int("pe_after_signature_bytes")
     check_int("embedded_max_candidates")
     check_int("embedded_max_listed")

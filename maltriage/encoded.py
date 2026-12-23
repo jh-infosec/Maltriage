@@ -21,10 +21,11 @@ from __future__ import annotations
 
 import base64
 import re
+import struct
 from pathlib import Path
 from typing import Any
 
-from . import images
+from . import icon, images
 from .base import StreamExtractor
 from .config import config_int, config_list, config_ratio
 from .entropy import ratio, shannon
@@ -42,14 +43,34 @@ _STEP, _LOOK = 1024, 32
 _PICTURES = ((b"\x89PNG\r\n\x1a\n", "png"), (b"GIF8", "gif"), (b"\xff\xd8\xff", "jpeg"))
 
 
-def _picture(data: bytes) -> bool:
+def _picture(data: bytes, threshold: float) -> bool:
     """Whether `data` is a picture, walked to its end by its own structure:
     what its first bytes claim is not taken for it."""
     for magic, name in _PICTURES:
         if data.startswith(magic):
-            end = images._WALKERS[name](data)
+            try:
+                end = images._WALKERS[name](data)
+            except (IndexError, struct.error):
+                return False
             return bool(end) and end >= len(data) - 16
-    return False
+    # An icon is its frames, one after the other: a hot one has to be a PNG,
+    # and anything between or after them is not the icon's.
+    at = 0
+    frames = sorted(icon.frames(data, len(data)) or [])
+    for start, size in frames:
+        frame = data[start:start + size]
+        if start - at > (6 + 16 * len(frames) if not at else 16) or (
+                ratio(shannon(frame), size) >= threshold and images._png(frame) != size):
+            return False
+        at = max(at, start + size)
+    return bool(frames) and at >= len(data) - 16
+
+
+def _decode(text: bytes) -> bytes:
+    """`text` with the `=` that ends it put back: it is not in the run, and
+    the bytes it stands for are a picture's last ones."""
+    text = text[:-1] if len(text) % 4 == 1 else text + b"=" * (-len(text) % 4)
+    return base64.b64decode(text)
 
 
 class EncodedDataExtractor(StreamExtractor):
@@ -114,13 +135,14 @@ class EncodedDataExtractor(StreamExtractor):
 
     def _judge(self, run: bytes, low: int, high: int) -> None:
         text = run.translate(None, b"\r\n\x00")
-        # The `=` that ends it is not in the run, and the bytes it stands for
-        # are a picture's last ones.
-        text = text[:-1] if len(text) % 4 == 1 else text + b"=" * (-len(text) % 4)
         if len(text) * 3 // 4 < self._least:
             return
-        decoded = base64.b64decode(text)
-        if ratio(shannon(decoded), len(decoded)) < self._threshold or _picture(decoded):
+        decoded = _decode(text)
+        if ratio(shannon(decoded), len(decoded)) < self._threshold:
+            return
+        # The byte before a string can be a letter too: .NET writes a string's
+        # length there, and the run then starts one early (v0.7.35).
+        if any(_picture(_decode(text[early:]), self._threshold) for early in range(4)):
             return
         for span in reversed(self._spans):
             if span[1] < self._base:

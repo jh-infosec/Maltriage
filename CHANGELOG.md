@@ -1,5 +1,81 @@
 # Changelog
 
+## Version 0.7.35 - a big payload, and archives that do not hold together
+
+### What was missed
+
+A small program with random-looking data appended was `high_file_entropy`,
+`low`: 2 of the 6 loader-shaped test programs still missed. Nearly every
+installer has that shape, so the shape alone cannot be the finding.
+
+### The change
+
+An installer has to find its own data, so the data says what it is and how
+long. `installers.py` asks for that, by lengths and checksums that have to
+agree: NSIS, Inno Setup, WiX Burn, 7-Zip, RAR, cabinet and ZIP, beside the
+PyInstaller archives and carried programs already read. What is left of the
+overlay is looked at window by window, and 64 KiB or more of it as random as
+encrypted data (`pe_unexplained_overlay_bytes`) is `unexplained_overlay`,
+`medium`. Data after an installer's own is judged the same way.
+
+Measured before it was built, on 59 distinct programs from a Downloads folder
+and 1,955 from Program Files: 26 of the 30 such overlays are accounted for.
+The other four are two signed programs nothing here recognises, one held
+already, and an Inno Setup installer whose table's checksum does not hold.
+Checked against real NSIS, 7-Zip and ZIP files and the 51 RAR archives of the
+`rarfile` project's tests: 46 end where the reader says, two have encrypted
+headers, two are volumes of a set, and one is a RAR 2 variant it cannot walk.
+
+A payload inside a well-formed installer is that installer's data, and is not
+opened here.
+
+### Also: a picture in base64 that starts a letter late
+
+`encoded_data` held 5 ordinary programs, not the 2 measured. .NET writes a
+string's length before it, and the length can be a base64 letter, which
+shifts what the run decodes to; and icons were not read as pictures. A run is
+now tried from each of its first four letters, and an icon has to be covered
+by its frames, the hot ones PNG.
+
+### Also: what attacking the tool turned up
+
+Some 345,000 damaged files, made from 1,536 of 21 formats, gave no crash, no
+hang, no file left behind and no path in an envelope, and 27 files built to
+use up time or memory stayed inside the limits. Traced over 1,591 samples,
+the tool started no process, opened no connection and wrote only to its own
+temporary directory; a test now asks the interpreter for the same on every
+platform. What did work, all of it older than this release:
+
+- One changed byte in any member of a ZIP left the whole archive unopened and
+  the report at `info`, beside a dropper that other programs extract. So did
+  a wrong checksum, two names for one file, a ZIP joined to another, a file
+  the directory leaves out, no directory at all, and in gzip a wrong checksum
+  or anything after the end: 13 of 20 malformed archives hid what was in
+  them. `zips.py` reads each member by the header beside its own data, keeps
+  what can be read of one that is damaged, and looks for files the directory
+  does not list (`archive_unlisted_files`, `low`). Every one of the 20 is now
+  opened. A TAR is read past a header that does not hold, too.
+- 1,500 text files in front of a dropper in a ZIP, TAR, cabinet or disk image
+  used up the budget, and the dropper was never opened: 47 of 60 files the
+  gate held were let through. When the budget does not cover a container,
+  what Windows runs is now opened first, then documents and archives, and
+  the last quarter is kept from the rest for what the opened files hold.
+  Files of those kinds that were still not opened are counted, as
+  `archive_unopened_files`, `low`.
+- A program padded with zeros past 512 MiB was not parsed. What the PE and
+  ELF parsers read does not grow with the file, so they have ceilings of
+  their own (`pe_max_parse_bytes`, `elf_max_parse_bytes`, 4 GiB).
+- 145 bytes of ZIP could ask for 4 GiB of memory, by naming the size of an
+  LZMA dictionary; and a damaged TAR was tried as LZMA, with its first file's
+  name read as the header. A dictionary is now no larger than what is read,
+  and a TAR is opened as a TAR only.
+
+### Not found
+
+Payloads written as hexadecimal, URL-safe base64, base85, lists of numbers,
+UUID or address strings, words, or with quiet bytes between the random ones.
+How often ordinary programs carry those is measured with this release.
+
 ## Version 0.7.34 - a payload written as text
 
 ### What was missed

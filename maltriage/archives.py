@@ -39,7 +39,6 @@ the scan of them finishes, successfully or not.
 
 from __future__ import annotations
 
-import gzip
 import html
 import io
 import re
@@ -54,7 +53,7 @@ from typing import Any
 from .base import RandomAccessExtractor
 from .config import config_bool, config_int, config_list
 from .models import mk_finding
-from . import cab, chm, disk, onenote, pyinstaller, rtf, xlm
+from . import cab, chm, disk, onenote, pyinstaller, rtf, xlm, zips
 from .embedded import Decoded
 
 #: Families this extractor will open. RAR and 7z are recognised by the
@@ -329,6 +328,25 @@ def _central_directory_bytes_fallback(handle) -> int | None:
     return directory
 
 
+class _Damaged(Exception):
+    """A member stopped reading part way: how much of it was written."""
+
+    def __init__(self, written: int, reason: str):
+        super().__init__(reason)
+        self.written, self.reason = written, reason
+
+
+class _Unopened(io.RawIOBase):
+    """Stands for a member that could not be opened, so that it costs only
+    itself: reading it fails, and is recorded like any other damage."""
+
+    def __init__(self, exc: Exception):
+        self._exc = exc
+
+    def read(self, size: int = -1) -> bytes:
+        raise self._exc
+
+
 def _copy_bounded(source, target: Path, budget: Budget,
                   chunk: int = 262144) -> tuple[int, bool]:
     """Write a member out, stopping at whatever the budget allows.
@@ -343,15 +361,124 @@ def _copy_bounded(source, target: Path, budget: Budget,
     written = 0
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("wb") as out:
+        failed: Exception | None = None
+        truncated = False
         while written < allowed:
-            block = source.read(min(chunk, allowed - written))
+            try:
+                block = source.read(min(chunk, allowed - written))
+            except Exception as exc:    # the member's fault, not the disk's
+                failed = exc
+                break
             if not block:
                 break
             out.write(block)
             written += len(block)
-        truncated = bool(source.read(1))
+        if failed is None:
+            try:
+                truncated = bool(source.read(1))
+            except Exception as exc:
+                failed = exc
     budget.spend(written)
+    if failed is not None:
+        raise _Damaged(written, zips.describe(failed)) from failed
     return written, truncated
+
+
+#: What a Packager object's file must be called for opening it to run it.
+_RUNNABLE_EXTENSIONS = (".exe", ".scr", ".com", ".pif", ".cpl", ".dll", ".msi", ".bat",
+                        ".cmd", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta",
+                        ".ps1", ".lnk", ".jar", ".chm", ".reg")
+
+#: What a file is most likely for, by its name: Windows runs it, it can
+#: carry something that runs, or it is only looked at. Any other name comes
+#: before the last of these.
+_RUNS = _RUNNABLE_EXTENSIONS + (".pyd", ".sys", ".ocx", ".appx", ".msix", ".url", "vbaproject.bin")
+#: What says what kind of container this is, which decides how it is read.
+_DECIDES = ("[content_types].xml", "meta-inf/manifest.mf", "androidmanifest.xml")
+_CARRIES = (".doc", ".docx", ".docm", ".dot", ".dotm", ".xls", ".xlsx", ".xlsm", ".xlsb", ".xlam",
+            ".ppt", ".pptx", ".pptm", ".ppsm", ".rtf", ".pdf", ".one", ".htm", ".html", ".svg",
+            ".zip", ".cab", ".iso", ".img", ".vhd", ".vhdx", ".tar", ".tgz", ".gz", ".rar", ".7z",
+            ".eml", ".msg", ".rels", ".elf", ".so", ".sh", ".py")
+_INERT = (".txt", ".md", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico", ".webp",
+          ".css", ".json", ".csv", ".ttf", ".otf", ".woff", ".woff2", ".wav", ".mp3", ".ogg",
+          ".mp4", ".avi", ".mo", ".po", ".pyc", ".pdb", ".log", ".ini", ".cfg", ".yml", ".yaml")
+
+
+def _urgency(name: str) -> int:
+    name = str(name).lower().rstrip(". ")
+    return (-1 if name.endswith(_DECIDES) else 0 if name.endswith(_RUNS) else 1 if name.endswith(_CARRIES)
+            else 3 if name.endswith(_INERT) or name.endswith("/") else 2)
+
+
+class _Queue:
+    """A container's files, in the order they are opened.
+
+    That is the container's own order while the budget covers them all. When
+    it does not, what Windows runs comes first and what is only looked at
+    comes last: 1,500 text files in front of a dropper used to be all that
+    was opened, and the report read as clean (v0.7.35). A name is the
+    sample's to choose, but a file has to have the right one to be run by
+    whoever opens it.
+
+    Then too, the last quarter of the budget is kept from files that neither
+    run nor carry anything by their names, because what was opened may have
+    files of its own: a OneNote page beside 1,500 text files was opened, and
+    the program on it was not.
+    """
+
+    def __init__(self, items, budget: Budget, data: dict[str, Any],
+                 name=lambda item: item.name, size=lambda item: item.size or 0,
+                 runs=lambda item: False, unreadable=lambda item: False):
+        self._urgency = lambda item: 0 if runs(item) else _urgency(name(item))
+        self._unreadable = unreadable
+        self.items = list(items)
+        self.at = 0
+        self._data, self._budget = data, budget
+        self._short = False
+        if len(self.items) > budget.max_entries - budget.entries_used or \
+                sum(map(size, self.items)) > budget.max_total_bytes - budget.bytes_used:
+            self.items.sort(key=self._urgency)
+            self._short = True
+        data.setdefault("_queues", []).append(self)
+
+    def __iter__(self):
+        for self.at, item in enumerate(self.items):
+            if self.spent(item):
+                return
+            yield item
+        self.at = len(self.items)
+
+    def spent(self, item) -> bool:
+        """Whether `item` is to be left, so that what was opened can be."""
+        budget = self._budget
+        if not self._short or self._urgency(item) < 2:
+            return False
+        for used, most, what in ((budget.entries_used, budget.max_entries, "entry"),
+                                 (budget.bytes_used, budget.max_total_bytes, "total byte")):
+            if 4 * used >= 3 * most:
+                budget.note(f"{what} limit of {most} reached, less a quarter kept for what "
+                            "the opened files hold")
+                self._data["truncated"] = True
+                return True
+        return False
+
+    def left(self) -> int:
+        """How many files that run, or can carry one that does, were not
+        opened: the one the walk stopped at too, unless some of it was."""
+        entries = self._data["entries"]
+        at = self.at + bool(entries and entries[-1].get("staged"))
+        return sum(1 for item in self.items[at:]
+                   if self._urgency(item) < 2 and not self._unreadable(item))
+
+
+def _until_it_breaks(members, data: dict[str, Any]):
+    """The files a container lists, as far as its list reads: one that stops
+    in the middle still has the files before it."""
+    try:
+        yield from members
+    except Exception as exc:
+        data["parse_errors"].append(
+            f"members: the list of files stops reading part way ({type(exc).__name__})")
 
 
 class ArchiveExtractor(RandomAccessExtractor):
@@ -451,6 +578,19 @@ class ArchiveExtractor(RandomAccessExtractor):
             # extension both land here.
             data["parse_errors"].append(f"{family}: {type(exc).__name__}: {exc}")
 
+        queues = data.pop("_queues", [])
+        data["unopened_files"] = (
+            sum(queue.left() for queue in queues) if data["truncated"] else 0)
+        damage = data.pop("_damage", [])
+        data["damaged_members"] = len(damage)
+        if damage:
+            data["parse_errors"].append(
+                f"members: {len(damage)} member(s) could not be read to the end, the first "
+                f"because of {damage[0]}; each was analysed as far as it was read")
+        if data.get("unsound_members"):
+            data["parse_errors"].append(
+                f"members: {data['unsound_members']} member(s) are not the size or do not have "
+                "the checksum the archive gives; they were analysed as they are")
         if data.get("oversized_members"):
             data["parse_errors"].append(
                 f"members: {data['oversized_members']} member(s) larger than "
@@ -533,41 +673,65 @@ class ArchiveExtractor(RandomAccessExtractor):
                 f"archive_max_directory_bytes ({budget.max_directory_bytes}), "
                 "so the archive was not opened")
             return
-        with zipfile.ZipFile(path) as archive:
-            for info in archive.infolist():
-                if budget.out_of_time() or not budget.take_listing():
-                    data["truncated"] = True
-                    return
-                if info.is_dir():
-                    continue
-                data["member_count"] += 1
-                encrypted = bool(info.flag_bits & 0x1)
-                entry = {
-                    "name": _display(prefix + info.filename),
-                    "declared_size": info.file_size,
-                    "compressed_size": info.compress_size,
-                    "encrypted": encrypted,
-                }
-                if encrypted:
-                    data["encrypted_members"] += 1
-                    entry["staged"] = False
-                    data["entries"].append(entry)
-                    continue
-                self._stage(archive.open(info),  # binary API
-                            prefix + info.filename, entry,
-                            staging, budget, data)
-                if data["truncated"]:
-                    return
+        if hasattr(path, "read"):
+            self._zip_members(path, staging, budget, data, prefix)
+        else:
+            with Path(path).open("rb") as handle:
+                self._zip_members(handle, staging, budget, data, prefix)
+
+    def _zip_members(self, handle, staging: Path | None, budget: Budget,
+                     data: dict[str, Any], prefix: str) -> None:
+        archive = zips.Archive(handle)
+        hidden = archive.unlisted(max(0, budget.max_listed - budget.listed_used))
+        if archive.has_directory and hidden:
+            data["unlisted_members"] = data.get("unlisted_members", 0) + len(hidden)
+        data["parse_errors"].extend(archive.problems)
+        for member in _Queue(archive.listed + hidden, budget, data,
+                             unreadable=lambda m: m.encrypted):
+            if budget.out_of_time() or not budget.take_listing():
+                data["truncated"] = True
+                return
+            if member.is_directory:
+                continue
+            data["member_count"] += 1
+            encrypted = archive.is_encrypted(member)
+            entry = {
+                "name": _display(prefix + member.name),
+                "declared_size": member.size,
+                "compressed_size": member.stored,
+                "encrypted": encrypted,
+            }
+            if not member.listed and archive.has_directory:
+                entry["unlisted"] = True
+            if encrypted:
+                data["encrypted_members"] += 1
+                entry["staged"] = False
+                data["entries"].append(entry)
+                continue
+            try:
+                content = archive.contents(member, budget.max_member_bytes)
+            except Exception as exc:
+                content = _Unopened(exc)
+            self._stage(content, prefix + member.name, entry, staging, budget, data)
+            if data["truncated"]:
+                return
 
     def _tar(self, path: Path, staging: Path | None, budget: Budget,
              data: dict[str, Any]) -> None:
-        with tarfile.open(path) as archive:  # binary API
-            for member in archive:
+        # "r:" is a TAR and nothing else. Left to choose, `tarfile` tries each
+        # compression on a TAR it cannot read, and LZMA takes the first file's
+        # name for a header: "0.txt" asked for a dictionary of 2 GB (v0.7.35).
+        # `ignore_zeros` looks past a header that does not read, and past the
+        # end of a TAR with another joined to it, as `tar -i` does.
+        with tarfile.open(path, "r:", ignore_zeros=True) as archive:  # binary API
+            found, stopped, seen = [], False, 0
+            for member in _until_it_breaks(archive, data):
+                seen += 1
                 # `TarFile` keeps every member it has read in a list, so the
                 # listing limit is also what bounds its memory.
                 if budget.out_of_time() or not budget.take_listing():
-                    data["truncated"] = True
-                    return
+                    stopped = True
+                    break
                 if not member.isfile():
                     # Symlinks, hard links, devices and FIFOs. Named rather
                     # than followed: a link is a path the sample chose, and
@@ -577,6 +741,10 @@ class ArchiveExtractor(RandomAccessExtractor):
                         data["refused"].append(
                             {"name": _display(member.name), "reason": "link entry"})
                     continue
+                found.append(member)
+            if not seen:
+                data["parse_errors"].append("tar: no header in it reads")
+            for member in _Queue(found, budget, data):
                 data["member_count"] += 1
                 entry = {
                     "name": _display(member.name),
@@ -589,8 +757,10 @@ class ArchiveExtractor(RandomAccessExtractor):
                     continue
                 data.setdefault("_member_extents", []).append((member.offset_data, member.size))
                 self._stage(handle, member.name, entry, staging, budget, data)
-                if data["truncated"]:
+                if data["truncated"] or budget.out_of_time():
+                    data["truncated"] = True
                     return
+            data["truncated"] = data["truncated"] or stopped
 
     def _gzip(self, path: Path, staging: Path | None, budget: Budget,
               data: dict[str, Any]) -> None:
@@ -605,7 +775,7 @@ class ArchiveExtractor(RandomAccessExtractor):
             "compressed_size": path.stat().st_size,
             "encrypted": False,
         }
-        with gzip.open(path, "rb") as handle:
+        with zips.Gunzip(path.open("rb")) as handle:
             self._stage(handle, stored, entry, staging, budget, data)
 
     def _disk(self, path: Path, family: str, staging: Path | None, budget: Budget,
@@ -623,10 +793,14 @@ class ArchiveExtractor(RandomAccessExtractor):
             def read(offset: int, length: int) -> bytes:
                 image.seek(offset)
                 return image.read(max(0, length))
-            for member in disk.READERS[family](read, size, data["parse_errors"]):
+            found, stopped = [], False
+            for member in _until_it_breaks(
+                    disk.READERS[family](read, size, data["parse_errors"]), data):
                 if budget.out_of_time() or not budget.take_listing():
-                    data["truncated"] = True
-                    return
+                    stopped = True
+                    break
+                found.append(member)
+            for member in _Queue(found, budget, data):
                 data["member_count"] += 1
                 entry = {
                     "name": _display(member.name),
@@ -638,8 +812,10 @@ class ArchiveExtractor(RandomAccessExtractor):
                 extents.extend(member.extents)
                 self._stage(disk.ExtentReader(image, member.extents, size),
                             member.name, entry, staging, budget, data)
-                if data["truncated"]:
+                if data["truncated"] or budget.out_of_time():
+                    data["truncated"] = True
                     return
+            data["truncated"] = data["truncated"] or stopped
 
     def _rtf(self, path: Path, staging: Path | None, budget: Budget,
              data: dict[str, Any], config: dict[str, Any]) -> None:
@@ -776,9 +952,9 @@ class ArchiveExtractor(RandomAccessExtractor):
                         if m.kind == "s" and not m.name.startswith("pyi")][:32],
             "unreadable": 0,
         }
-        for member in found:
-            if member.stored == 0:
-                continue
+        # The author's scripts are the program, whatever they are called.
+        for member in _Queue([m for m in found if m.stored], budget, data,
+                             runs=lambda m: m.kind == "s"):
             if budget.out_of_time() or not budget.take_listing():
                 data["truncated"] = True
                 return
@@ -819,9 +995,16 @@ class ArchiveExtractor(RandomAccessExtractor):
         for index in range(len(cabinet.folders)):
             kind = cabinet.compression(index)
             info["compression"][kind] = info["compression"].get(kind, 0) + 1
-        for index in range(len(cabinet.folders)):
-            members = [m for m in cabinet.members if m.folder == index]
-            if not members:
+        # Folder by folder, because each is one compressed stream.
+        folders: dict[int, list[Any]] = {}
+        for member in _Queue(cabinet.members, budget, data).items:
+            folders.setdefault(member.folder, []).append(member)
+        queue = data["_queues"][-1]
+        queue.items = [m for members in folders.values() for m in members]
+        passed = 0
+        for index, members in folders.items():
+            queue.at, passed = passed, passed + len(members)
+            if not 0 <= index < len(cabinet.folders):
                 continue
             if budget.out_of_time():
                 data["truncated"] = True
@@ -838,7 +1021,9 @@ class ArchiveExtractor(RandomAccessExtractor):
                                             "compressed_size": None, "encrypted": False,
                                             "staged": False})
                 continue
-            for member in members:
+            for queue.at, member in enumerate(members, passed - len(members)):
+                if queue.spent(member):
+                    break
                 if budget.out_of_time() or not budget.take_listing():
                     data["truncated"] = True
                     break
@@ -975,7 +1160,16 @@ class ArchiveExtractor(RandomAccessExtractor):
         target = slot / staging_name(raw_name)
 
         with handle:
-            written, truncated = _copy_bounded(handle, target, budget)
+            try:
+                written, truncated = _copy_bounded(handle, target, budget)
+            except _Damaged as damage:
+                # Analysed as far as it was read, which is what is left on
+                # the disk of somebody who extracts it.
+                written, truncated = damage.written, False
+                entry["damaged"] = True
+                data.setdefault("_damage", []).append(damage.reason)
+        if getattr(handle, "sound", None) is False:
+            data["unsound_members"] = data.get("unsound_members", 0) + 1
         entry["bytes_staged"] = written
         entry["truncated"] = truncated
         entry["staged"] = written > 0
@@ -1024,6 +1218,23 @@ class ArchiveExtractor(RandomAccessExtractor):
                 "analysed, and an extractor will keep only one", "low",
                 evidence=[{"name": "duplicate_names", "value": data.get("duplicate_names") or 0},
                           {"name": "case_collisions", "value": data.get("case_collisions") or 0}]))
+
+        unlisted = data.get("unlisted_members") or 0
+        if unlisted:
+            out.append(mk_finding(
+                self.name, "archive_unlisted_files",
+                f"{unlisted} file(s) in this ZIP are not in its directory: some programs "
+                "extract them, and others do not show them; each was analysed", "low",
+                evidence=[{"name": "unlisted_files", "value": unlisted}]))
+
+        left = data.get("unopened_files") or 0
+        if left:
+            out.append(mk_finding(
+                self.name, "archive_unopened_files",
+                f"{left} program(s), script(s), document(s) or archive(s), by their names, were "
+                "left unopened when the budget for this file ran out: nothing in this "
+                "report says what they are", "low",
+                evidence=[{"name": "unopened_files", "value": left}]))
 
         relationships = data.get("relationships") or {}
         by_type: dict[str, list[dict[str, Any]]] = {}
@@ -1176,11 +1387,6 @@ def _disk_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, Any]]
             evidence=[{"name": "hidden_files", "value": len(hidden)}]))
     return out
 
-
-#: What a Packager object's file must be called for opening it to run it.
-_RUNNABLE_EXTENSIONS = (".exe", ".scr", ".com", ".pif", ".cpl", ".dll", ".msi", ".bat",
-                        ".cmd", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta",
-                        ".ps1", ".lnk", ".jar", ".chm", ".reg")
 
 
 def _rtf_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, Any]]:

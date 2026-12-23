@@ -167,8 +167,10 @@ def analyse(
         # where its signature starts.
         if ctx.get("family") in ("pe", "elf", "macho") and size:
             signature = ctx.get("certificate_range")
-            if pyinstaller.locate(fh, size, signature[0] if signature else None):
+            package = pyinstaller.locate(fh, size, signature[0] if signature else None)
+            if package:
                 ctx["container"] = "pyinstaller"
+                ctx["container_span"] = (package.start, package.length)
         # The entropy pass skips a signed program's signature, and only that:
         # what the certificate table carries after the signature's own end
         # is scored like any other byte (v0.7.31). Read through this handle
@@ -324,17 +326,18 @@ def _parse_phase(report: Report, extractors: list[RandomAccessExtractor],
     if not extractors:
         return
 
-    ceiling = config_int(config, "max_parse_bytes", 536870912)
     for extractor in extractors:
+        name = getattr(extractor, "ceiling", "max_parse_bytes")
+        ceiling = config_int(config, name, DEFAULT_CONFIG[name])
         try:
             if not extractor.applies_to(path, ctx, config):
                 continue
             if ctx["size"] > ceiling:
-                log.warning("extractor %s skipped on %s: above max_parse_bytes",
-                            extractor.name, path)
+                log.warning("extractor %s skipped on %s: above %s",
+                            extractor.name, path, name)
                 report.errors[extractor.name] = (
                     f"skipped: {ctx['size']} bytes is above "
-                    f"max_parse_bytes={ceiling}")
+                    f"{name}={ceiling}")
                 continue
             data = extractor.parse(path, ctx, config)
         except Exception as exc:

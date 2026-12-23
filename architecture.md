@@ -195,12 +195,14 @@ plus the names everything imports:
 | `hashes.py` | 85 | cryptographic hashing and optional fuzzy hashing |
 | `entropy_scan.py` | 188 | the windowed scan; the arithmetic stays in `entropy.py`, which the secret engine shares |
 | `embedded.py` | 283 | a whole program inside another, as it is or XOR-ed with a key of 1, 2, 4, 8 or 16 bytes, and the reader that decodes it |
-| `encoded.py` | 155 | long base64 runs in a program, judged as the bytes they decode to |
+| `encoded.py` | 177 | long base64 runs in a program, judged as the bytes they decode to |
+| `installers.py` | 263 | how much of a program's appended data an installer's or archive's own structure accounts for |
 | `strings.py` | 804 | ASCII and UTF-16 extraction, IOCs, the run scanner, and long runs read in blocks |
 | `pe.py` | 923 | PE structure, and `certificate_range` for phase 1 |
 | `elf.py` | 703 | ELF structure |
 | `rules.py` | 407 | YARA compilation and matching |
 | `archives.py` | 466 | container recursion, and the caps that make it safe |
+| `zips.py` | 363 | ZIP and gzip read as a program that extracts them would: one member at a time, past damage, and the files a ZIP's directory leaves out |
 | `icon.py` | 49 | the frames a Windows icon declares, checked against the file before its weak magic counts |
 | `rtf.py` | 361 | objects embedded in RTF: the hex read through what Word skips, the OLE1 header, Packager's file |
 | `onenote.py` | 240 | files embedded in a OneNote section: each data store object, and the extension its declaration gives it |
@@ -289,7 +291,8 @@ counts on them:
   `virtual_size_mismatch`, `known_packer_section`, `no_imports`,
   `entry_point_in_writable_section`, `nonstandard_section_name`,
   `few_imports`, `implausible_timestamp`, `large_overlay`,
-  `unmapped_section_data`, `data_after_signature`, `tls_callbacks_present`,
+  `unmapped_section_data`, `unexplained_overlay`, `data_after_signature`,
+  `tls_callbacks_present`,
   `overlay_present`,
   `signature_present`
 - elf: `writable_executable_segment`, `section_entropy_high`,
@@ -462,7 +465,9 @@ schema and the error-isolation guarantee. Run with `pytest`.
 8. The file is closed, the pipeline's single sequential read complete
 9. Random-access extractors selected with `applies_to`, now able to see both
    `family` and `sha256`, and each opens the sample for itself unless the
-   sample is above `max_parse_bytes`, in which case the refusal is recorded
+   sample is above its ceiling (`max_parse_bytes`, or its own setting where
+   what it reads is bounded whatever the size of the file, as for PE and ELF),
+   in which case the refusal is recorded
 10. Each extractor's data is merged into `report.data`
 11. Each extractor's findings are appended to `report.findings`
 12. An extractor that raises is recorded in `report.errors` and skipped

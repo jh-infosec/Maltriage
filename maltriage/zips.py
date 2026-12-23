@@ -1,0 +1,362 @@
+"""
+A ZIP read the way a program that means to extract it would, not the way one
+that means to reject it would.
+
+`zipfile` stops at the first thing that does not hold: a checksum, a name
+spelled one way in the directory and another beside the data, a method it
+does not know. That is right for a library and wrong here. Until v0.7.35 one
+damaged byte in any member left the whole archive unopened and the report at
+`info`, beside a dropper that 7-Zip extracts without complaint.
+
+So the directory says what to look for, and the data says what is there:
+
+  - each member is read by the header beside its own data, and one that does
+    not read costs only itself;
+  - a size and a checksum are checked, and what does not match is analysed
+    all the same and counted;
+  - files the directory does not list are looked for in the bytes it does
+    not account for. Two ZIPs joined together are one file whose directory
+    lists the second's members; which ones a person sees depends on what
+    they open it with.
+
+Memory is bounded whatever a member asks for: `zipfile` gives LZMA the
+dictionary the member names, and 145 bytes could name 4 GiB.
+"""
+
+from __future__ import annotations
+
+import bz2
+import io
+import lzma
+import struct
+import zipfile
+import zlib
+from dataclasses import dataclass
+from typing import Any
+
+try:        # Python 3.14
+    from compression import zstd as _zstd
+except ImportError:
+    _zstd = None
+
+_LOCAL = b"PK\x03\x04"
+_HEADER = struct.Struct("<4s5H3I2H")
+_STORED, _DEFLATED, _BZIP2, _LZMA, _ZSTD = 0, 8, 12, 14, 93
+#: Methods a header may name and still be taken for one.
+_METHODS = {0, 1, 6, 8, 9, 10, 12, 14, 93, 95, 98, 99}
+_BLOCK = 1 << 20
+_PIECE = 16384
+_FIRST = 64
+#: Bytes outside every listed member that are searched for more.
+_MAX_SEARCHED = 256 << 20
+#: How many marks of a header there are looked at.
+_MAX_TRIED = 65536
+_UNKNOWN = 0xFFFFFFFF
+
+
+@dataclass
+class Member:
+    name: str
+    offset: int                 # of the header beside its data
+    stored: int | None          # `None` when only the data says
+    size: int | None
+    method: int
+    encrypted: bool
+    crc: int | None
+    listed: bool = True
+
+    @property
+    def is_directory(self) -> bool:
+        return self.name.endswith("/")
+
+
+class _Deflate:
+    """`zlib`'s decompressor with the interface `bz2` and `lzma` have."""
+
+    def __init__(self) -> None:
+        self._inner = zlib.decompressobj(-15)
+
+    @property
+    def eof(self) -> bool:
+        return self._inner.eof
+
+    @property
+    def needs_input(self) -> bool:
+        return not self._inner.unconsumed_tail
+
+    @property
+    def unused_data(self) -> bytes:
+        return self._inner.unused_data
+
+    def decompress(self, data: bytes, most: int) -> bytes:
+        return self._inner.decompress(self._inner.unconsumed_tail + data, most)
+
+
+class Content(io.RawIOBase):
+    """One member's bytes. A read returns no more than it was asked for, and
+    what was read is checked against what the archive says it should be."""
+
+    def __init__(self, handle, start: int, end: int, member: Member, most: int):
+        self._handle, self._at, self._end = handle, start, end
+        self._member, self._most = member, max(4096, most + 1)
+        self._read, self._crc = 0, 0
+        #: Whether the end was reached and the size and checksum both hold.
+        self.sound: bool | None = None
+        method = member.method
+        if method == _STORED:
+            self._decoder = None
+        elif method == _DEFLATED:
+            self._decoder = _Deflate()
+        elif method == _BZIP2:
+            self._decoder = bz2.BZ2Decompressor()
+        elif method == _LZMA:
+            self._decoder = self._lzma()
+        elif method == _ZSTD and _zstd is not None:
+            self._decoder = _zstd.ZstdDecompressor()
+        else:
+            raise ValueError(f"compression method {method} is not one this reader knows")
+
+    def readable(self) -> bool:
+        return True
+
+    def _raw(self, size: int) -> bytes:
+        size = min(size, self._end - self._at)
+        if size <= 0:
+            return b""
+        self._handle.seek(self._at)
+        data = self._handle.read(size)
+        self._at += len(data)
+        return data
+
+    def _lzma(self):
+        """The decoder a member's own header describes: a version, the
+        length of the properties, then those: a byte packing three numbers,
+        and the dictionary's size, which is held to what will be read, since
+        nothing can refer further back than that."""
+        head = self._raw(4)
+        properties = self._raw(struct.unpack_from("<H", head, 2)[0]) if len(head) == 4 else b""
+        if len(properties) < 5 or properties[0] >= 225:
+            raise ValueError("an LZMA header that does not read")
+        packed, dictionary = struct.unpack_from("<BI", properties)
+        return lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[{
+            "id": lzma.FILTER_LZMA1, "lc": packed % 9, "lp": packed // 9 % 5,
+            "pb": packed // 45, "dict_size": min(max(dictionary, 4096), self._most)}])
+
+    def readinto(self, buffer) -> int:
+        want, out = len(buffer), b""
+        if self._decoder is None:
+            out = self._raw(want)
+        else:
+            while want and not self._decoder.eof:
+                data = self._raw(_PIECE) if self._decoder.needs_input else b""
+                if not data and self._decoder.needs_input:
+                    raise EOFError("the data stops before its own end")
+                out = self._decoder.decompress(data, want)
+                if out:
+                    break
+        if out:
+            buffer[:len(out)] = out
+            self._read += len(out)
+            self._crc = zlib.crc32(out, self._crc)
+        elif want and self.sound is None:
+            self.sound = (self._member.size in (None, self._read)
+                          and self._member.crc in (None, self._crc))
+        return len(out)
+
+
+class Gunzip(io.RawIOBase):
+    """A gzip file's bytes, every stream joined to it included. `gzip` gives
+    up what it has already decompressed when the checksum after it does not
+    hold, or when anything else follows; here that is noted and kept."""
+
+    def __init__(self, handle):
+        self._handle = handle
+        self._held, self._from = b"", 0
+        self._decoder: _Deflate | None = None
+        self._crc, self._read, self._streams, self._over = 0, 0, 0, False
+        self.sound: bool | None = None
+
+    def readable(self) -> bool:
+        return True
+
+    def _take(self, size: int) -> bytes:
+        while len(self._held) - self._from < size:
+            more = self._handle.read(_PIECE)
+            if not more:
+                break
+            self._held, self._from = self._held[self._from:] + more, 0
+        out = self._held[self._from:self._from + size]
+        self._from += len(out)
+        return out
+
+    def _skip_text(self) -> None:
+        for _ in range(65536):
+            if self._take(1) in (b"", b"\x00"):
+                return
+        raise ValueError("a gzip header with no end")
+
+    def _begin(self) -> bool:
+        """Past the header of the next stream. Whether there is one."""
+        head = self._take(10)
+        if head[:3] != b"\x1f\x8b\x08" or len(head) < 10:
+            if not self._streams:
+                raise ValueError("a gzip header that does not read")
+            if head.strip(b"\x00"):
+                self.sound = False
+            return False
+        flags = head[3]
+        if flags & 4:
+            extra = self._take(2)
+            self._take(int.from_bytes(extra, "little"))
+        for flag in (8, 16):
+            if flags & flag:
+                self._skip_text()
+        if flags & 2:
+            self._take(2)
+        self._decoder, self._crc, self._read, self._fed = _Deflate(), 0, 0, False
+        self._streams += 1
+        return True
+
+    def readinto(self, buffer) -> int:
+        want = len(buffer)
+        while want and not self._over:
+            if self._decoder is None and not self._begin():
+                self._over = True
+                break
+            data = b""
+            if self._decoder.needs_input:
+                # A small piece first: a file of nothing but empty streams
+                # would otherwise hand all that is held to each.
+                data = self._take(_FIRST if not self._fed else _PIECE)
+                self._fed = True
+            if data:
+                pass
+            elif self._decoder.needs_input:
+                raise EOFError("the data stops before its own end")
+            out = self._decoder.decompress(data, want)
+            self._crc = zlib.crc32(out, self._crc)
+            self._read += len(out)
+            if self._decoder.eof:
+                self._from -= len(self._decoder.unused_data)
+                if self._take(8) != struct.pack("<II", self._crc, self._read & 0xFFFFFFFF):
+                    self.sound = False
+                self._decoder = None
+            if out:
+                buffer[:len(out)] = out
+                return len(out)
+        return 0
+
+    def close(self) -> None:
+        self._handle.close()
+        super().close()
+
+
+class Archive:
+    """`handle` is an open file, or a file object over a ZIP inside one."""
+
+    def __init__(self, handle, read_directory: bool = True):
+        self._handle = handle
+        self.size = handle.seek(0, io.SEEK_END)
+        self.problems: list[str] = []
+        self.listed: list[Member] = []
+        self.has_directory = False
+        if read_directory:
+            try:
+                with zipfile.ZipFile(handle) as archive:  # binary API
+                    self.listed = [Member(i.filename, i.header_offset, i.compress_size,
+                                          i.file_size, i.compress_type,
+                                          bool(i.flag_bits & 1), i.CRC)
+                                   for i in archive.infolist()]
+                self.has_directory = True
+            except (zipfile.BadZipFile, NotImplementedError, struct.error, ValueError,
+                    IndexError, OverflowError) as exc:
+                self.problems.append(
+                    f"zip: its directory does not read ({type(exc).__name__}), so its files "
+                    "were looked for by the headers beside them")
+
+    def _at(self, offset: int, size: int) -> bytes:
+        if offset < 0:
+            return b""
+        self._handle.seek(offset)
+        return self._handle.read(size)
+
+    def _header(self, offset: int) -> tuple[Member, int] | None:
+        """(the member the header at `offset` describes, where its data
+        starts), or `None` when there is no header there."""
+        raw = self._at(offset, _HEADER.size)
+        if len(raw) < _HEADER.size:
+            return None
+        mark, version, flags, method, _, _, crc, stored, size, name, extra = _HEADER.unpack(raw)
+        if mark != _LOCAL:
+            return None
+        text = self._at(offset + _HEADER.size, name)
+        start = offset + _HEADER.size + name + extra
+        if len(text) < name or start > self.size:
+            return None
+        # The sizes and checksum follow the data instead, or are 64-bit.
+        after = bool(flags & 8) and not stored
+        unknown = after or _UNKNOWN in (stored, size)
+        return Member(text.decode("utf-8" if flags & 0x800 else "cp437", "replace"),
+                      offset, None if unknown else stored, None if unknown else size, method,
+                      bool(flags & 1), None if unknown else crc, listed=False), start
+
+    def contents(self, member: Member, most: int) -> Content:
+        found = self._header(member.offset)
+        if found is None:
+            raise ValueError("there is no file where the directory says")
+        _, start = found
+        end = self.size if member.stored is None else min(self.size, start + member.stored)
+        return Content(self._handle, start, end, member, most)
+
+    def is_encrypted(self, member: Member) -> bool:
+        """Said twice, in the directory and beside the data. The second is
+        what a program that extracts the file goes by."""
+        if not member.encrypted or not member.listed:
+            return member.encrypted
+        found = self._header(member.offset)
+        return found is None or found[0].encrypted
+
+    def unlisted(self, most: int) -> list[Member]:
+        """Files with a header of their own, in bytes no listed member
+        accounts for: at most `most` of them."""
+        covered = []
+        for member in self.listed:
+            found = self._header(member.offset)
+            if found is not None:
+                covered.append((member.offset, found[1] + (member.stored or 0)))
+        out: list[Member] = []
+        at, searched, tried, block, base = 0, 0, 0, b"", 0
+        for low, high in sorted(covered) + [(self.size, self.size)]:
+            while at < low:
+                if not base <= at < base + len(block) - 3:
+                    base, block = at, self._at(at, _BLOCK)
+                    searched += len(block)
+                    if len(block) < 4:
+                        break
+                if searched > _MAX_SEARCHED or tried >= _MAX_TRIED or len(out) >= most:
+                    self.problems.append("zip: not all of it was searched for files its "
+                                         "directory does not list")
+                    return out
+                hit = block.find(_LOCAL, at - base)
+                if hit < 0:
+                    at = base + len(block) - 3      # a mark across two blocks
+                    continue
+                at = base + hit
+                if at >= low:
+                    break
+                tried += 1
+                found = self._header(at)
+                if found is None or found[0].method not in _METHODS or not found[0].name \
+                        or "\x00" in found[0].name:
+                    at += 4
+                    continue
+                out.append(found[0])
+                at = max(at + 4, found[1] + (found[0].stored or 0))
+            at = max(at, high)
+        return out
+
+
+def describe(exc: BaseException) -> str:
+    """Why a member did not read, without its name."""
+    text = str(exc) if isinstance(exc, (ValueError, EOFError, zlib.error, lzma.LZMAError)) else ""
+    return f"{type(exc).__name__}: {text}"[:120] if text else type(exc).__name__
