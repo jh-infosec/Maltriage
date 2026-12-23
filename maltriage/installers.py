@@ -1,0 +1,263 @@
+"""
+How much of a program's appended data an installer's own format accounts for.
+
+A small program with a big hot overlay is what a loader with its payload
+looks like, and what nearly every installer looks like. Until v0.7.35 that
+shape was `high_file_entropy`, `low`, whatever the overlay was.
+
+What tells them apart is that an installer's program has to find its own
+data, so the data says what it is and how long. This module asks for that,
+by lengths and checksums that have to agree, never by a name or a string a
+loader could carry too:
+
+  NSIS        its first header, at the start, and the length it gives
+  Inno Setup  the loader's offset table (resource 11111): its CRC, offsets
+              in order, and the length of the whole program it gives
+  WiX Burn    the `.wixburn` section: where the program ends, and each
+              container's size, each one a cabinet of that size
+  7-Zip       a signature header whose CRC holds, and the end it gives
+  RAR         every block, by its CRC and length, to the end block
+  cabinet     its header, and the length it gives
+  ZIP         its end record, and the directory it points at
+
+Each returns the span it accounts for, not a verdict on the file: what is
+appended after an installer's data is not the installer's, and is judged on
+its own. All of them can be forged, by building an installer of that kind
+around the payload: this says what the data is, not that it is safe, and the
+data is not opened here.
+
+Measured on 59 distinct programs in a Downloads folder and 1,955 in Program
+Files, 26 of the 30 overlays of 64 KiB or more that are as random as an
+encrypted payload are one of these. The other four are two signed programs
+nothing here recognises, one that was held already, and an Inno Setup
+installer whose table's CRC does not hold.
+"""
+
+from __future__ import annotations
+
+import struct
+import zlib
+from typing import Any, Callable
+
+from . import cab, resources
+
+Read = Callable[[int, int], bytes]
+Span = tuple[str, int, int]
+
+#: How far into the overlay a 7-Zip or RAR archive may start: a
+#: self-extracting one can have its settings, as text, before it.
+_PREAMBLE = 1 << 20
+_MAX_BLOCKS = 100_000
+#: A RAR 5 header is at most this long, by the format.
+_MAX_RAR5_HEADER = 2 << 20
+
+_NSIS = b"\xef\xbe\xad\xdeNullsoftInst"
+_INNO = b"rDlPtS"
+_BURN = 0x00F14300
+_SEVEN_ZIP = b"7z\xbc\xaf\x27\x1c"
+_RAR4 = b"Rar!\x1a\x07\x00"
+_RAR5 = b"Rar!\x1a\x07\x01\x00"
+
+
+def nsis(read: Read, start: int, end: int) -> int | None:
+    """Where an NSIS installer's data ends. Its first header is the flags,
+    a 16-byte signature, the header's length and the length of everything
+    from the first header on."""
+    head = read(start, 28)
+    if len(head) < 28 or head[4:20] != _NSIS:
+        return None
+    header, length = struct.unpack_from("<II", head, 20)
+    return start + length if 28 < length <= end - start and header else None
+
+
+def inno(table: bytes | None, start: int, end: int) -> int | None:
+    """Where an Inno Setup installer's data ends, by the loader's offset
+    table: 12 bytes of identity, a version, the least the whole file can be,
+    three offsets into it and a CRC-32 of the table."""
+    if not table or table[:6] != _INNO or len(table) < 16:
+        return None
+    version = struct.unpack_from("<I", table, 12)[0]
+    layout = {1: "<IIIIII", 2: "<qqIIqqI"}.get(version)
+    if layout is None:
+        return None
+    size = 16 + struct.calcsize(layout)
+    if len(table) < size + 4 or \
+            zlib.crc32(table[:size]) != struct.unpack_from("<I", table, size)[0]:
+        return None
+    total, program, _, _, first, second = struct.unpack_from(layout, table, 16)[:6]
+    # The last is zero when the data is on other disks.
+    offsets = [at for at in (program, first, second) if at]
+    if not offsets or not all(start <= at < total for at in offsets) or total > end:
+        return None
+    return total
+
+
+def burn(section: bytes | None, read: Read, start: int, end: int) -> int | None:
+    """Where a WiX Burn bundle's containers end. The first follows the
+    program; the rest follow that, or the signature the program had before
+    they were attached when there is one."""
+    if not section or len(section) < 52:
+        return None
+    if struct.unpack_from("<I", section, 0)[0] != _BURN:
+        return None
+    stub, _, signature, signature_size, _, count = struct.unpack_from("<6I", section, 24)
+    if stub != start or not 1 <= count <= 64 or len(section) < 48 + 4 * count:
+        return None
+    at = start
+    for index, size in enumerate(struct.unpack_from(f"<{count}I", section, 48)):
+        if index == 1 and signature:
+            if not at <= signature <= end:
+                break
+            at = signature + signature_size
+        if not size or at + size > end or not cab.validates(read(at, 64), size):
+            break
+        at += size
+    return at if at > start else None
+
+
+def seven_zip(read: Read, start: int, end: int) -> tuple[int, int] | None:
+    window = read(start, min(end - start, _PREAMBLE + 32))
+    at = window.find(_SEVEN_ZIP)
+    while at >= 0:
+        head = window[at:at + 32]
+        if len(head) == 32 and zlib.crc32(head[12:]) == struct.unpack_from("<I", head, 8)[0]:
+            offset, size = struct.unpack_from("<QQ", head, 12)
+            last = start + at + 32 + offset + size
+            if last <= end:
+                return start + at, last
+        at = window.find(_SEVEN_ZIP, at + 1)
+    return None
+
+
+def _rar4(read: Read, at: int, end: int) -> int | None:
+    at += len(_RAR4)
+    for _ in range(_MAX_BLOCKS):
+        head = read(at, 7)
+        if len(head) < 7:
+            return None
+        crc, kind, flags, size = struct.unpack("<HBHH", head)
+        if size < 7 or not 0x72 <= kind <= 0x7B:
+            return None
+        block = read(at, size)
+        if len(block) < size:
+            return None
+        # A main or file block's CRC leaves out the comment inside it, which
+        # RAR 2 and before wrote there; those are checked by shape alone.
+        embedded = (kind == 0x73 and flags & 0x02) or (kind == 0x74 and flags & 0x08)
+        if not embedded and kind != 0x79 and zlib.crc32(block[2:]) & 0xFFFF != crc:
+            return None
+        if kind == 0x73 and flags & 0x80:
+            return None     # every block after it is encrypted
+        if kind == 0x7B:
+            return at + size
+        extra = 0
+        if flags & 0x8000 or kind == 0x74:
+            if size < 11:
+                return None
+            extra = struct.unpack_from("<I", block, 7)[0]
+            if kind in (0x74, 0x7A) and flags & 0x100 and size >= 36:
+                extra += struct.unpack_from("<I", block, 32)[0] << 32
+        at += size + extra
+        if at == end:
+            return end      # no end block: RAR 2 and before
+        if at > end:
+            return None
+    return None
+
+
+def _vint(data: bytes, at: int) -> tuple[int, int]:
+    value = 0
+    for shift in range(0, 70, 7):
+        if at >= len(data):
+            raise ValueError("a number runs past its header")
+        byte = data[at]
+        at += 1
+        value |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return value, at
+    raise ValueError("a number of more than ten bytes")
+
+
+def _rar5(read: Read, at: int, end: int) -> int | None:
+    at += len(_RAR5)
+    for _ in range(_MAX_BLOCKS):
+        head = read(at, 7)
+        if len(head) < 7:
+            return None
+        size, begins = _vint(head, 4)
+        if not 2 <= size <= _MAX_RAR5_HEADER:
+            return None
+        block = read(at, begins + size)
+        if len(block) < begins + size or \
+                zlib.crc32(block[4:]) != struct.unpack_from("<I", block)[0]:
+            return None
+        kind, cursor = _vint(block, begins)
+        flags, cursor = _vint(block, cursor)
+        if kind == 4:
+            return None     # every block after it is encrypted
+        if flags & 1:
+            _, cursor = _vint(block, cursor)
+        data = _vint(block, cursor)[0] if flags & 2 else 0
+        at += len(block) + data
+        if at > end:
+            return None
+        if kind == 5:
+            return at
+    return None
+
+
+def rar(read: Read, start: int, end: int) -> tuple[int, int] | None:
+    window = read(start, min(end - start, _PREAMBLE + 8))
+    for magic, walk in ((_RAR5, _rar5), (_RAR4, _rar4)):
+        at = window.find(magic)
+        if at >= 0:
+            try:
+                last = walk(read, start + at, end)
+            except ValueError:
+                last = None
+            if last is not None and last <= end:
+                return start + at, last
+    return None
+
+
+def zip_end(read: Read, start: int, end: int) -> int | None:
+    """Where a ZIP at `start` ends. Its offsets may count from there or, as
+    a self-extracting one's often do, from the start of the program."""
+    length = resources.zip_length(read, start, end - start)
+    if length:
+        return start + length
+    if read(start, 4) != b"PK\x03\x04":
+        return None
+    search = max(start, end - resources._EOCD_SEARCH)
+    tail = read(search, end - search)
+    at = tail.rfind(resources._EOCD)
+    if at < 0 or at + 22 > len(tail):
+        return None
+    size, directory, comment = struct.unpack_from("<IIH", tail, at + 12)
+    if directory < start or directory + size != search + at:
+        return None
+    return min(end, search + at + 22 + comment)
+
+
+def explain(read: Read, start: int, end: int, inno_table: bytes | None = None,
+            burn_section: bytes | None = None) -> list[Span]:
+    """(kind, start, end) for everything in the overlay that accounts for
+    itself. Nothing raises: what does not hold is not there."""
+    out: list[Span] = []
+
+    def add(kind: str, found: Any) -> None:
+        if isinstance(found, tuple):
+            out.append((kind, *found))
+        elif found is not None:
+            out.append((kind, start, found))
+
+    add("NSIS", nsis(read, start, end))
+    add("Inno Setup", inno(inno_table, start, end))
+    add("WiX Burn", burn(burn_section, read, start, end))
+    if not out:
+        add("cabinet", None if not (size := cab.validates(read(start, 64), end - start))
+            else start + size)
+        add("ZIP", zip_end(read, start, end))
+        add("7-Zip", seven_zip(read, start, end))
+        add("RAR", rar(read, start, end))
+    return out

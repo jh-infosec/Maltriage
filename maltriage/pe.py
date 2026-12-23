@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from . import apis
-from . import images, resources
+from . import images, installers, resources
 from .base import (ParserUnavailable, RandomAccessExtractor, _share_budget,
                    region_entropy, safe_text)
 from .entropy import byte_counts, entropy_from_counts, ratio as _ratio
@@ -406,6 +406,7 @@ class PEExtractor(RandomAccessExtractor):
     """
 
     name = "pe"
+    ceiling = "pe_max_parse_bytes"
 
     def applies_to(self, path: Path, ctx: dict[str, Any], config: dict[str, Any]) -> bool:
         return ctx.get("family") == "pe"
@@ -496,7 +497,7 @@ class PEExtractor(RandomAccessExtractor):
             {"present": False, "common_names": [], "validated": False})
         data["overlay"] = attempt(
             "overlay",
-            lambda: self._overlay(pe, size, config, data["certificate"]), None)
+            lambda: self._overlay(pe, ctx, config, data["certificate"]), None)
 
         # pefile records a warning and carries on where it would otherwise
         # have to give up: an import directory at an impossible RVA, a
@@ -822,7 +823,7 @@ class PEExtractor(RandomAccessExtractor):
             "validated": False,
         }
 
-    def _overlay(self, pe, size: int, config: dict[str, Any],
+    def _overlay(self, pe, ctx: dict[str, Any], config: dict[str, Any],
                  certificate: dict[str, Any] | None) -> dict[str, Any] | None:
         """Bytes past the last section that no loader maps.
 
@@ -834,7 +835,12 @@ class PEExtractor(RandomAccessExtractor):
         forged security directory covering most of the file erases the
         overlay from the report entirely, which hides a dropper's payload for
         the price of two DWORDs.
+
+        What an installer's own format, or a program carried whole and opened
+        on its own, accounts for is taken out before what is left is looked
+        at for random-looking data (v0.7.35).
         """
+        size = ctx["size"]
         start = pe.get_overlay_data_start_offset()
         if start is None:
             return None
@@ -851,7 +857,21 @@ class PEExtractor(RandomAccessExtractor):
         floor = config_int(config, "entropy_min_window_bytes", 256)
         entropy, ratio, sampled, _ = (region_entropy(pe.__data__, start, length, cap)
                                       if length >= floor else (None, None, False, 0))
+        explained = [(kind, max(lo, start), min(hi, end))
+                     for kind, lo, hi in _overlay_spans(pe, ctx, start, end)
+                     if lo < end and hi > start]
+        rest = _outside(_merge([(lo, hi) for _, lo, hi in explained]), start, end)
+        hot, first_hot = _hot_bytes(
+            pe.__data__, rest, config_int(config, "pe_unexplained_overlay_bytes", 65536),
+            config_int(config, "entropy_window_bytes", 8192),
+            config_ratio(config, "entropy_window_ratio", 0.94),
+            config_int(config, "pe_entropy_budget_bytes", 67108864))
         return {
+            "formats": sorted({kind for kind, _, _ in explained}),
+            "unexplained_bytes": sum(hi - lo for lo, hi in rest),
+            #: Stops counting at `pe_unexplained_overlay_bytes`.
+            "unexplained_hot_bytes": hot,
+            "first_hot_offset": first_hot,
             "offset": start,
             "size": length,
             "fraction_of_file": round(length / size, 4) if size else 0.0,
@@ -1112,6 +1132,21 @@ class PEExtractor(RandomAccessExtractor):
                     f"{overlay['size']} bytes appended after the last section",
                     "info"))
 
+        least = config_int(config, "pe_unexplained_overlay_bytes", 65536)
+        if overlay and (overlay.get("unexplained_hot_bytes") or 0) >= least:
+            known = overlay.get("formats") or []
+            out.append(mk_finding(self.name, "unexplained_overlay",
+                f"{overlay['unexplained_bytes']} bytes appended after the last section "
+                + (f"are outside the {' and '.join(known)} data there" if known
+                   else "are no installer's or archive's this tool can recognise")
+                + f", and at least {overlay['unexplained_hot_bytes']} of them, from offset "
+                f"{overlay['first_hot_offset']}, are as random as encrypted data: how a "
+                "small loader carries a big payload", "medium",
+                evidence=[{"name": "unexplained_bytes", "value": overlay["unexplained_bytes"]},
+                          {"name": "unexplained_hot_bytes",
+                           "value": overlay["unexplained_hot_bytes"]},
+                          {"name": "offset", "value": overlay["first_hot_offset"]}]))
+
         callbacks = data.get("tls_callbacks") or []
         if callbacks:
             out.append(mk_finding(self.name, "tls_callbacks_present",
@@ -1247,6 +1282,92 @@ def _merge(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
         else:
             merged.append((lo, hi))
     return merged
+
+
+def _outside(spans: list[tuple[int, int]], start: int, end: int) -> list[tuple[int, int]]:
+    """What of [start, end) none of the merged `spans` covers."""
+    out, at = [], start
+    for lo, hi in spans:
+        if lo > at:
+            out.append((at, lo))
+        at = max(at, hi)
+    if at < end:
+        out.append((at, end))
+    return out
+
+
+def _hot_bytes(data, spans: list[tuple[int, int]], enough: int, window: int,
+               threshold: float, budget: int) -> tuple[int, int | None]:
+    """How many bytes of `spans` lie in windows as random as `threshold`,
+    counting no further than `enough`, and where the first such window is.
+
+    Windows start where a span does, and one is never cut across two. Counted
+    rather than averaged: quiet padding beside a payload would hide it from
+    an average, and is one byte in the file for each byte it hides.
+
+    At most `budget` bytes are read. Enough quiet bytes in front to use that
+    up make the file as a whole quiet, and the entropy pass, which reads all
+    of it, names a hot window there on its own.
+    """
+    hot, first = 0, None
+    for lo, hi in spans:
+        for at in range(lo, hi, window):
+            budget -= window
+            if budget < 0:
+                return hot, first
+            piece = bytes(data[at:min(hi, at + window)])
+            if len(piece) < window // 2:
+                continue
+            if _ratio(entropy_from_counts(byte_counts(piece), len(piece)),
+                      len(piece)) >= threshold:
+                first = at if first is None else first
+                hot += len(piece)
+                if hot >= enough:
+                    return hot, first
+    return hot, first
+
+
+def _named_resource(pe, kind: int, name: int, limit: int) -> bytes | None:
+    """The first language of resource `name` of type `kind`, both ids."""
+    directories = pe.OPTIONAL_HEADER.DATA_DIRECTORY
+    root = (directories[DIRECTORY_RESOURCE].VirtualAddress
+            if len(directories) > DIRECTORY_RESOURCE else 0)
+    if not root:
+        return None
+    at = 0
+    for wanted in (kind, name, None):
+        head = _safe_data(pe, root + at, 16)
+        if len(head) < 16:
+            return None
+        named, ids = struct.unpack_from("<HH", head, 12)
+        skip, count = (0, named + ids) if wanted is None else (named, ids)
+        table = _safe_data(pe, root + at + 16 + 8 * skip, 8 * min(count, 4096))
+        entry = next((target for number, target in struct.iter_unpack(
+            "<II", table[:len(table) // 8 * 8]) if wanted in (None, number)), None)
+        if entry is None or (wanted is None) == bool(entry & 0x80000000):
+            return None
+        at = entry & 0x7FFFFFFF
+    leaf = _safe_data(pe, root + at, 8)
+    if len(leaf) < 8:
+        return None
+    rva, size = struct.unpack("<II", leaf)
+    return _safe_data(pe, rva, min(size, limit)) or None
+
+
+def _overlay_spans(pe, ctx: dict[str, Any], start: int, end: int) -> list[tuple[str, int, int]]:
+    """(what, start, end) for what accounts for itself in an overlay."""
+    section = next((s for s in pe.sections if s.Name.rstrip(b"\x00") == b".wixburn"), None)
+    spans = installers.explain(
+        resources.bytes_reader(pe.__data__), start, end,
+        inno_table=_named_resource(pe, 10, 11111, 256),
+        burn_section=(_file_data(pe, section.PointerToRawData, min(section.SizeOfRawData, 512))
+                      if section else None))
+    if ctx.get("container_span"):
+        at, length = ctx["container_span"]
+        spans.append(("PyInstaller", at, at + length))
+    # Programs carried whole, each opened and reported on its own (v0.7.34).
+    spans.extend(("program", at, at + length) for at, length in ctx.get("member_spans") or [])
+    return spans
 
 
 def resource_images(data, directory_rva: int, section: dict[str, Any],

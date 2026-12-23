@@ -231,7 +231,8 @@ def build_pe(sections=None, imports=None, overlay=b"", machine=MACHINE_I386,
     writer that packs them back to back. The size the runtime header gives
     ends where the last value does, padding after it not counted.
 
-    `resources` is a list of (type id, data) and adds a `.rsrc` section
+    `resources` is a list of (type id, data) or (type id, data, name id),
+    numbered from 1 where no name is given, and adds a `.rsrc` section
     holding a real resource directory, one name and one language per entry,
     with the data directory pointed at it.
 
@@ -533,8 +534,9 @@ def _resource_blob(rva: int, resources) -> bytes:
     def directory(count: int) -> bytes:
         return struct.pack("<IIHHHH", 0, 0, 0, 0, 0, count)
 
-    types = sorted({kind for kind, _ in resources})
-    members = {kind: [i for i, (k, _) in enumerate(resources) if k == kind] for kind in types}
+    types = sorted({entry[0] for entry in resources})
+    members = {kind: [i for i, entry in enumerate(resources) if entry[0] == kind]
+               for kind in types}
     count = len(resources)
     at = 16 + 8 * len(types)
     names_at = {}
@@ -550,11 +552,13 @@ def _resource_blob(rva: int, resources) -> bytes:
     for kind in types:
         out += directory(len(members[kind]))
         for number, index in enumerate(members[kind], start=1):
+            if len(resources[index]) > 2:
+                number = resources[index][2]
             out += struct.pack("<II", number, 0x80000000 | (languages_at + 24 * index))
     for index in range(count):
         out += directory(1) + struct.pack("<II", 0x409, entries_at + 16 * index)
     body = b""
-    for _, blob in resources:
+    for _, blob, *_ in resources:
         out += struct.pack("<IIII", rva + data_at + len(body), len(blob), 0, 0)
         body += blob + b"\x00" * (-len(blob) % 8)
     return out + body

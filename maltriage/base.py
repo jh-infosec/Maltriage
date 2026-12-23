@@ -104,7 +104,13 @@ class RandomAccessExtractor(Extractor):
     `max_parse_bytes` and records the refusal, because a parser handed hostile
     input is the one place in this tool where work is not bounded by the
     configured read sizes.
+
+    `ceiling` names the setting that is its limit. One whose work is bounded
+    by its own settings, whatever the size of the file, names its own: until
+    v0.7.35 a loader padded with zeros past 512 MiB was not parsed at all.
     """
+
+    ceiling = "max_parse_bytes"
 
     @abstractmethod
     def parse(self, path: Path, ctx: dict[str, Any],
