@@ -10,6 +10,7 @@ consumers can fail loudly rather than mis-parse.
 """
 
 from __future__ import annotations
+import errno
 import json
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -17,7 +18,7 @@ from typing import Any
 
 from . import attack
 
-SCHEMA_VERSION = "1.7"
+SCHEMA_VERSION = "1.8"
 
 SEVERITIES = ("info", "low", "medium", "high")
 SEVERITY_RANK = {s: i for i, s in enumerate(SEVERITIES)}
@@ -98,6 +99,26 @@ def at_gate(report: "Report", gate: str) -> bool:
     return SEVERITY_RANK[report.severity] >= SEVERITY_RANK[gate]
 
 
+def machine_fault(exc: BaseException) -> bool:
+    """Whether `exc` is about the computer rather than the file.
+
+    Parsers raise `OSError` over what a file says as well: `gzip` with no
+    error number at all, and a seek to a place that cannot be with EINVAL,
+    which is also what Windows gives for a file its antivirus is holding.
+    """
+    if getattr(exc, "winerror", None) in (225, 226):    # ERROR_VIRUS_INFECTED, _DELETED
+        return True
+    return isinstance(exc, MemoryError) or (
+        isinstance(exc, OSError) and exc.errno not in (None, errno.EINVAL, errno.EOVERFLOW))
+
+
+def reason(exc: BaseException) -> str:
+    """An exception for a report. An `OSError` quotes the path it is about,
+    which can be this computer's temporary directory."""
+    text = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
 def max_severity(findings: list[dict[str, Any]]) -> str:
     if not findings:
         return "info"
@@ -126,6 +147,15 @@ class Report:
     #: Reports on what was inside this one. Populated by the pipeline for an
     #: archive, and empty for everything else.
     children: list["Report"] = field(default_factory=list)
+    #: Which of `errors` and of the notes in `data` are this computer's doing
+    #: rather than the file's: a full disk, no memory, an antivirus that took
+    #: what was unpacked. The same scan elsewhere could find more (v0.7.36).
+    unfinished: list[str] = field(default_factory=list)
+
+    @property
+    def is_unfinished(self) -> bool:
+        """Whether this file or anything inside it was cut short that way."""
+        return bool(self.unfinished) or any(c.is_unfinished for c in self.children)
 
     @property
     def severity(self) -> str:

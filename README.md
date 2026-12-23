@@ -224,6 +224,22 @@ pip install -e '.[test]'    # plus pytest and pyelftools, to run the suite
 Then `maltriage scan <path>`, or `python -m maltriage scan <path>` without
 installing.
 
+It needs Python 3.10 or newer. On Ubuntu that is 22.04 or later, where the
+system's Python wants a virtual environment to install into:
+
+```bash
+sudo apt install git python3-venv
+git clone https://github.com/jh-infosec/Maltriage && cd Maltriage
+python3 -m venv .venv && . .venv/bin/activate
+pip install '.[all]'
+```
+
+With Python 3.14 on Linux (Ubuntu 26.04) `yara-python` 4.5.4 has no ready-made
+build, so `.[all]` also needs `sudo apt install gcc python3-dev`; `.[pe,fast]`
+does without both. Ubuntu 22.04, 24.04, 25.10 and 26.04 are tested (v0.7.35)
+and gave the same findings on the same 1,536 files. Other distributions are
+expected to work and have not been tried.
+
 ## Running maltriage
 
 Generate some synthetic test files
@@ -391,8 +407,11 @@ install, or if the console script is not on your `PATH`.
 `--json` always writes an array, one object per file, whatever the file count.
 
 Exit codes are 0 for clean, 1 when something scores medium or above, and 2
-when the scan could not run at all, so the tool drops into a shell pipeline
-or a CI gate without conflating a finding with a failure.
+when the scan could not run or could not finish, so the tool drops into a
+shell pipeline or a CI gate without conflating a finding with a failure. Not
+finished means this computer cut it short: a full disk, no memory, or an
+antivirus that took what was unpacked. What was found before that still
+exits 1. A limit of the tool's own does not count; the report states it.
 
 A container is scanned by scanning what is inside it. `maltriage scan
 installer.zip` unpacks members into a temporary directory the tool deletes
