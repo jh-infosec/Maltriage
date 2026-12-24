@@ -197,7 +197,8 @@ plus the names everything imports:
 | `entropy_scan.py` | 188 | the windowed scan; the arithmetic stays in `entropy.py`, which the secret engine shares |
 | `embedded.py` | 283 | a whole program inside another, as it is or XOR-ed with a key of 1, 2, 4, 8 or 16 bytes, and the reader that decodes it |
 | `encoded.py` | 609 | payloads a program carries as text or spread out: base64, hexadecimal, base85, lists of numbers, zeros between, judged as the bytes they stand for |
-| `written.py` | 368 | files written as text in a script, a page or a document part: read back, named by what they are, and handed to the archive extractor as members |
+| `written.py` | 439 | files written as text in a script, a page or a document part: read back, named by what they are, and handed to the archive extractor as members |
+| `folding.py` | 246 | what a script says once its strings are put back together: joined, unescaped, un-reversed and decoded by fixed rewritings, never run |
 | `installers.py` | 263 | how much of a program's appended data an installer's or archive's own structure accounts for |
 | `strings.py` | 804 | ASCII and UTF-16 extraction, IOCs, the run scanner, and long runs read in blocks |
 | `pe.py` | 923 | PE structure, and `certificate_range` for phase 1 |

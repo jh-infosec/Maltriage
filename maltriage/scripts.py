@@ -44,6 +44,7 @@ from bisect import bisect_left
 from pathlib import Path
 from typing import Any
 
+from . import folding
 from .base import StreamExtractor
 from .config import config_int
 from .models import mk_finding
@@ -211,6 +212,13 @@ _SHAPE_HINTS: tuple[tuple[tuple[str, ...], ...], ...] = (
 )
 
 
+def _casefold(text: str) -> str:
+    if not text.isascii():
+        for odd, plain in _FOLD.items():
+            text = text.replace(odd, plain)
+    return text.casefold()
+
+
 def _present(folded: str, groups) -> bool:
     return all(any(word in folded for word in group) for group in groups)
 
@@ -227,7 +235,7 @@ _WSH_HINTS = (("xmlhttp", "winhttp.winhttprequest", "urldownloadtofile"),
 #: not turn either into a bare `i`, so `\u0131ex` would match the pattern and
 #: miss its hint. Every other character `re` matches to an ASCII letter
 #: case-folds to it; a test walks all of Unicode to keep that true.
-_FOLD = {0x130: "i", 0x131: "i"}
+_FOLD = {"\u0130": "i", "\u0131": "i"}
 #: Off only in the test that checks the hints change no answer.
 _USE_HINTS = True
 
@@ -315,6 +323,12 @@ def unpadded(raw: bytes) -> bytes:
     return kept + b"\x00" if len(kept) % 2 and len(kept) < len(raw) else kept
 
 
+#: Every word some rule cannot do without.
+_WORDS = sorted({word for groups in (*_SHAPE_HINTS, _WSH_HINTS) for group in groups for word in group}
+                | {word for _, _, words in (*EXECUTION, *DOWNLOAD) for word in words}
+                - {"sh", "http", "/i:", "<(", "function", "exec", "decode", "assembly", "script"})
+
+
 def decode(raw: bytes) -> str | None:
     """The bytes as text, or `None` if they do not read as text.
 
@@ -395,14 +409,21 @@ def uncommented(text: str, language_name: str | None) -> str:
     return pattern.sub(blank, text) if pattern else text
 
 
-def scan(text: str) -> dict[str, Any]:
-    """Names from this module's lists, never the text they were found in."""
-    language_name = language(text)
+def scan(text: str, language_name: str | None = None,
+         new: frozenset[str] | None = None) -> dict[str, Any]:
+    """Names from this module's lists, never the text they were found in.
+
+    With `new`, only the rules that need one of those words are tried, for a
+    text whose language is known already: the second look at a folded one.
+    """
+    language_name = language_name or language(text)
     text = uncommented(text, language_name)
     newlines = [m.start() for m in re.finditer("\n", text)]
-    folded = text.translate(_FOLD).casefold() if _USE_HINTS else None
+    folded = _casefold(text) if _USE_HINTS else None
 
     def worth(groups) -> bool:
+        if new is not None and not any(word in new for group in groups for word in group):
+            return False
         return folded is None or _present(folded, groups)
 
     shapes: list[str] = []
@@ -422,6 +443,17 @@ def scan(text: str) -> dict[str, Any]:
         "hidden": ((worth((("-w", "createnowindow"),)) and bool(HIDDEN.search(text)))
                    or (worth(((".run",),)) and _chain(text, newlines, _HIDDEN_RUN))),
     }
+
+
+def _new_words(text: str, folded: str) -> frozenset[str]:
+    """The words a rule needs that folding brought out. Most texts that fold
+    at all, minified JavaScript above all, have none of them."""
+    after = _casefold(folded)
+    there = [word for word in _WORDS if word in after]
+    if not there:
+        return frozenset()
+    before = _casefold(text)
+    return frozenset(word for word in there if after.count(word) > before.count(word))
 
 
 class ScriptExtractor(StreamExtractor):
@@ -479,7 +511,19 @@ class ScriptExtractor(StreamExtractor):
         self._buffer = bytearray()
         if text is None:
             return {"text": False}
-        data: dict[str, Any] = {"text": True, **scan(text),
+        first = scan(text)
+        # The same rules on what it says once its strings are put together:
+        # what is only there was taken apart so as not to be seen (v0.7.38).
+        folded = folding.fold(text, first["language"] == "jscript")
+        hidden: dict[str, Any] = {"shapes": [], "names": []}
+        new = _new_words(text, folded) if folded != text else None
+        if new:
+            second = scan(folded, first["language"], new)
+            hidden = {"shapes": [s for s in second["shapes"] if s not in first["shapes"]],
+                      "names": [n for kind in ("execution", "download") for n in second[kind]
+                                if n not in first[kind]]}
+            first["language"] = first["language"] or second["language"]
+        data: dict[str, Any] = {"text": True, **first, "taken_apart": hidden,
                                 "bytes_read": min(self._seen, self._cap)}
         if self._seen > self._cap:
             data["parse_errors"] = [
@@ -505,6 +549,20 @@ class ScriptExtractor(StreamExtractor):
                 f"{reads_as} with the shape of a dropper: {', '.join(shapes)}", "medium",
                 evidence=[{"name": "shapes", "value": shapes},
                           {"name": "language", "value": language_name}]))
+        hidden = data.get("taken_apart") or {}
+        if hidden.get("shapes"):
+            out.append(mk_finding(
+                self.name, "script_dropper",
+                f"{reads_as} with the shape of a dropper once its strings are put back "
+                f"together: {', '.join(hidden['shapes'])}", "medium",
+                evidence=[{"name": "shapes", "value": hidden["shapes"]},
+                          {"name": "taken_apart", "value": True}]))
+        elif hidden.get("names"):
+            out.append(mk_finding(
+                self.name, "script_hidden_command",
+                f"{reads_as} that names {', '.join(hidden['names'])} only once its strings are "
+                "put back together: written so that a search for it finds nothing", "medium",
+                evidence=[{"name": "names", "value": hidden["names"]}]))
         execution = data.get("execution") or []
         if execution:
             out.append(mk_finding(

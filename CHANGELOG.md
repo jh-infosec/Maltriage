@@ -1,5 +1,50 @@
 # Changelog
 
+## Version 0.7.38 - a script taken apart
+
+### What was missed
+
+An obfuscator changes how a command is written and not what it is. `IEX`
+becomes `'I'+'EX'`, or `I`E`X`, or three numbers, and no line of the script
+has a word any rule looks for. Of 36 test scripts taken apart the ways the
+public tools do it, 10 were held, 7 of them only by a YARA rule for the first
+letters of a program in base64.
+
+### The change
+
+`folding.py` puts the strings of a script back together: strings joined with
+`+` or `&` or added a line at a time, PowerShell ticks, `-f` and `[char]`,
+VBScript `Chr`, JavaScript `fromCharCode` and escapes, batch carets and `set`,
+names given one constant, lists of character codes, and commands written
+backwards or in base64. Up to three times over, because they are used on top
+of each other. Nothing is run or evaluated: each spelling has one fixed
+rewriting, on a text of bounded length.
+
+The rules a script is read by are then asked again:
+
+- a dropper's shape that is only there once the strings are together is
+  `script_dropper`, `medium`, and says so;
+- a command such as `WScript.Shell` or `powershell` that is only there then is
+  `script_hidden_command`, `medium`. It was written so that a search for it
+  finds nothing.
+
+Files written in text are looked for in the same way, so a program cut into
+strings of any length, with a letter between them, with a letter replaced, or
+written as character codes is `program_as_text`. Random-looking data that only
+appears when strings are joined counts in what Windows runs and nowhere else.
+
+35 of the 36 are held now. The last has a letter in every three with nothing
+in the script that takes it out.
+
+Measured with the whole tool on 42,616 ordinary scripts, pages and data files,
+before and after: no file changed verdict, and `script_hidden_command` is on
+none. Text files take about 40% longer to read; programs do not.
+
+### Also
+
+- The suite passed on GitHub on its first run: Windows, macOS, Ubuntu, Debian,
+  Fedora, Arch and ARM.
+
 ## Version 0.7.37 - what a script carries
 
 ### What was missed
