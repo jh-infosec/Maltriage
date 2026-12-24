@@ -54,21 +54,21 @@ from typing import Any
 from .base import RandomAccessExtractor
 from .config import config_bool, config_int, config_list
 from .models import machine_fault, mk_finding, reason
-from . import cab, chm, disk, onenote, pyinstaller, rtf, xlm, zips
+from . import cab, chm, disk, onenote, pyinstaller, rtf, sevenzip, xlm, zips
 from .embedded import Decoded
 
-#: Families this extractor will open. RAR and 7z are recognised by the
-#: signature table and deliberately not opened: both need a third-party
-#: decompressor, and an optional dependency that unpacks hostile input is a
-#: larger decision than an optional dependency that parses it.
-ARCHIVE_FAMILIES = ("zip", "gzip", "tar", "iso", "fat", "rtf", "onenote", "chm", "cab")
+#: Families this extractor will open. RAR is recognised by the signature
+#: table and deliberately not opened: it needs a third-party decompressor, and
+#: an optional dependency that unpacks hostile input is a larger decision than
+#: an optional dependency that parses it. 7z was thought to until v0.7.39.
+ARCHIVE_FAMILIES = ("zip", "gzip", "tar", "iso", "fat", "rtf", "onenote", "chm", "cab",
+                    "7z", "xz", "bzip2", "zstd")
 
 #: Recognised, not opened. Reported so the absence of member analysis has a
 #: reason attached rather than looking like an archive with nothing in it.
-UNSUPPORTED_FAMILIES = ("rar", "7z", "udf", "vhd", "vhdx")
+UNSUPPORTED_FAMILIES = ("rar", "udf", "vhd", "vhdx")
 _UNSUPPORTED_REASONS = {
     "rar": "unpacking it needs a third-party decompressor this tool does not take",
-    "7z": "unpacking it needs a third-party decompressor this tool does not take",
     "udf": "it is a UDF image with no ISO 9660 tree, and this tool reads ISO 9660 and FAT",
     "vhd": "a virtual disk holds a partitioned volume, usually NTFS, which this tool does not read",
     "vhdx": "a virtual disk holds a partitioned volume, usually NTFS, which this tool does not read",
@@ -472,6 +472,38 @@ class _Queue:
                    if self._urgency(item) < 2 and not self._unreadable(item))
 
 
+class _Left:
+    """Stands in for a `_Queue` whose choice was made beforehand."""
+
+    def __init__(self, count: int):
+        self._count = count
+
+    def left(self) -> int:
+        return self._count
+
+
+def _within(items: list[Any], budget: Budget, unreadable) -> tuple[set[int], int]:
+    """Which of `items` to open, by `id`, under what is left of the budget,
+    and how many that run or carry something are not among them. The order is
+    `_Queue`'s, a quarter kept back from the rest included."""
+    entries = budget.max_entries - budget.entries_used
+    room = budget.max_total_bytes - budget.bytes_used
+    items = [item for item in items if not unreadable(item)]
+    if len(items) <= entries and sum(min(i.size, budget.max_member_bytes) for i in items) <= room:
+        return {id(item) for item in items}, 0
+    chosen, left = set(), 0
+    for item in sorted(items, key=lambda item: _urgency(item.name)):
+        rest = _urgency(item.name) >= 2
+        size = min(item.size, budget.max_member_bytes)
+        if entries - 1 < (budget.max_entries // 4 if rest else 0) or \
+                room - size < (budget.max_total_bytes // 4 if rest else 0):
+            left += not rest
+            continue
+        entries, room = entries - 1, room - size
+        chosen.add(id(item))
+    return chosen, left
+
+
 def _until_it_breaks(members, data: dict[str, Any]):
     """The files a container lists, as far as its list reads: one that stops
     in the middle still has the files before it."""
@@ -544,6 +576,10 @@ class ArchiveExtractor(RandomAccessExtractor):
                 self._zip(path, Path(staging) if staging else None, budget, data)
             elif family == "gzip":
                 self._gzip(path, Path(staging) if staging else None, budget, data)
+            elif family == "7z":
+                self._sevenzip(path, Path(staging) if staging else None, budget, data)
+            elif family in ("xz", "bzip2", "zstd"):
+                self._stream(path, family, Path(staging) if staging else None, budget, data)
             elif family == "rtf":
                 self._rtf(path, Path(staging) if staging else None, budget, data, config)
             elif family == "onenote":
@@ -790,6 +826,55 @@ class ArchiveExtractor(RandomAccessExtractor):
         }
         with zips.Gunzip(path.open("rb")) as handle:
             self._stage(handle, stored, entry, staging, budget, data)
+
+    def _stream(self, path: Path, family: str, staging: Path | None, budget: Budget,
+                data: dict[str, Any]) -> None:
+        """One file under one compression, as gzip is, with no name in it."""
+        data["member_count"] += 1
+        name = path.stem or "member"
+        entry = {"name": _display(name), "declared_size": None,
+                 "compressed_size": path.stat().st_size, "encrypted": False}
+        with zips.Unpacked(path.open("rb"), family) as handle:
+            self._stage(handle, name, entry, staging, budget, data)
+
+    def _sevenzip(self, path: Path, staging: Path | None, budget: Budget,
+                  data: dict[str, Any]) -> None:
+        """The files of a 7z, in the order they are packed: most are one
+        stream, so what is worth opening is chosen before any is."""
+        with path.open("rb") as handle:
+            try:
+                archive = sevenzip.Archive(handle)
+            except sevenzip.Encrypted as exc:
+                data["encrypted_members"] += 1
+                data["parse_errors"].append(f"7z: {exc}, so not even names are known")
+                return
+            files = [m for m in archive.members if not m.is_directory]
+            chosen, left = _within(files, budget, lambda m: m.encrypted)
+            data["_queues"] = [*data.get("_queues", []), _Left(left)]
+            for member in files:
+                if member.encrypted or member.folder is None:
+                    if not budget.take_listing():
+                        data["truncated"] = True
+                        return
+                    data["member_count"] += 1
+                    data["encrypted_members"] += member.encrypted
+                    data["entries"].append({
+                        "name": _display(member.name), "declared_size": member.size,
+                        "compressed_size": None, "encrypted": member.encrypted, "staged": False})
+            for member, content in archive.contents(budget.out_of_time):
+                if budget.out_of_time() or not budget.take_listing():
+                    data["truncated"] = True
+                    return
+                data["member_count"] += 1
+                entry = {"name": _display(member.name), "declared_size": member.size,
+                         "compressed_size": None, "encrypted": False}
+                if id(member) not in chosen:
+                    data["truncated"] = True
+                    data["entries"].append({**entry, "staged": False})
+                    continue
+                self._stage(content, member.name, entry, staging, budget, data)
+            if data["truncated"]:
+                budget.note("more in the archive than may be opened, so what runs came first")
 
     def _disk(self, path: Path, family: str, staging: Path | None, budget: Budget,
               data: dict[str, Any]) -> None:

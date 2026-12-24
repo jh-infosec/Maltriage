@@ -1,5 +1,60 @@
 # Changelog
 
+## Version 0.7.39 - checked against other tools
+
+Every fact this tool states was compared with what an unrelated tool says of
+the same file: LIEF on 4,604 Windows programs, `readelf` on 700 Linux ones,
+7-Zip and `tar` on archives made for it, and Python's own arithmetic.
+
+Hashes, sections, timestamps, entry points, .NET, TLS and debug information
+agreed on every program, section entropy to the third decimal, and 1,581
+differences over overlays were signatures, which are not one. The rest were
+faults here, and are fixed:
+
+- **Imports after the first 8,192 were not reported**, nor were the libraries
+  they are from. `pefile` stops there, so 8,192 imports of nothing hid what a
+  program can do. The table is now read directly when that happens: 34,103
+  imports in the longest. Exports past 4,096 are counted too.
+- **The libraries an ELF needs were missing** when its string table was over
+  256 KiB: 6 of 700.
+- A program with a signature table that holds no signature was `signed`.
+
+### 7z, and its relations
+
+- **7z archives are opened.** They were recognised and left, because unpacking
+  one was thought to need a decompressor this tool does not take. LZMA and
+  LZMA2 are in Python, and so are all of 7-Zip's filters for programs but one,
+  which is written out here. In 16 settings of 7-Zip every file comes out with
+  its own hash. PPMd is not read, and an encrypted archive says so.
+- **XZ, BZIP2 and, on Python 3.14, Zstandard** are opened as gzip is. Until now
+  a `.tar.xz` said nothing at all, not even that it had not been read.
+- **Deflate64** in a ZIP is read. Windows opens such a file by double-clicking.
+
+A 7z is one long stream, so what is worth opening is chosen before any of it
+is: with more files than the budget has room for, what runs comes first.
+
+### Strings in a table
+
+The obfuscator most used on JavaScript moves every string into an array,
+shuffles it, and asks for each by a number, with base64 or RC4 on top. Of 60
+harmless scripts it made at ten settings, 15 were held. `tables.py` puts the
+strings back where they are used, by reading and not by running: 60 of 60 are
+held now, and all 102 that two older versions of it made. Ordinary code put
+through the same settings, 162 files, is not held.
+
+A script that keeps its strings in such a table and names something that
+starts programs is `script_hidden_command`.
+
+### Also in scripts
+
+Sums of plain numbers are worked out, `-bxor` included, and checked against
+Python's on 72,000 of them. The letters PowerShell can take from
+`$env:ComSpec`, `$PSHOME`, `$ShellId` and its preferences to spell a command
+are known, and so are batch slices such as `%a:~3,1%`.
+
+Measured with the whole tool before and after on 42,616 ordinary scripts,
+pages and data files and on 4,604 programs: no verdict changed.
+
 ## Version 0.7.38 - a script taken apart
 
 ### What was missed

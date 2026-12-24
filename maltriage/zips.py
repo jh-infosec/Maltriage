@@ -34,6 +34,8 @@ import zlib
 from dataclasses import dataclass
 from typing import Any
 
+from . import inflate64
+
 try:        # Python 3.14
     from compression import zstd as _zstd
 except ImportError:
@@ -41,7 +43,7 @@ except ImportError:
 
 _LOCAL = b"PK\x03\x04"
 _HEADER = struct.Struct("<4s5H3I2H")
-_STORED, _DEFLATED, _BZIP2, _LZMA, _ZSTD = 0, 8, 12, 14, 93
+_STORED, _DEFLATED, _DEFLATED64, _BZIP2, _LZMA, _ZSTD = 0, 8, 9, 12, 14, 93
 #: Methods a header may name and still be taken for one.
 _METHODS = {0, 1, 6, 8, 9, 10, 12, 14, 93, 95, 98, 99}
 _BLOCK = 1 << 20
@@ -52,6 +54,8 @@ _MAX_SEARCHED = 256 << 20
 #: How many marks of a header there are looked at.
 _MAX_TRIED = 65536
 _UNKNOWN = 0xFFFFFFFF
+#: What an xz file may make its decompressor use.
+_MOST_MEMORY = 256 << 20
 
 
 @dataclass
@@ -107,6 +111,13 @@ class Content(io.RawIOBase):
             self._decoder = None
         elif method == _DEFLATED:
             self._decoder = _Deflate()
+        elif method == _DEFLATED64:
+            # Taken in whole: this one is written in Python, and is given up
+            # to a limit of its own.
+            self._decoder = inflate64.Decompressor()
+            while self._at < min(end, start + 2 * inflate64.MOST) and (data := self._raw(_BLOCK)):
+                self._decoder.decompress(data, 0)
+            self._decoder.needs_input = False
         elif method == _BZIP2:
             self._decoder = bz2.BZ2Decompressor()
         elif method == _LZMA:
@@ -241,6 +252,61 @@ class Gunzip(io.RawIOBase):
                 if self._take(8) != struct.pack("<II", self._crc, self._read & 0xFFFFFFFF):
                     self.sound = False
                 self._decoder = None
+            if out:
+                buffer[:len(out)] = out
+                return len(out)
+        return 0
+
+    def close(self) -> None:
+        self._handle.close()
+        super().close()
+
+
+class Unpacked(io.RawIOBase):
+    """An xz, bzip2 or Zstandard file's bytes, every stream joined to it
+    included. What was read before any damage is kept."""
+
+    def __init__(self, handle, kind: str):
+        if kind == "zstd" and _zstd is None:
+            raise ValueError("Zstandard needs Python 3.14")
+        self._handle, self._kind = handle, kind
+        self._decoder: Any = None
+        self._held, self._streams, self._over = b"", 0, False
+        self.sound: bool | None = None
+
+    def readable(self) -> bool:
+        return True
+
+    def _begin(self) -> None:
+        self._decoder = (lzma.LZMADecompressor(lzma.FORMAT_XZ, memlimit=_MOST_MEMORY)
+                         if self._kind == "xz" else bz2.BZ2Decompressor()
+                         if self._kind == "bzip2" else _zstd.ZstdDecompressor())
+        self._streams += 1
+
+    def readinto(self, buffer) -> int:
+        want = len(buffer)
+        while want and not self._over:
+            if self._decoder is None:
+                self._held = (self._held or self._handle.read(_PIECE)).lstrip(b"\x00")
+                if not self._held:
+                    self._over = True
+                    break
+                self._begin()
+            data, self._held = self._held, b""
+            if not data and self._decoder.needs_input:
+                data = self._handle.read(_PIECE)
+                if not data:
+                    raise EOFError("the data stops before its own end")
+            try:
+                out = self._decoder.decompress(data, want)
+            except Exception:
+                if self._streams > 1:
+                    # Something else after the last stream, not damage in it.
+                    self.sound, self._over = False, True
+                    break
+                raise
+            if self._decoder.eof:
+                self._held, self._decoder = self._decoder.unused_data, None
             if out:
                 buffer[:len(out)] = out
                 return len(out)

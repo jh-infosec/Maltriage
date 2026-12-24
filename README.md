@@ -71,9 +71,10 @@ It never claims a file is malicious. It ranks a queue.
 - Secret detection over extracted strings: known vendor formats, assignment
   context, and entropy for the formats no rule exists for. Findings carry the
   offset, the length and the rule name, and never the value
-- Archive recursion into ZIP, GZIP and TAR, with members analysed as child
-  reports and severity propagating out of the container. RAR and 7z are
-  recognised and not opened. Every limit is shared by the whole tree: depth,
+- Archive recursion into ZIP, 7z, TAR, GZIP, XZ, BZIP2, cabinets and disk
+  images, with members analysed as child reports and severity propagating out
+  of the container. RAR is recognised and not opened. Every limit is shared by
+  the whole tree: depth,
   entry count, bytes written, wall-clock time and the expansion ratio, which
   is measured from bytes actually written rather than from the sizes the
   archive declares
@@ -81,7 +82,8 @@ It never claims a file is malicious. It ranks a queue.
   hexadecimal, lists of numbers), read back and analysed as members, and pages
   that build a download from their own text (HTML smuggling)
 - Scripts taken apart by an obfuscator, read again with their strings put back
-  together, by fixed rewritings and without running anything
+  together, by fixed rewritings and without running anything. The string tables
+  of the obfuscator most used on JavaScript are read too
 - Extension mismatch detection
 - Validated config, so a bad threshold is reported rather than absorbed
 - Severity scoring and a non-zero exit gate

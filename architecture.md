@@ -198,7 +198,10 @@ plus the names everything imports:
 | `embedded.py` | 283 | a whole program inside another, as it is or XOR-ed with a key of 1, 2, 4, 8 or 16 bytes, and the reader that decodes it |
 | `encoded.py` | 609 | payloads a program carries as text or spread out: base64, hexadecimal, base85, lists of numbers, zeros between, judged as the bytes they stand for |
 | `written.py` | 439 | files written as text in a script, a page or a document part: read back, named by what they are, and handed to the archive extractor as members |
-| `folding.py` | 246 | what a script says once its strings are put back together: joined, unescaped, un-reversed and decoded by fixed rewritings, never run |
+| `folding.py` | 338 | what a script says once its strings are put back together: joined, unescaped, un-reversed and decoded by fixed rewritings, never run |
+| `tables.py` | 275 | JavaScript whose strings are in a shuffled table, plain, in base64 or under RC4: put back where they are used |
+| `sevenzip.py` | 659 | 7z archives: the list of files, the streams, and every filter 7-Zip has for programs |
+| `inflate64.py` | 180 | Deflate64, which Windows opens in a ZIP and `zlib` does not |
 | `installers.py` | 263 | how much of a program's appended data an installer's or archive's own structure accounts for |
 | `strings.py` | 804 | ASCII and UTF-16 extraction, IOCs, the run scanner, and long runs read in blocks |
 | `pe.py` | 923 | PE structure, and `certificate_range` for phase 1 |

@@ -514,12 +514,14 @@ class ScriptExtractor(StreamExtractor):
         first = scan(text)
         # The same rules on what it says once its strings are put together:
         # what is only there was taken apart so as not to be seen (v0.7.38).
-        folded = folding.fold(text, first["language"] == "jscript")
-        hidden: dict[str, Any] = {"shapes": [], "names": []}
+        notes: dict[str, int] = {}
+        folded = folding.fold(text, first["language"] == "jscript", notes)
+        hidden: dict[str, Any] = {"shapes": [], "names": [],
+                                  "from_a_table": notes.get("from_a_table", 0)}
         new = _new_words(text, folded) if folded != text else None
         if new:
             second = scan(folded, first["language"], new)
-            hidden = {"shapes": [s for s in second["shapes"] if s not in first["shapes"]],
+            hidden |= {"shapes": [s for s in second["shapes"] if s not in first["shapes"]],
                       "names": [n for kind in ("execution", "download") for n in second[kind]
                                 if n not in first[kind]]}
             first["language"] = first["language"] or second["language"]
@@ -557,6 +559,17 @@ class ScriptExtractor(StreamExtractor):
                 f"together: {', '.join(hidden['shapes'])}", "medium",
                 evidence=[{"name": "shapes", "value": hidden["shapes"]},
                           {"name": "taken_apart", "value": True}]))
+        elif hidden.get("from_a_table") and (data.get("execution") or hidden["names"]):
+            # Readable in the table or not, a script that starts programs and
+            # looks each of its strings up by a number is not an ordinary one.
+            names = sorted({*(data.get("execution") or []), *hidden["names"]})
+            out.append(mk_finding(
+                self.name, "script_hidden_command",
+                f"{reads_as} that keeps its strings in a shuffled table and names "
+                f"{', '.join(names)}: what an obfuscator makes of a script that starts a "
+                "program", "medium",
+                evidence=[{"name": "names", "value": names},
+                          {"name": "from_a_table", "value": hidden["from_a_table"]}]))
         elif hidden.get("names"):
             out.append(mk_finding(
                 self.name, "script_hidden_command",
