@@ -40,6 +40,7 @@ Five properties are deliberate and should survive future changes:
 from __future__ import annotations
 import logging
 import mmap
+import os
 import struct
 import tempfile
 from pathlib import Path
@@ -216,6 +217,9 @@ def analyse(
 
         # A Windows Installer package: its cabinet, and what it runs (v0.7.40).
         if ctx.get("family") == "ole" and msi.is_package(header, resources.handle_reader(fh)):
+            # On Windows, mapping a file puts its position back to the start,
+            # behind the back of `fh`, which has the rest of it to read.
+            position = os.lseek(fh.fileno(), 0, os.SEEK_CUR)
             try:
                 with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
                     files, signature = msi.streams(
@@ -226,6 +230,8 @@ def analyse(
                                              for span in places] + signature
             except (OSError, ValueError, struct.error) as exc:
                 _failed(report, "msi", exc)
+            finally:
+                os.lseek(fh.fileno(), position, os.SEEK_SET)
 
         # Phase 2: gate the stream extractors on what phase 1 learned, then
         # feed them all from the one read.

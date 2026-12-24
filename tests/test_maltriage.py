@@ -17200,6 +17200,22 @@ def test_a_packages_streams_are_named_and_only_its_files_are_opened(write):
     assert not other.children
 
 
+def test_a_package_is_read_from_start_to_end_where_mapping_a_file_rewinds_it(write, monkeypatch):
+    """Windows does that, to the handle the rest of the file is read by: an
+    MSI's hashes were of its first 32 KiB twice and the rest."""
+    real = pipeline_module.mmap.mmap
+
+    def rewinding(fileno, *args, **kwargs):
+        os.lseek(fileno, 0, os.SEEK_SET)
+        return real(fileno, *args, **kwargs)
+    monkeypatch.setattr(pipeline_module.mmap, "mmap", rewinding)
+    data = _msi({"Binary.a": random.Random(78).randbytes(300_000)})
+    for body in (data, data[:-1000], data[:600]):
+        report = analyse(write("a.msi", body))
+        assert report.data["hashes"]["sha256"] == _sha256_of(body)
+        assert report.data["entropy"]["bytes_scanned"] == len(body)
+
+
 def test_random_bytes_in_a_package_are_judged_in_the_file_they_are_in(write):
     signed = {"a.txt": b"quiet text. " * 20000, "b.zip": _zip_bytes([("a.bin", random.Random(74).randbytes(60_000))])}
     report = analyse(write("a.msi", _msi(signed)))
