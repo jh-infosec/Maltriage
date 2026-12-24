@@ -1,5 +1,9 @@
 """
-Deflate64, which Windows opens in a ZIP and `zlib` does not.
+Deflate the way `zlib` does not read it.
+
+Deflate64 is what Windows opens in a ZIP. NSIS installers have plain Deflate
+with one field left out of the blocks that are only stored, which is how data
+that does not compress goes through it: an encrypted payload, for one.
 
 Deflate with a window of 64 KiB, two more distances and one length that
 means something else. A ZIP written with it opens by double-clicking and, until
@@ -49,7 +53,8 @@ class Decompressor:
     """With the interface `bz2`'s and `lzma`'s have. Everything is taken in
     before anything is given out: the input is a member already bounded."""
 
-    def __init__(self):
+    def __init__(self, nsis: bool = False):
+        self._nsis = nsis
         self._input, self._held, self._output = bytearray(), bytearray(), None
         self._over, self.unused_data, self.needs_input = False, b"", True
 
@@ -62,7 +67,7 @@ class Decompressor:
             self._input += data
             return b""
         if self._output is None:
-            self._output, self.needs_input = _pieces(bytes(self._input)), False
+            self._output, self.needs_input = _pieces(bytes(self._input), self._nsis), False
         while len(self._held) < most and not self._over:
             piece = next(self._output, None)
             self._over = piece is None
@@ -72,7 +77,7 @@ class Decompressor:
         return out
 
 
-def _pieces(data: bytes):
+def _pieces(data: bytes, nsis: bool = False):
     """What `data` stands for, 64 KiB or so at a time."""
     global _FIXED
     out = bytearray()
@@ -118,10 +123,16 @@ def _pieces(data: bytes):
         if kind == 0:
             take(bits & 7)
             length = take(16)
-            if take(16) != length ^ 0xFFFF:
+            if not nsis and take(16) != length ^ 0xFFFF:
                 raise ValueError("a Deflate64 stored block that does not agree with itself")
-            for _ in range(length):
-                out.append(take(8))
+            at -= bits // 8
+            hold = bits = 0
+            if at + length > size:
+                out += data[at:size]
+                yield bytes(out[given:])
+                raise EOFError("the data stops before its own end")
+            out += data[at:at + length]
+            at += length
         elif kind == 3:
             raise ValueError("a Deflate64 block of no kind")
         else:
@@ -157,7 +168,7 @@ def _pieces(data: bytes):
                 else:
                     if code > 285:
                         raise ValueError("a Deflate64 length that is none")
-                    base, extra = _LENGTHS[code - 257]
+                    base, extra = (258, 0) if nsis and code == 285 else _LENGTHS[code - 257]
                     length = base + (take(extra) if extra else 0)
                     base, extra = _DISTANCES[symbol(*distances)]
                     distance = base + (take(extra) if extra else 0)
@@ -168,13 +179,20 @@ def _pieces(data: bytes):
                         out += out[start:start + length]
                     else:
                         out += (out[start:] * (length // distance + 1))[:length]
-                if len(out) >= 1 << 18:
+                if len(out) - given >= 1 << 18:
                     made += len(out) - given
                     yield bytes(out[given:])
                     del out[:-65536]
                     given = len(out)
                     if made > MOST:
                         raise ValueError(f"Deflate64 is read only up to {MOST} bytes")
+        if len(out) - given >= 1 << 18:
+            made += len(out) - given
+            yield bytes(out[given:])
+            del out[:-65536]
+            given = len(out)
+            if made > MOST:
+                raise ValueError(f"Deflate64 is read only up to {MOST} bytes")
         if at - bits // 8 > size:
             raise EOFError("the data stops before its own end")
     yield bytes(out[given:])

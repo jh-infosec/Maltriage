@@ -119,6 +119,8 @@ class EntropyExtractor(StreamExtractor):
         self._standard: list[tuple[int, int]] | None = (
             _merged([(start, end - start) for name, start, end in sections
                      if name in standard]) if sections is not None else None)
+        self._carries = bool(ctx.get("appended_spans")) or ctx.get("family") in config_list(
+            config, "embedded_program_families", [])
         # Where they are, so that `finish` can tell the ones in a program
         # this one carries (v0.7.34). Bounded: past the limit none is told
         # apart, and every one counts.
@@ -151,7 +153,9 @@ class EntropyExtractor(StreamExtractor):
             pieces = self._in_file(start, len(window))
             if not _mostly_inside(window, pieces, self._regions, self._threshold):
                 self._hot_outside += 1
-            if self._standard is not None and not all(
+            if self._standard is None and not self._carries:
+                pass        # nothing in it is opened, so where does not matter
+            elif self._standard is None or not all(
                     _inside(piece, self._standard) for piece in pieces):
                 self._hot_unusual += 1
                 if len(self._unusual) <= _MAX_UNUSUAL:
@@ -159,14 +163,15 @@ class EntropyExtractor(StreamExtractor):
 
     def _in_members(self, ctx: dict[str, Any]) -> int:
         """How many of the hot windows outside the standard sections are, by
-        half or more, in a program carried here and opened on its own.
+        half or more, in a program carried here and opened on its own, or in
+        the files of an archive behind this one (v0.7.40).
 
         Its signature, a picture in it, a packed section: whatever is hot
         there is judged in its own report, by where it is in that program. By
         half, because windows are cut without regard to where it starts; a
         payload beside it that fills a window still has one of its own.
         """
-        spans = _merged(ctx.get("member_spans") or [])
+        spans = _merged([*(ctx.get("member_spans") or []), *(ctx.get("appended_spans") or [])])
         if not spans or len(self._unusual) > _MAX_UNUSUAL:
             return 0
         return sum(1 for pieces in self._unusual
@@ -298,6 +303,9 @@ class EntropyExtractor(StreamExtractor):
             if mode not in ("location", "medium", "low"):
                 mode = "location"
             unusual = data.get("hot_outside_standard_sections")
+            # All of them in a program this file carries: an MSI's own DLLs,
+            # say, whose signatures are random bytes (v0.7.40).
+            carried = unusual is None and data["high_entropy_windows"] == data.get("hot_in_members")
             compiled = unusual is not None and (
                 mode == "low" or (mode == "location" and unusual == 0))
             unknown_mode = config_str(config, "entropy_hotspot_unknown_mode", "low")
@@ -309,16 +317,18 @@ class EntropyExtractor(StreamExtractor):
                 + ("inside a container whose members are analysed on their own" if members
                    else f"every one inside {data.get('format_regions_kind') or 'a region'} "
                         "the file declares" if framed
-                   else "every one inside the program's standard sections or a program it "
+                   else "every one inside the program's standard sections or in what it "
                         "carries, which is analysed on its own"
                    if compiled and unusual == 0 and data.get("hot_in_members")
+                   else "every one inside a program it carries, which is analysed on its own"
+                   if carried
                    else "every one inside the program's standard sections, where compilers "
                         "put constant data" if compiled and unusual == 0
                    else "in a program, held low by entropy_hotspot_pe_mode" if compiled
                    else "in binary data of no format this tool knows, where nothing says "
                         "what its bytes should look like" if unidentified
                    else "possible embedded packed or encrypted payload"),
-                "low" if members or framed or compiled or unidentified else "medium",
+                "low" if members or framed or compiled or carried or unidentified else "medium",
                 evidence=[{"name": "high_entropy_windows",
                            "value": data["high_entropy_windows"]},
                           {"name": "window_count", "value": data["window_count"]},

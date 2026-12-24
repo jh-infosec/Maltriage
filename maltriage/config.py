@@ -560,7 +560,8 @@ DEFAULT_CONFIG = {
     # v0.7.8. It is the export directory's standard name, written by GCC,
     # MinGW, Delphi and Borland linkers, and 58 of 60 packer findings on
     # 600 Program Files binaries were that name. A test now keeps the two
-    # lists apart.
+    # lists apart. `_winzip_` left it in v0.7.40: it is where a WinZip
+    # self-extractor keeps its ZIP, which is opened now.
     "pe_packer_sections": [
         "upx0", "upx1", "upx2", "upx!", ".upx0", ".upx1", ".aspack", ".adata",
         ".asdata", "aspack", ".boom", ".ccg", ".charmve", "bitarts", "dxpack",
@@ -572,7 +573,7 @@ DEFAULT_CONFIG = {
         ".seau", ".sforce3", ".shrink1", ".shrink2", ".shrink3", ".spack",
         ".svkp", ".taz", ".tsuarch", ".tsustub", ".packed", "themida",
         ".themida", ".vmp0", ".vmp1", ".vmp2", ".winapi", "wwpack", ".wwp32",
-        ".y0da", ".yp", "_winzip_",
+        ".y0da", ".yp",
     ],
 
     # Names mainstream toolchains emit. Anything outside this and the packer

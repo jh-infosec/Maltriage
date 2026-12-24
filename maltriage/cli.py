@@ -34,7 +34,7 @@ if sys.version_info < (3, 10):
     sys.exit(2)
 
 from . import __version__
-from . import html_report, known
+from . import html_report, known, parallel
 from .models import SEVERITY_RANK, Report, at_gate, max_severity
 from .pipeline import analyse, analyse_directory
 from .fixtures import write_samples
@@ -276,7 +276,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
     if target.is_file():
         reports = [analyse(target)]
     elif target.is_dir():
-        reports = analyse_directory(target, recursive=args.recursive)
+        reports = analyse_directory(target, recursive=args.recursive,
+                                    jobs=parallel.jobs_from(args.jobs))
     else:
         print(f"{APP_NAME}: no such file or directory: {target}", file=sys.stderr)
         return EXIT_USAGE
@@ -407,7 +408,8 @@ def cmd_corpus(args: argparse.Namespace) -> int:
     result = corpus_module.scan_files(items, per_file=args.per_file,
                                       limit=args.limit,
                                       extensions=args.extension,
-                                      known_good=vouched_for)
+                                      known_good=vouched_for,
+                                      jobs=parallel.jobs_from(args.jobs))
 
     if not result.total_files and args.extension:
         # Said separately from the two messages below, because the cause is
@@ -497,6 +499,17 @@ def cmd_samples(args: argparse.Namespace) -> int:
 
 # Entry point
 
+_JOBS_HELP = ("analyse N files at once, each in a process of its own; 0 is half of the "
+              "processors. The results are the same, in the same order (default 1)")
+
+
+def _jobs(text: str) -> int:
+    number = int(text)
+    if number < 0:
+        raise argparse.ArgumentTypeError(f"a number of files, not {text}")
+    return number
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=APP_NAME,
@@ -519,6 +532,7 @@ def build_parser() -> argparse.ArgumentParser:
                            "never extraction output and never the path")
     scan.add_argument("--known-good", type=Path, metavar="PATH",
                       help="a file of SHA-256 hashes, one per line, naming files that should not fail a build. They are still analysed in full and every finding is still reported; what changes is the gate. A corpus manifest is accepted too")
+    scan.add_argument("-j", "--jobs", type=_jobs, default=1, metavar="N", help=_JOBS_HELP)
     scan.add_argument("-q", "--quiet", action="store_true", help="suppress human output")
     scan.add_argument("-v", "--verbose", action="store_true")
     scan.set_defaults(func=cmd_scan)
@@ -579,6 +593,7 @@ def build_parser() -> argparse.ArgumentParser:
     corpus.add_argument("--max-false-positive-rate", type=float, metavar="RATE",
                         help="exit non-zero if the gate flags more than this "
                              "share of benign files, as a fraction (0.05)")
+    corpus.add_argument("-j", "--jobs", type=_jobs, default=1, metavar="N", help=_JOBS_HELP)
     corpus.add_argument("-q", "--quiet", action="store_true",
                         help="suppress human output")
     corpus.add_argument("-v", "--verbose", action="store_true")

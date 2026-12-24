@@ -39,6 +39,8 @@ Five properties are deliberate and should survive future changes:
 
 from __future__ import annotations
 import logging
+import mmap
+import struct
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -54,9 +56,9 @@ from .extractors import (
 from .archives import Budget, budget_from
 from .models import Report, machine_fault, reason
 from .filetype import signature_reach
-from . import pyinstaller, resources
+from . import installers, msi, pyinstaller, resources
 from .pe import signature_extent
-from .config import DEFAULT_CONFIG, config_int, config_str, validate_config
+from .config import DEFAULT_CONFIG, config_bool, config_int, config_str, validate_config
 
 log = logging.getLogger(__name__)
 
@@ -159,6 +161,11 @@ def analyse(
                 continue
             _file(report, extractor, data, config)
 
+        # Whether what is found below will be opened, and judged there.
+        may_open = (config_bool(config, "archive_recursion", True)
+                    and _depth < budget.max_depth and not budget.out_of_time()
+                    and budget.entries_used < budget.max_entries
+                    and budget.bytes_used < budget.max_total_bytes)
         # A program that carries a PyInstaller archive is a container too,
         # opened in phase 3 like any other. Asked here, through this handle,
         # because the answer is in the file's last few KiB and the parsers
@@ -189,6 +196,36 @@ def analyse(
             found = resources.locate(resources.handle_reader(fh), size)
             if found:
                 ctx["resource_archives"] = found
+            # And what it has behind it, when that is an archive or an
+            # installer's data (v0.7.40).
+            signature = ctx.get("certificate_range")
+            carried = installers.carried(resources.handle_reader(fh),
+                                         signature[0] if signature else size)
+            held = ctx.get("container_span")
+            carried = [(kind, start, end) for kind, start, end in carried
+                       if not (held and held[0] <= start < held[0] + held[1])
+                       # What a section ends with can be a resource's.
+                       and not any(at <= end - 1 < at + length for at, length, _ in found)]
+            if carried:
+                ctx["overlay_archives"] = carried
+                read = resources.handle_reader(fh)
+                if may_open:
+                    ctx["appended_spans"] = [(low, high - low) for kind, start, end in carried
+                                             for low, high in installers.member_spans(
+                                                 read, kind, start, end)]
+
+        # A Windows Installer package: its cabinet, and what it runs (v0.7.40).
+        if ctx.get("family") == "ole" and msi.is_package(header, resources.handle_reader(fh)):
+            try:
+                with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+                    files, signature = msi.streams(
+                        mapped, config_int(config, "ole_max_directory_entries", 8192))
+                ctx["container"], ctx["package_streams"] = "msi", files
+                if may_open:
+                    ctx["appended_spans"] = [span for _, _, places in files
+                                             for span in places] + signature
+            except (OSError, ValueError, struct.error) as exc:
+                _failed(report, "msi", exc)
 
         # Phase 2: gate the stream extractors on what phase 1 learned, then
         # feed them all from the one read.
@@ -242,7 +279,7 @@ def analyse(
     # temporary directory of the machine that scanned it.
     if (ctx.get("family") in ARCHIVE_FAMILIES or ctx.get("container")
             or ctx.get("resource_archives") or ctx.get("embedded_programs")
-            or ctx.get("written_files")):
+            or ctx.get("written_files") or ctx.get("overlay_archives")):
         # `None` means the system temporary directory. A caller may point this
         # elsewhere; the directory is still created fresh, used once and
         # deleted, wherever it lives.
@@ -368,8 +405,14 @@ def analyse_directory(
     recursive: bool = False,
     config: dict[str, Any] | None = None,
     extractors: list[Extractor] | None = None,
+    jobs: int = 1,
 ) -> list[Report]:
-    """Analyse every file in a directory, reusing one set of extractors.
+    """Analyse every file in a directory, reusing one set of extractors, and
+    `jobs` files at once.
+
+    A file that cannot be read, because another program has it open for one,
+    is reported as that. It used to end the scan of the whole directory
+    (v0.7.40).
 
     The extractors are built once and handed to every file, which is what the
     `StreamExtractor` contract has always described: `begin` resets whatever
@@ -383,7 +426,11 @@ def analyse_directory(
     so rebuilding per file would recompile every rule for every sample in the
     directory.
     """
+    from . import parallel      # which needs `analyse`
+
     directory = Path(directory)
-    extractors = extractors if extractors is not None else default_extractors()
     globber = directory.rglob("*") if recursive else directory.glob("*")
-    return [analyse(p, config, extractors) for p in sorted(globber) if p.is_file()]
+    paths = [p for p in sorted(globber) if p.is_file()]
+    found = parallel.analysed(paths, config, jobs, extractors)
+    return [parallel.unread(path, reason(report)) if isinstance(report, OSError) else report
+            for report, path in zip(found, paths)]

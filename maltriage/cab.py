@@ -65,6 +65,8 @@ class Cabinet:
     members: list[Member]
     data_reserve: int
     problems: list[str] = field(default_factory=list)
+    #: {folder: where the blocks read of it end}.
+    ends: dict[int, int] = field(default_factory=dict)
 
     def compression(self, folder: int) -> str:
         kind = self.folders[folder][2] & 0x0F
@@ -175,6 +177,7 @@ def folder_bytes(source: Window, cabinet: Cabinet, index: int, limit: int) -> by
         expected += size
         if expected > limit + _BLOCK:
             break
+    cabinet.ends[index] = at
     if method == 0:
         out = b"".join(block for block, _ in pieces)
         return out[:limit]
