@@ -311,6 +311,11 @@ class ElfExtractor(RandomAccessExtractor):
              sh_link, _, _, _) = struct.unpack(fmt, bytes(data[start:start + expected]))
             raw.append((sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link))
 
+        # A table of nothing but zeros is not one: a header that points past
+        # the end of the file does, until somebody pads the file (v0.7.37).
+        if not any(kind for _, kind, *_ in raw):
+            return []
+
         names, self._names_truncated = self._section_names(
             data, endian, wide, offset, entry_size, shstrndx, len(raw), size, config)
 

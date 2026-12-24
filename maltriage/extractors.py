@@ -73,6 +73,7 @@ from .entropy import (
 )
 from .embedded import EmbeddedProgramExtractor
 from .encoded import EncodedDataExtractor
+from .written import WrittenFileExtractor
 from .entropy_scan import EntropyExtractor, entropy_window_size
 from .filetype import FileTypeExtractor
 from .hashes import HAVE_SSDEEP, FuzzyHashExtractor, HashExtractor
@@ -120,6 +121,7 @@ __all__ = [
     "expected_random_entropy", "shannon",
     "EntropyExtractor", "entropy_window_size", "EmbeddedProgramExtractor",
     "EncodedDataExtractor",
+    "WrittenFileExtractor",
     "FileTypeExtractor",
     "HashExtractor", "FuzzyHashExtractor", "HAVE_SSDEEP",
     "StringsExtractor", "PRINTABLE", "ASCII_RUN", "WIDE_RUN", "IOC_PATTERNS",
@@ -143,7 +145,7 @@ def default_extractors() -> list[Extractor]:
     phase can gate on the family it publishes. Embedded programs finish before
     entropy, which asks where they are."""
     return [FileTypeExtractor(), HashExtractor(), EmbeddedProgramExtractor(),
-            EntropyExtractor(), EncodedDataExtractor(), StringsExtractor(),
+            EntropyExtractor(), EncodedDataExtractor(), WrittenFileExtractor(), StringsExtractor(),
             PEExtractor(), ElfExtractor(), ArchiveExtractor(), OleExtractor(),
             ScriptExtractor(),
             LnkExtractor(),

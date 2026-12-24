@@ -100,7 +100,9 @@ LANGUAGES: dict[str, tuple[re.Pattern, ...]] = {
 }
 
 _CRADLE_VERBS = r"(?:DownloadString|DownloadData|Invoke-WebRequest|\biwr\b|Invoke-RestMethod|\birm\b)"
-_INVOKE = r"(?:\bIEX\b|Invoke-Expression)"
+#: Not with a quote on both sides: that is a name in a list of commands, and
+#: such a list has `iwr` a few names further on (v0.7.37).
+_INVOKE = (r"(?:(?<![\"'])(?:\bIEX\b|Invoke-Expression)|(?:\bIEX\b|Invoke-Expression)(?![\"']))")
 
 
 def _p(pattern: str) -> re.Pattern:
@@ -149,6 +151,28 @@ SHAPES: tuple[tuple[str, tuple[tuple[re.Pattern, int, bool], ...]], ...] = (
     # Process substitution runs a download the way a pipe does.
     ("download piped to a shell", (
         (_p(r"\b(?:ba|z|da)?sh\s+<\(\s*(?:curl|wget)\b"), 0, False),)),
+    # What a script does with a payload it carries (v0.7.37). None of 42,616
+    # ordinary scripts, pages and data files does any of these.
+    ("PowerShell loading a program it decodes", (
+        (_p(r"FromBase64String"), 0, False), (_p(r"\bAssembly\]\s*::\s*Load\s*\("), 4000, True))),
+    ("PowerShell loading a program it decodes", (
+        (_p(r"\bAssembly\]\s*::\s*Load\s*\("), 0, False), (_p(r"FromBase64String"), 300, False))),
+    ("PowerShell running what it decompresses", (
+        (_p(_INVOKE), 0, False), (_p(r"\b(?:Gzip|Deflate)Stream\b"), 600, False))),
+    ("PowerShell running what it decompresses", (
+        (_p(r"\b(?:Gzip|Deflate)Stream\b"), 0, False), (_p(r"\|\s*" + _INVOKE), 600, False))),
+    ("certutil writing out a program", (
+        (_p(r"\bcertutil(?:\.exe)?[\"']?\s"), 0, False), (_p(r"[-/]decode(?:hex)?\b"), 60, False),
+        (_p(r"\.(?:exe|dll|scr|bat|cmd|ps1|vbs|js|hta)\b"), 300, False))),
+    ("Python running what it decodes", (
+        (_p(r"\bexec\s*\("), 0, False),
+        (_p(r"\b(?:b64decode|b85decode|a85decode|unhexlify|fromhex|decompress|marshal\.loads)\b"),
+         200, False))),
+    # In one breath, and in the case JavaScript has it: a `function` that
+    # calls `atob` is in half the libraries there are.
+    ("JavaScript running what it decodes", (
+        (re.compile(r"\b(?:eval|new\s+Function)\s*\(\s*(?:\w+\.){0,2}(?:atob|unescape)\s*\("),
+         0, False),)),
 )
 
 #: What each shape needs present, as groups of lowercase literals: every
@@ -176,6 +200,14 @@ _SHAPE_HINTS: tuple[tuple[tuple[str, ...], ...], ...] = (
     (("curl", "wget"), ("sh",)),
     (("base64",), ("sh",)),
     (("<(",), ("curl", "wget")),
+    (("frombase64string",), ("assembly",)),
+    (("frombase64string",), ("assembly",)),
+    (("gzipstream", "deflatestream"), ("iex", "invoke-expression")),
+    (("gzipstream", "deflatestream"), ("iex", "invoke-expression")),
+    (("certutil",), ("decode",)),
+    (("exec",), ("b64decode", "b85decode", "a85decode", "unhexlify", "fromhex", "decompress",
+                 "marshal.loads")),
+    (("eval", "function"), ("atob", "unescape")),
 )
 
 
@@ -277,6 +309,12 @@ HIDDEN = re.compile(
 _HIDDEN_RUN = ((_p(r"\.Run\b"), 0, False), (_p(r",\s*0\b"), 400, False))
 
 
+def unpadded(raw: bytes) -> bytes:
+    """`raw` without the zeros at its end, except half of a last letter."""
+    kept = raw.rstrip(b"\x00")
+    return kept + b"\x00" if len(kept) % 2 and len(kept) < len(raw) else kept
+
+
 def decode(raw: bytes) -> str | None:
     """The bytes as text, or `None` if they do not read as text.
 
@@ -284,6 +322,7 @@ def decode(raw: bytes) -> str | None:
     with no mark that is half NUL bytes is UTF-16 too. Anything else is read
     as UTF-8 with replacement, which leaves every ASCII keyword intact.
     """
+    raw = unpadded(raw)
     if raw[:2] == b"\xff\xfe":
         text = raw[2:].decode("utf-16-le", "replace")
     elif raw[:2] == b"\xfe\xff":
@@ -293,7 +332,9 @@ def decode(raw: bytes) -> str | None:
     elif len(raw) >= 16 and raw[1:_SAMPLE:2].count(0) > 0.9 * len(raw[1:_SAMPLE:2]):
         text = raw.decode("utf-16-le", "replace")
     else:
-        text = raw.decode("utf-8", "replace")
+        # Zeros say nothing about a file, and what runs a script passes over
+        # them: 5,000 at the end of a dropper made it a binary (v0.7.37).
+        text = raw.replace(b"\x00", b"").decode("utf-8", "replace")
     sample = text[:_SAMPLE]
     if not sample:
         return None
@@ -309,10 +350,12 @@ _LANGUAGE_SAMPLE = 262144
 def language(text: str) -> str | None:
     """The language with the most distinct features, if it has two.
 
-    From the first 256 KiB: a script says what it is near its top, and
-    thirty patterns over every byte of a long file buy nothing.
+    From 256 KiB of it: a script says what it is near its top, or after the
+    payload it starts with (v0.7.37), and thirty patterns over every byte of
+    a long file buy nothing.
     """
-    text = text[:_LANGUAGE_SAMPLE]
+    if len(text) > _LANGUAGE_SAMPLE:
+        text = text[:_LANGUAGE_SAMPLE // 2] + "\n" + text[-_LANGUAGE_SAMPLE // 2:]
     best, best_score = None, 1
     for name, features in LANGUAGES.items():
         score = sum(1 for feature in features if feature.search(text))
@@ -403,15 +446,20 @@ class ScriptExtractor(StreamExtractor):
         self._cap = config_int(config, "script_max_bytes", 1048576)
         self._buffer = bytearray()
         self._seen = 0
+        self._cut = False
         self._text: bool | None = None
 
     def feed(self, chunk: bytes) -> None:
         self._seen += len(chunk)
         if self._text is False:
             return
-        room = self._cap + 1 - len(self._buffer)
-        if room > 0:
-            self._buffer += chunk[:room]
+        # The first half of what is read, and a last half that moves along:
+        # code comes before the payload a script carries, or after it.
+        half = self._cap // 2
+        self._buffer += chunk
+        if len(self._buffer) > self._cap:
+            self._cut = True
+            del self._buffer[half:len(self._buffer) - (self._cap - half)]
         if self._text is None and len(self._buffer) >= _DECIDE:
             self._decide()
 
@@ -424,7 +472,10 @@ class ScriptExtractor(StreamExtractor):
                config: dict[str, Any]) -> dict[str, Any]:
         if self._text is None:
             self._decide()
-        text = decode(bytes(self._buffer[:self._cap])) if self._text else None
+        if self._cut:
+            # A line of its own, so that nothing is read across the gap.
+            self._buffer[self._cap // 2:self._cap // 2] = b"\n\n"
+        text = decode(bytes(self._buffer)) if self._text else None
         self._buffer = bytearray()
         if text is None:
             return {"text": False}
@@ -432,8 +483,8 @@ class ScriptExtractor(StreamExtractor):
                                 "bytes_read": min(self._seen, self._cap)}
         if self._seen > self._cap:
             data["parse_errors"] = [
-                f"script: read the first {self._cap} bytes of a longer file; "
-                "anything after that was not examined"]
+                f"script: read the first and last {self._cap // 2} bytes of a longer file; "
+                "what is between them was not examined"]
         return data
 
     def findings(self, data: dict[str, Any], config: dict[str, Any]) -> list[dict[str, Any]]:

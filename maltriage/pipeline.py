@@ -241,7 +241,8 @@ def analyse(
     # because the alternative is a tool that leaves unpacked malware in the
     # temporary directory of the machine that scanned it.
     if (ctx.get("family") in ARCHIVE_FAMILIES or ctx.get("container")
-            or ctx.get("resource_archives") or ctx.get("embedded_programs")):
+            or ctx.get("resource_archives") or ctx.get("embedded_programs")
+            or ctx.get("written_files")):
         # `None` means the system temporary directory. A caller may point this
         # elsewhere; the directory is still created fresh, used once and
         # deleted, wherever it lives.
