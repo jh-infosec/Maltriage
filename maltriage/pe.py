@@ -473,7 +473,7 @@ class PEExtractor(RandomAccessExtractor):
                 "sections: the entropy budget ran out, so "
                 f"{len(starved)} section(s) were not scored: {', '.join(starved[:8])}")
         attempt("resource images", lambda: _explain_resources(
-            pe, data["sections"], config), None)
+            pe, data["sections"], config, ctx.get("appended_spans")), None)
         data["entry_point_section"] = _section_for_rva(
             data["sections"], optional.AddressOfEntryPoint)
 
@@ -1254,6 +1254,8 @@ def _declared(section: dict[str, Any]) -> str:
     if section.get("archive_resources"):
         parts.append(f"the {section['archive_resources']} ZIP and cabinet archive(s), "
                      "whose files are analysed as members,")
+    if section.get("archive_members"):
+        parts.append("the files of an archive that are analysed as members,")
     if section.get("managed_resources"):
         parts.append(f"the pictures, archives and compressed data in "
                      f"{section['managed_resources']} of its .NET resources")
@@ -1579,11 +1581,14 @@ def managed_spans(data) -> tuple[list[tuple[int, int]], int]:
     return _merge(spans), explained
 
 
-def _explain_resources(pe, sections: list[dict[str, Any]], config: dict[str, Any]) -> None:
+def _explain_resources(pe, sections: list[dict[str, Any]], config: dict[str, Any],
+                       opened: list[tuple[int, int]] | None = None) -> None:
     """For a hot section, how random it is without what the program
     declares there and explains: the pictures and archives in its resource
     directory (v0.7.22, v0.7.25), and the pictures, archives and compressed
-    data among a .NET assembly's managed resources (v0.7.27).
+    data among a .NET assembly's managed resources (v0.7.27). And, in any
+    section, the files of an archive that is opened: a self-extracting ZIP
+    can be a section of its program (v0.7.40).
 
     The figure is the histogram of the bytes the section was scored on less
     the histogram of the declared bytes among them. A section larger than
@@ -1614,9 +1619,11 @@ def _explain_resources(pe, sections: list[dict[str, Any]], config: dict[str, Any
                 < section["virtual_address"] + whole:
             pictures = resource_images(data, directory_rva, section, whole)
             archives = resource_archives(data, directory_rva, section, whole)
+        files = [(at, at + length) for at, length in opened or []
+                 if start <= at and at + length <= start + whole]
         inside = [(lo, hi) for lo, hi in managed if start <= lo and hi <= start + whole]
         spans = [(max(lo, start), min(hi, start + scored))
-                 for lo, hi in _merge(pictures + archives + inside)
+                 for lo, hi in _merge(pictures + archives + files + inside)
                  if lo < start + scored and hi > start]
         if not spans:
             continue
@@ -1629,6 +1636,8 @@ def _explain_resources(pe, sections: list[dict[str, Any]], config: dict[str, Any
         left = scored - taken
         section["image_resources"] = len(pictures)
         section["archive_resources"] = len(archives)
+        if files:
+            section["archive_members"] = len(files)
         if inside:
             section["managed_resources"] = managed_count
         section["declared_resource_bytes"] = taken

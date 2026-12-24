@@ -382,16 +382,16 @@ class Archive:
         found = self._header(member.offset)
         return found is None or found[0].encrypted
 
-    def unlisted(self, most: int) -> list[Member]:
-        """Files with a header of their own, in bytes no listed member
-        accounts for: at most `most` of them."""
+    def unlisted(self, most: int, floor: int = 0) -> list[Member]:
+        """Files with a header of their own, in bytes from `floor` that no
+        listed member accounts for: at most `most` of them."""
         covered = []
         for member in self.listed:
             found = self._header(member.offset)
             if found is not None:
                 covered.append((member.offset, found[1] + (member.stored or 0)))
         out: list[Member] = []
-        at, searched, tried, block, base = 0, 0, 0, b"", 0
+        at, searched, tried, block, base = floor, 0, 0, b"", 0
         for low, high in sorted(covered) + [(self.size, self.size)]:
             while at < low:
                 if not base <= at < base + len(block) - 3:

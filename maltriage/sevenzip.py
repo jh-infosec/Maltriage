@@ -142,6 +142,7 @@ class Archive:
         self.members: list[Member] = []
         self._folders: list[_Folder] = []
         self._packed: list[tuple[int, int]] = []
+        self._listing: tuple[int, int] | None = None
         handle.seek(0)
         start = handle.read(32)
         if len(start) < 32 or start[:6] != MAGIC:
@@ -150,6 +151,7 @@ class Archive:
         if not size:
             return
         header = self._bytes(32 + offset, size)
+        self._listing = (32 + offset, 32 + offset + size)
         if zlib.crc32(header) != crc:
             raise ValueError("a list of files whose checksum does not hold")
         for _ in range(4):
@@ -169,6 +171,16 @@ class Archive:
                 raise ValueError(f"a list of files of {folders[0].size} bytes")
             header = b"".join(self._unpacked(folders[0], packed))
         raise ValueError("a list of files that does not read")
+
+    def extents(self, base: int) -> list[tuple[int, int]]:
+        """Where the packed streams of what is not encrypted are, counted
+        from `base`, and the list of files."""
+        out = [(base + self._listing[0], base + self._listing[1])] if self._listing else []
+        for folder in self._folders:
+            if not folder.encrypted:
+                out.extend((base + at, base + at + size) for at, size in
+                           self._packed[folder.first_packed:folder.first_packed + len(folder.packed)])
+        return out
 
     def _bytes(self, offset: int, size: int) -> bytes:
         if size > _MOST_HEADER or offset + size > self._size:
@@ -350,7 +362,7 @@ class Archive:
         if method == _BCJ2:
             if into != 4:
                 raise ValueError("BCJ2 with something missing")
-            return _bcj2([io.BufferedReader(_Pieces(i)) for i in inputs], size)
+            return _bcj2([io.BufferedReader(Pieces(i)) for i in inputs], size)
         if into != 1 or out != 1:
             raise ValueError("a step with more than one end")
         return _step(method, settings, inputs[0], size)
@@ -455,7 +467,7 @@ class Content(io.RawIOBase):
             pass
 
 
-class _Pieces(io.RawIOBase):
+class Pieces(io.RawIOBase):
     def __init__(self, pieces: Iterator[bytes]):
         self._pieces, self._held = pieces, b""
 

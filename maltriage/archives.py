@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import html
 import io
+import itertools
 import re
 import shutil
 import struct
@@ -54,7 +55,7 @@ from typing import Any
 from .base import RandomAccessExtractor
 from .config import config_bool, config_int, config_list
 from .models import machine_fault, mk_finding, reason
-from . import cab, chm, disk, onenote, pyinstaller, rtf, sevenzip, xlm, zips
+from . import cab, chm, disk, installers, nsis, onenote, pyinstaller, rtf, sevenzip, xlm, zips
 from .embedded import Decoded
 
 #: Families this extractor will open. RAR is recognised by the signature
@@ -108,6 +109,16 @@ class _Slice(io.RawIOBase):
         buffer[:len(chunk)] = chunk
         self._at += len(chunk)
         return len(chunk)
+
+
+def _reader(handle):
+    """`read(offset, size)` over an open file."""
+    def read(offset: int, size: int) -> bytes:
+        if offset < 0 or size <= 0:
+            return b""
+        handle.seek(offset)
+        return handle.read(size)
+    return read
 
 
 @dataclass
@@ -405,6 +416,10 @@ _INERT = (".txt", ".md", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico", ".webp
           ".mp4", ".avi", ".mo", ".po", ".pyc", ".pdb", ".log", ".ini", ".cfg", ".yml", ".yaml")
 
 
+#: What an icon, a bitmap, a PNG, a GIF and a JPEG start with.
+_PICTURES = (b"\x00\x00\x01\x00", b"BM", b"\x89PNG", b"GIF8", b"\xff\xd8\xff")
+
+
 def _urgency(name: str) -> int:
     name = str(name).lower().rstrip(". ")
     return (-1 if name.endswith(_DECIDES) else 0 if name.endswith(_RUNS) else 1 if name.endswith(_CARRIES)
@@ -476,10 +491,10 @@ class _Left:
     """Stands in for a `_Queue` whose choice was made beforehand."""
 
     def __init__(self, count: int):
-        self._count = count
+        self.count = count
 
     def left(self) -> int:
-        return self._count
+        return self.count
 
 
 def _within(items: list[Any], budget: Budget, unreadable) -> tuple[set[int], int]:
@@ -532,8 +547,9 @@ class ArchiveExtractor(RandomAccessExtractor):
             return False
         family = ctx.get("family")
         return (family in ARCHIVE_FAMILIES or family in UNSUPPORTED_FAMILIES
-                or ctx.get("container") == "pyinstaller" or bool(ctx.get("resource_archives"))
-                or bool(ctx.get("embedded_programs")) or bool(ctx.get("written_files")))
+                or ctx.get("container") in ("pyinstaller", "msi") or bool(ctx.get("resource_archives"))
+                or bool(ctx.get("embedded_programs")) or bool(ctx.get("written_files"))
+                or bool(ctx.get("overlay_archives")))
 
     def parse(self, path: Path, ctx: dict[str, Any],
               config: dict[str, Any]) -> dict[str, Any]:
@@ -577,7 +593,8 @@ class ArchiveExtractor(RandomAccessExtractor):
             elif family == "gzip":
                 self._gzip(path, Path(staging) if staging else None, budget, data)
             elif family == "7z":
-                self._sevenzip(path, Path(staging) if staging else None, budget, data)
+                with path.open("rb") as handle:
+                    self._sevenzip(handle, Path(staging) if staging else None, budget, data)
             elif family in ("xz", "bzip2", "zstd"):
                 self._stream(path, family, Path(staging) if staging else None, budget, data)
             elif family == "rtf":
@@ -590,8 +607,12 @@ class ArchiveExtractor(RandomAccessExtractor):
                 with path.open("rb") as handle:
                     self._cabinet(cab.Window(handle, 0, ctx.get("size") or path.stat().st_size),
                                   "", Path(staging) if staging else None, budget, data, config)
+            elif ctx.get("container") == "msi":
+                data["format"] = "msi"
+                self._package(path, ctx, Path(staging) if staging else None, budget, data)
             elif (ctx.get("container") == "pyinstaller" or ctx.get("resource_archives")
-                  or ctx.get("embedded_programs") or ctx.get("written_files")):
+                  or ctx.get("embedded_programs") or ctx.get("written_files")
+                  or ctx.get("overlay_archives")):
                 if ctx.get("container") == "pyinstaller":
                     data["format"] = "pyinstaller"
                     self._pyinstaller(path, ctx, Path(staging) if staging else None, budget, data)
@@ -600,13 +621,19 @@ class ArchiveExtractor(RandomAccessExtractor):
                         data["format"] = "resources"
                     self._resource_archives(path, ctx, Path(staging) if staging else None,
                                             budget, data, config)
-                if ctx.get("embedded_programs") and not data["truncated"]:
+                if ctx.get("overlay_archives") and not data["truncated"]:
                     if data["format"] not in ("pyinstaller", "resources"):
+                        data["format"] = "appended"
+                    self._overlay_archives(path, ctx, Path(staging) if staging else None,
+                                           budget, data, config)
+                if ctx.get("embedded_programs") and not data["truncated"]:
+                    if data["format"] not in ("pyinstaller", "resources", "appended"):
                         data["format"] = "programs"
                     self._embedded_programs(path, ctx, Path(staging) if staging else None,
                                             budget, data)
                 if ctx.get("written_files") and not data["truncated"]:
-                    if data["format"] not in ("pyinstaller", "resources", "programs"):
+                    if data["format"] not in ("pyinstaller", "resources", "appended",
+                                              "programs"):
                         data["format"] = "text"
                     self._written_files(ctx, Path(staging) if staging else None, budget, data)
             elif family in disk.READERS:
@@ -622,6 +649,7 @@ class ArchiveExtractor(RandomAccessExtractor):
                 data["unwritten_members"] = data.get("unwritten_members", 0) + 1
                 data.setdefault("_unwritten", reason(exc))
 
+        data.pop("_opened", None)
         queues = data.pop("_queues", [])
         data["unopened_files"] = (
             sum(queue.left() for queue in queues) if data["truncated"] else 0)
@@ -706,9 +734,10 @@ class ArchiveExtractor(RandomAccessExtractor):
     # below do not have to know which container they came from.
 
     def _zip(self, path, staging: Path | None, budget: Budget,
-             data: dict[str, Any], prefix: str = "") -> None:
+             data: dict[str, Any], prefix: str = "", floor: int = 0) -> None:
         """`path` is a file's path, or a file object over a ZIP inside one,
-        whose members are named under `prefix`."""
+        whose members are named under `prefix`. Files that its directory does
+        not list are looked for from `floor`."""
         # Before `zipfile` is constructed, because construction is where the
         # cost is: it parses the whole central directory into memory, and no
         # loop below can take that back.
@@ -723,15 +752,15 @@ class ArchiveExtractor(RandomAccessExtractor):
                 "so the archive was not opened")
             return
         if hasattr(path, "read"):
-            self._zip_members(path, staging, budget, data, prefix)
+            self._zip_members(path, staging, budget, data, prefix, floor)
         else:
             with Path(path).open("rb") as handle:
                 self._zip_members(handle, staging, budget, data, prefix)
 
     def _zip_members(self, handle, staging: Path | None, budget: Budget,
-                     data: dict[str, Any], prefix: str) -> None:
+                     data: dict[str, Any], prefix: str, floor: int = 0) -> None:
         archive = zips.Archive(handle)
-        hidden = archive.unlisted(max(0, budget.max_listed - budget.listed_used))
+        hidden = archive.unlisted(max(0, budget.max_listed - budget.listed_used), floor)
         if archive.has_directory and hidden:
             data["unlisted_members"] = data.get("unlisted_members", 0) + len(hidden)
         data["parse_errors"].extend(archive.problems)
@@ -837,44 +866,43 @@ class ArchiveExtractor(RandomAccessExtractor):
         with zips.Unpacked(path.open("rb"), family) as handle:
             self._stage(handle, name, entry, staging, budget, data)
 
-    def _sevenzip(self, path: Path, staging: Path | None, budget: Budget,
-                  data: dict[str, Any]) -> None:
+    def _sevenzip(self, handle, staging: Path | None, budget: Budget,
+                  data: dict[str, Any], prefix: str = "") -> None:
         """The files of a 7z, in the order they are packed: most are one
         stream, so what is worth opening is chosen before any is."""
-        with path.open("rb") as handle:
-            try:
-                archive = sevenzip.Archive(handle)
-            except sevenzip.Encrypted as exc:
-                data["encrypted_members"] += 1
-                data["parse_errors"].append(f"7z: {exc}, so not even names are known")
-                return
-            files = [m for m in archive.members if not m.is_directory]
-            chosen, left = _within(files, budget, lambda m: m.encrypted)
-            data["_queues"] = [*data.get("_queues", []), _Left(left)]
-            for member in files:
-                if member.encrypted or member.folder is None:
-                    if not budget.take_listing():
-                        data["truncated"] = True
-                        return
-                    data["member_count"] += 1
-                    data["encrypted_members"] += member.encrypted
-                    data["entries"].append({
-                        "name": _display(member.name), "declared_size": member.size,
-                        "compressed_size": None, "encrypted": member.encrypted, "staged": False})
-            for member, content in archive.contents(budget.out_of_time):
-                if budget.out_of_time() or not budget.take_listing():
+        try:
+            archive = sevenzip.Archive(handle)
+        except sevenzip.Encrypted as exc:
+            data["encrypted_members"] += 1
+            data["parse_errors"].append(f"7z: {exc}, so not even names are known")
+            return
+        files = [m for m in archive.members if not m.is_directory]
+        chosen, left = _within(files, budget, lambda m: m.encrypted)
+        data["_queues"] = [*data.get("_queues", []), _Left(left)]
+        for member in files:
+            if member.encrypted or member.folder is None:
+                if not budget.take_listing():
                     data["truncated"] = True
                     return
                 data["member_count"] += 1
-                entry = {"name": _display(member.name), "declared_size": member.size,
-                         "compressed_size": None, "encrypted": False}
-                if id(member) not in chosen:
-                    data["truncated"] = True
-                    data["entries"].append({**entry, "staged": False})
-                    continue
-                self._stage(content, member.name, entry, staging, budget, data)
-            if data["truncated"]:
-                budget.note("more in the archive than may be opened, so what runs came first")
+                data["encrypted_members"] += member.encrypted
+                data["entries"].append({
+                    "name": _display(prefix + member.name), "declared_size": member.size,
+                    "compressed_size": None, "encrypted": member.encrypted, "staged": False})
+        for member, content in archive.contents(budget.out_of_time):
+            if budget.out_of_time() or not budget.take_listing():
+                data["truncated"] = True
+                return
+            data["member_count"] += 1
+            entry = {"name": _display(prefix + member.name), "declared_size": member.size,
+                     "compressed_size": None, "encrypted": False}
+            if id(member) not in chosen:
+                data["truncated"] = True
+                data["entries"].append({**entry, "staged": False})
+                continue
+            self._stage(content, prefix + member.name, entry, staging, budget, data)
+        if data["truncated"]:
+            budget.note("more in the archive than may be opened, so what runs came first")
 
     def _disk(self, path: Path, family: str, staging: Path | None, budget: Budget,
               data: dict[str, Any]) -> None:
@@ -1119,6 +1147,9 @@ class ArchiveExtractor(RandomAccessExtractor):
                                             "compressed_size": None, "encrypted": False,
                                             "staged": False})
                 continue
+            begins = cabinet.folders[index][0]
+            data.setdefault("_member_extents", []).append(
+                (source.start + begins, cabinet.ends[index] - begins))
             for queue.at, member in enumerate(members, passed - len(members)):
                 if queue.spent(member):
                     break
@@ -1168,6 +1199,121 @@ class ArchiveExtractor(RandomAccessExtractor):
                                   "files": data["member_count"] - before})
         data["resource_archives"] = described
 
+    def _overlay_archives(self, path: Path, ctx: dict[str, Any], staging: Path | None,
+                          budget: Budget, data: dict[str, Any],
+                          config: dict[str, Any]) -> None:
+        """What a program has behind it when that is an archive, or the data
+        of an installer: a self-extracting file is one or the other. Each file
+        is a member, named under "appended N.7z/" or what the kind is."""
+        described = []
+        opened = data["_opened"] = []
+        with path.open("rb") as handle:
+            read = _reader(handle)
+            for number, (kind, start, end) in enumerate(ctx["overlay_archives"], start=1):
+                if data["truncated"]:
+                    break
+                short = {"7-Zip": "7z", "cabinet": "cab"}.get(kind, kind.lower())
+                if short not in ("7z", "cab", "zip", "nsis"):
+                    data["parse_errors"].append(
+                        f"appended: the {kind} data behind the program is recognised and not "
+                        "opened, so nothing here says what is in it")
+                    described.append({"kind": kind, "bytes": end - start, "files": 0,
+                                      "opened": False})
+                    continue
+                before, prefix = data["member_count"], f"appended {number}.{short}/"
+                try:
+                    if short == "7z":
+                        self._sevenzip(_Slice(handle, start, end - start), staging, budget, data,
+                                       prefix)
+                    elif short == "cab":
+                        self._cabinet(cab.Window(handle, start, end - start), prefix, staging,
+                                      budget, data, config)
+                    elif short == "zip":
+                        behind = installers.overlay_start(read)
+                        self._zip(_Slice(handle, start, end - start), staging, budget, data,
+                                  prefix, max(0, behind - start))
+                    else:
+                        self._nsis(read, start, end, staging, budget, data, prefix)
+                except Exception as exc:
+                    if machine_fault(exc):
+                        raise
+                    data["parse_errors"].append(f"appended: {kind}: {reason(exc)}")
+                files = data["member_count"] - before
+                described.append({"kind": kind, "bytes": end - start, "files": files,
+                                  "opened": bool(files)})
+                if files:
+                    opened.append((max(start, installers.overlay_start(read)), end))
+        data["appended_archives"] = described
+
+    def _package(self, path: Path, ctx: dict[str, Any], staging: Path | None,
+                 budget: Budget, data: dict[str, Any]) -> None:
+        """The files in an MSI: its cabinets, and what it runs or shows while
+        it installs them."""
+        size = ctx.get("size") or path.stat().st_size
+        extents = data.setdefault("_member_extents", [])
+        with path.open("rb") as handle:
+            # Its names say nothing of what it runs, so by not being the
+            # picture that most of the others are.
+            read = _reader(handle)
+            runs = {name for name, _, places in ctx["package_streams"]
+                    if places and not read(places[0][0], 8).startswith(_PICTURES)}
+            for name, length, places in _Queue(ctx["package_streams"], budget, data,
+                                               name=lambda s: s[0], size=lambda s: s[1],
+                                               runs=lambda s: s[0] in runs):
+                if budget.out_of_time() or not budget.take_listing():
+                    data["truncated"] = True
+                    return
+                data["member_count"] += 1
+                entry = {"name": _display(name), "declared_size": length,
+                         "compressed_size": None, "encrypted": False}
+                extents.extend(places)
+                self._stage(disk.ExtentReader(handle, places, size), name, entry, staging,
+                            budget, data)
+                if data["truncated"]:
+                    return
+
+    def _nsis(self, read, start: int, end: int, staging: Path | None, budget: Budget,
+              data: dict[str, Any], prefix: str) -> None:
+        """The files an NSIS installer writes, and the strings of its script
+        as one more. How long a file is comes out only as it is read, so they
+        are taken as they are stored, and the last quarter of the budget is
+        kept from the ones that neither run nor carry anything."""
+        installer = nsis.Installer(read, start, end)
+        names = list(installer.names.values())
+        # As `_Queue` does, for a container whose sizes are not known.
+        short = len(names) > budget.max_entries - budget.entries_used
+        left = 0
+        data.setdefault("_queues", []).append(tally := _Left(0))
+        found = itertools.chain(
+            [("installer script.txt", None, iter([installer.text.encode("utf-8", "replace")]))]
+            if installer.text else [], installer.files(budget.out_of_time))
+        for name, size, pieces in found:
+            runs = _urgency(name) < 2
+            if data["truncated"]:
+                # Nothing more is unpacked. What is left is counted from the
+                # names, which are all known.
+                left += runs
+                continue
+            if budget.out_of_time() or not budget.take_listing():
+                data["truncated"] = True
+                left += runs
+                break
+            data["member_count"] += 1
+            entry = {"name": _display(prefix + name), "declared_size": size,
+                     "compressed_size": None, "encrypted": False}
+            spent = 4 * budget.bytes_used >= 3 * budget.max_total_bytes or \
+                (short and 4 * budget.entries_used >= 3 * budget.max_entries)
+            if spent and not runs:
+                data["entries"].append({**entry, "staged": False})
+                data["passed_over"] = data.get("passed_over", 0) + 1
+                continue
+            self._stage(sevenzip.Pieces(pieces), prefix + name, entry, staging, budget, data)
+            left += runs and data["truncated"] and not entry["staged"]
+        if data.pop("passed_over", 0):
+            data["truncated"] = True
+            budget.note("more in the installer than may be opened, so what runs came first")
+        tally.count = left
+
     def _embedded_programs(self, path: Path, ctx: dict[str, Any], staging: Path | None,
                            budget: Budget, data: dict[str, Any]) -> None:
         """The whole programs `embedded` found inside this one, each decoded
@@ -1182,6 +1328,7 @@ class ArchiveExtractor(RandomAccessExtractor):
         size = ctx.get("size") or path.stat().st_size
         opened = [(start, start + length)
                   for start, length, _ in ctx.get("resource_archives") or []]
+        opened.extend(data.get("_opened") or [])
         if ctx.get("container") == "pyinstaller":
             signature = ctx.get("certificate_range")
             package = pyinstaller.locate(path, size, signature[0] if signature else None)
@@ -1451,6 +1598,7 @@ class ArchiveExtractor(RandomAccessExtractor):
         out.extend(_chm_findings(self.name, data))
         out.extend(_pyinstaller_findings(self.name, data))
         out.extend(_resource_findings(self.name, data))
+        out.extend(_appended_findings(self.name, data))
 
         ratio = _expansion_ratio(data)
         floor = config_int(config, "archive_ratio_floor_bytes", 1048576)
@@ -1689,6 +1837,25 @@ def _resource_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, A
         extractor, "resource_archive",
         f"{len(found)} {' and '.join(names[k] for k in kinds)} archive(s) in the program's "
         f"resources, holding {files} file(s), each analysed as a member", "low",
+        evidence=[{"name": "archives", "value": len(found)},
+                  {"name": "files", "value": files}])]
+
+
+def _appended_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, Any]]:
+    """That a program unpacks files from behind itself, and how many.
+
+    `low`, as for the archives in its resources and for the same reason:
+    nearly every installer does. What was in it is reported file by file.
+    """
+    found = [a for a in data.get("appended_archives") or [] if a["opened"]]
+    if not found:
+        return []
+    kinds = sorted({a["kind"] for a in found})
+    files = sum(a["files"] for a in found)
+    return [mk_finding(
+        extractor, "self_extracting",
+        f"the program has {' and '.join(kinds)} data behind it, holding {files} file(s), each "
+        "analysed as a member", "low",
         evidence=[{"name": "archives", "value": len(found)},
                   {"name": "files", "value": files}])]
 

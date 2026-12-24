@@ -78,6 +78,10 @@ It never claims a file is malicious. It ranks a queue.
   entry count, bytes written, wall-clock time and the expansion ratio, which
   is measured from bytes actually written rather than from the sizes the
   archive declares
+- Self-extracting programs opened: a ZIP, 7z or cabinet behind a program, WiX
+  bundles, and NSIS installers with the strings of their script. MSI packages
+  too, with the programs one runs while it installs. Inno Setup's data is
+  recognised and not opened, and the report says so
 - Files written as text inside scripts, web pages and document parts (base64,
   hexadecimal, lists of numbers), read back and analysed as members, and pages
   that build a download from their own text (HTML smuggling)
@@ -412,13 +416,18 @@ diff: 227 -> 237 file(s)
 Every `maltriage` above works as `python -m maltriage` if you would rather not
 install, or if the console script is not on your `PATH`.
 
+`--jobs 4`, on `scan` and `corpus`, analyses four files at once, each in a
+process of its own; `--jobs 0` uses half of the processors. The reports are the
+same and in the same order. The default is one at a time, which leaves the
+computer to you.
+
 `--json` always writes an array, one object per file, whatever the file count.
 
 Exit codes are 0 for clean, 1 when something scores medium or above, and 2
 when the scan could not run or could not finish, so the tool drops into a
 shell pipeline or a CI gate without conflating a finding with a failure. Not
-finished means this computer cut it short: a full disk, no memory, or an
-antivirus that took what was unpacked. What was found before that still
+finished means this computer cut it short: a full disk, no memory, a file
+another program has locked, or an antivirus that took what was unpacked. What was found before that still
 exits 1. A limit of the tool's own does not count; the report states it.
 
 A container is scanned by scanning what is inside it. `maltriage scan

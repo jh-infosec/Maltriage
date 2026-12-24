@@ -23,8 +23,9 @@ loader could carry too:
 Each returns the span it accounts for, not a verdict on the file: what is
 appended after an installer's data is not the installer's, and is judged on
 its own. All of them can be forged, by building an installer of that kind
-around the payload: this says what the data is, not that it is safe, and the
-data is not opened here.
+around the payload: this says what the data is, not that it is safe. What of
+it can be opened is opened by the archive extractor (v0.7.40), at the places
+`carried` gives it.
 
 Measured on 59 distinct programs in a Downloads folder and 1,955 in Program
 Files, 26 of the 30 overlays of 64 KiB or more that are as random as an
@@ -35,11 +36,12 @@ installer whose table's CRC does not hold.
 
 from __future__ import annotations
 
+import io
 import struct
 import zlib
 from typing import Any, Callable
 
-from . import cab, resources
+from . import cab, resources, sevenzip
 
 Read = Callable[[int, int], bytes]
 Span = tuple[str, int, int]
@@ -50,6 +52,11 @@ _PREAMBLE = 1 << 20
 _MAX_BLOCKS = 100_000
 #: A RAR 5 header is at most this long, by the format.
 _MAX_RAR5_HEADER = 2 << 20
+
+#: The largest directory a ZIP's members are looked up in.
+_MAX_DIRECTORY = 4 << 20
+#: What `zips.py` reads on every Python.
+_ZIP_METHODS = {0, 8, 9, 12, 14}
 
 _NSIS = b"\xef\xbe\xad\xdeNullsoftInst"
 _INNO = b"rDlPtS"
@@ -96,13 +103,21 @@ def burn(section: bytes | None, read: Read, start: int, end: int) -> int | None:
     """Where a WiX Burn bundle's containers end. The first follows the
     program; the rest follow that, or the signature the program had before
     they were attached when there is one."""
+    found = burn_containers(section, read, start, end)
+    return found[-1][1] if found else None
+
+
+def burn_containers(section: bytes | None, read: Read, start: int,
+                    end: int) -> list[tuple[int, int]]:
+    """Where each of them starts and ends."""
+    out: list[tuple[int, int]] = []
     if not section or len(section) < 52:
-        return None
+        return out
     if struct.unpack_from("<I", section, 0)[0] != _BURN:
-        return None
+        return out
     stub, _, signature, signature_size, _, count = struct.unpack_from("<6I", section, 24)
     if stub != start or not 1 <= count <= 64 or len(section) < 48 + 4 * count:
-        return None
+        return out
     at = start
     for index, size in enumerate(struct.unpack_from(f"<{count}I", section, 48)):
         if index == 1 and signature:
@@ -111,8 +126,9 @@ def burn(section: bytes | None, read: Read, start: int, end: int) -> int | None:
             at = signature + signature_size
         if not size or at + size > end or not cab.validates(read(at, 64), size):
             break
+        out.append((at, at + size))
         at += size
-    return at if at > start else None
+    return out
 
 
 def seven_zip(read: Read, start: int, end: int) -> tuple[int, int] | None:
@@ -220,44 +236,168 @@ def rar(read: Read, start: int, end: int) -> tuple[int, int] | None:
     return None
 
 
-def zip_end(read: Read, start: int, end: int) -> int | None:
-    """Where a ZIP at `start` ends. Its offsets may count from there or, as
-    a self-extracting one's often do, from the start of the program."""
-    length = resources.zip_length(read, start, end - start)
-    if length:
-        return start + length
-    if read(start, 4) != b"PK\x03\x04":
-        return None
-    search = max(start, end - resources._EOCD_SEARCH)
-    tail = read(search, end - search)
-    at = tail.rfind(resources._EOCD)
-    if at < 0 or at + 22 > len(tail):
-        return None
-    size, directory, comment = struct.unpack_from("<IIH", tail, at + 12)
-    if directory < start or directory + size != search + at:
-        return None
-    return min(end, search + at + 22 + comment)
+def outlines(read: Read, start: int, end: int, inno_table: bytes | None = None,
+             burn_section: bytes | None = None) -> list[Span]:
+    """(kind, start, end) of everything in the overlay that says what it is
+    and how long. Nothing raises: what does not hold is not there. A ZIP's
+    start is what its offsets count from, and may be the program's own."""
+    out: list[Span] = []
+    for kind, last in (("NSIS", nsis(read, start, end)),
+                       ("Inno Setup", inno(inno_table, start, end)),
+                       ("WiX Burn", burn(burn_section, read, start, end))):
+        if last is not None:
+            out.append((kind, start, last))
+    if out:
+        return out
+    size = cab.validates(read(start, 64), end - start)
+    if size:
+        out.append(("cabinet", start, start + size))
+    for kind, found in (("7-Zip", seven_zip(read, start, end)), ("RAR", rar(read, start, end))):
+        if found:
+            out.append((kind, *found))
+    return out
 
 
 def explain(read: Read, start: int, end: int, inno_table: bytes | None = None,
             burn_section: bytes | None = None) -> list[Span]:
-    """(kind, start, end) for everything in the overlay that accounts for
-    itself. Nothing raises: what does not hold is not there."""
-    out: list[Span] = []
-
-    def add(kind: str, found: Any) -> None:
-        if isinstance(found, tuple):
-            out.append((kind, *found))
-        elif found is not None:
-            out.append((kind, start, found))
-
-    add("NSIS", nsis(read, start, end))
-    add("Inno Setup", inno(inno_table, start, end))
-    add("WiX Burn", burn(burn_section, read, start, end))
-    if not out:
-        add("cabinet", None if not (size := cab.validates(read(start, 64), end - start))
-            else start + size)
-        add("ZIP", zip_end(read, start, end))
-        add("7-Zip", seven_zip(read, start, end))
-        add("RAR", rar(read, start, end))
+    """(kind, start, end) for every part of the overlay that accounts for
+    itself: of a ZIP or a 7z, where its files are, and not what lies between
+    them or cannot be read."""
+    out = []
+    for span in outlines(read, start, end, inno_table, burn_section) + _joined(read, end, []):
+        if span[0] in ("ZIP", "7-Zip"):
+            out.extend((span[0], max(lo, start), hi) for lo, hi in member_spans(read, *span)
+                       if start < hi <= end and lo < hi)
+        else:
+            out.append(span)
     return out
+
+
+def _joined(read: Read, end: int, inside: list[Span]) -> list[Span]:
+    found = joined_zip(read, end)
+    # A ZIP inside another archive's data is that archive's.
+    return [found] if found and not any(lo < found[2] <= hi for _, lo, hi in inside) else []
+
+
+def joined_zip(read: Read, end: int) -> Span | None:
+    """The ZIP that ends where a program does, wherever in it that starts:
+    after everything, or in a section of its own. Its offsets count from the
+    program's start or from its own, and the start given is what they count
+    from."""
+    search = max(0, end - resources._EOCD_SEARCH)
+    tail = read(search, end - search)
+    at = tail.rfind(resources._EOCD)
+    if at < 0 or at + 22 > len(tail):
+        return None
+    files, size, directory, comment = struct.unpack_from("<HIIH", tail, at + 10)
+    first = search + at - size
+    base = first - directory
+    if not files or base < 0 or read(first, 4) != b"PK\x01\x02":
+        return None
+    member = struct.unpack("<I", read(first + 42, 4))[0]
+    if read(base + member, 4) != b"PK\x03\x04":
+        return None
+    return "ZIP", base, min(end, search + at + 22 + comment)
+
+
+def zip_spans(read: Read, base: int, end: int) -> list[tuple[int, int]]:
+    """Where in the file a ZIP's members are, each as long as its directory
+    says, and the directory. Not what is between them, nor a member that is
+    encrypted or packed in no way that is read: the rest of the program's
+    own bytes are judged for what they look like, and so are those."""
+    search = max(0, end - resources._EOCD_SEARCH)
+    tail = read(search, end - search)
+    at = tail.rfind(resources._EOCD)
+    if at < 0 or at + 22 > len(tail):
+        return []
+    size, directory = struct.unpack_from("<II", tail, at + 12)
+    if size > _MAX_DIRECTORY:
+        return []
+    entries, cursor = read(base + directory, size), 0
+    out = [(base + directory, search + at + 22)]
+    while entries[cursor:cursor + 4] == b"PK\x01\x02" and cursor + 46 <= len(entries):
+        flags, method = struct.unpack_from("<HH", entries, cursor + 8)
+        stored, = struct.unpack_from("<I", entries, cursor + 20)
+        name, extra, comment = struct.unpack_from("<3H", entries, cursor + 28)
+        member, = struct.unpack_from("<I", entries, cursor + 42)
+        cursor += 46 + name + extra + comment
+        head = read(base + member, 30)
+        if flags & 1 or method not in _ZIP_METHODS or head[:4] != b"PK\x03\x04" or len(head) < 30:
+            continue
+        data = base + member + 30 + sum(struct.unpack_from("<HH", head, 26))
+        out.append((base + member, min(end, data + stored)))
+    return out
+
+
+def member_spans(read: Read, kind: str, start: int, end: int) -> list[tuple[int, int]]:
+    """Where in the file the data of what the archive extractor will open is.
+    What is random there is a member's, and judged in the member's report."""
+    if kind == "ZIP":
+        return zip_spans(read, start, end)
+    if kind == "7-Zip":
+        try:
+            return sevenzip.Archive(_Window(read, start, end)).extents(start)
+        except Exception:       # said when it is opened
+            return []
+    return [(start, end)] if kind in ("NSIS", "cabinet") else []
+
+
+class _Window(io.RawIOBase):
+    """Bytes `start` to `end` as a file."""
+
+    def __init__(self, read: Read, start: int, end: int):
+        super().__init__()
+        self._bytes, self._start, self._size, self._at = read, start, end - start, 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        self._at = max(0, {0: 0, 1: self._at, 2: self._size}[whence] + offset)
+        return self._at
+
+    def readinto(self, buffer) -> int:
+        data = self._bytes(self._start + self._at, min(len(buffer), self._size - self._at))
+        buffer[:len(data)] = data
+        self._at += len(data)
+        return len(data)
+
+
+def overlay_start(read: Read) -> int:
+    """Where a program's last section ends, or 0."""
+    found = resources._sections(read)
+    return max((raw + size for _, _, raw, size in found[0] if raw and size), default=0) if found else 0
+
+
+def carried(read: Read, end: int) -> list[Span]:
+    """(kind, start, end) of what a Windows program has behind it that is an
+    archive or an installer's data, for the archive extractor. `end` is where
+    the file's own content does. A WiX Burn bundle is its containers."""
+    start = overlay_start(read)
+    out: list[Span] = []
+    if 0 < start < end:
+        section = _burn_section(read)
+        table = next((data for at, size in resources.declared(read, end)
+                      if (data := read(at, min(size, 256)))[:6] == _INNO), None)
+        for span in outlines(read, start, end, table, section):
+            if span[0] == "WiX Burn":
+                out.extend(("cabinet", lo, hi)
+                           for lo, hi in burn_containers(section, read, start, end))
+            else:
+                out.append(span)
+    return out + _joined(read, end, out) if start else []
+
+
+def _burn_section(read: Read) -> bytes | None:
+    offset = struct.unpack("<I", read(0x3C, 4))[0]
+    head = read(offset, 24)
+    count, optional = struct.unpack_from("<H", head, 6)[0], struct.unpack_from("<H", head, 20)[0]
+    table = read(offset + 24 + optional, 40 * min(count, 96))
+    for at in range(0, len(table) - 39, 40):
+        if table[at:at + 8] == b".wixburn":
+            size, raw = struct.unpack_from("<II", table, at + 16)
+            return read(raw, min(size, 512))
+    return None

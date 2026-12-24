@@ -1,5 +1,62 @@
 # Changelog
 
+## Version 0.7.40 - what an installer installs
+
+### What was missed
+
+A program that unpacks itself was recognised and not opened. Of 29 harmless
+self-extracting files made around a program this tool holds (7-Zip's own two
+kinds, a ZIP behind a program, and NSIS with each of its compressions), none
+was opened, and all but the two that were not compressed passed as `low`.
+
+- **A ZIP, 7z or cabinet behind a program is opened**, wherever it starts and
+  whichever way its offsets count, and so is a ZIP kept in a section of its
+  own. WiX bundles are opened container by container.
+- **NSIS installers are opened** (`nsis.py`): LZMA, BZip2 and Deflate, in one
+  stream or file by file, 32 and 64-bit. NSIS leaves the checksums out of BZip2
+  and a field out of Deflate, so both are read here where Python's own
+  libraries stop. Files have the names the installer's script gives them, and
+  the strings of the script, with the commands it runs, are a member too.
+- **MSI packages are opened** (`msi.py`): their cabinets, and the programs and
+  scripts they run while they install. Only their outline was read before.
+
+The 28 without a password are all held now, by the file that deserves it.
+Of 36 real NSIS installers, every file comes out whole and by its name.
+
+What cannot be opened says so: Inno Setup's data, RAR, and an archive with a
+password on it.
+
+### What was held for nothing
+
+- Of 186 ordinary installers made with Python's old `bdist_wininst`, **184 were
+  held** for the ZIP behind them, which starts a little after the program does
+  and was taken for a payload. 9 are held now, each for a file inside.
+- Of 26 ordinary MSI packages, 13 were held for the random bytes of their own
+  cabinets and signatures. 3 are now, for a program inside.
+
+### What an archive accounts for
+
+Random bytes behind a program are not held when an archive accounts for them,
+and the archive's outline used to be enough. Now it is where its files are:
+bytes between two files of a ZIP, in no stream of a 7z, or in a file that is
+encrypted or packed in a way nothing here reads are judged for what they look
+like. A self-extracting file with a password is held for that reason.
+
+### Several files at once
+
+`scan` and `corpus` take `--jobs N`. Each file is analysed in a process of its
+own, and the output is the same in the same order. With two at once, 186
+installers take half the time. `--jobs 0` is half of the processors; the
+default is still one. A file that ends its process, by using all the memory
+there is, costs only itself, and is reported as not analysed.
+
+A file that another program has locked no longer ends the scan of its whole
+directory. It is reported, and the scan exits 2 if nothing else was found.
+
+Measured with the whole tool before and after: on 42,616 ordinary scripts,
+pages and data files no verdict changed, and on 4,604 programs one did:
+ExifTool, which is no longer held for the ZIP behind it.
+
 ## Version 0.7.39 - checked against other tools
 
 Every fact this tool states was compared with what an unrelated tool says of

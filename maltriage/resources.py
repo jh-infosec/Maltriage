@@ -289,6 +289,24 @@ def locate(read: Read, size: int) -> list[tuple[int, int, str]]:
     """Every ZIP and cabinet a PE's resource directory declares, as (file
     offset, length, kind), at most `MAX_ARCHIVES`. Empty for anything that
     is not a PE with resources."""
+    candidates = declared(read, size)
+    # And what a .NET assembly carries as managed resources (v0.7.27).
+    candidates.extend(managed_values(read, size))
+
+    out: list[tuple[int, int, str]] = []
+    for start, length in candidates:
+        if len(out) >= MAX_ARCHIVES:
+            break
+        if start + length > size:
+            continue
+        kind = archive(read, start, length)
+        if kind and all(start != o for o, _, _ in out):
+            out.append((start, kind[1], kind[0]))
+    return out
+
+
+def declared(read: Read, size: int) -> list[tuple[int, int]]:
+    """(file offset, length) of everything a PE's resource directory lists."""
     found = _sections(read)
     if found is None:
         return []
@@ -306,19 +324,7 @@ def locate(read: Read, size: int) -> list[tuple[int, int, str]]:
                 if sva <= data_rva and data_rva + length <= sva + sraw_size:
                     candidates.append((sraw + data_rva - sva, length))
                     break
-    # And what a .NET assembly carries as managed resources (v0.7.27).
-    candidates.extend(managed_values(read, size))
-
-    out: list[tuple[int, int, str]] = []
-    for start, length in candidates:
-        if len(out) >= MAX_ARCHIVES:
-            break
-        if start + length > size:
-            continue
-        kind = archive(read, start, length)
-        if kind and all(start != o for o, _, _ in out):
-            out.append((start, kind[1], kind[0]))
-    return out
+    return candidates
 
 
 def handle_reader(handle) -> Read:

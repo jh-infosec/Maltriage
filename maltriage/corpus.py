@@ -71,10 +71,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
-from . import known
-from .extractors import Extractor, default_extractors
+from . import known, parallel
+from .extractors import Extractor
 from .models import SEVERITY_RANK, Report, at_gate as models_at_gate
-from .pipeline import analyse
 
 #: The severity at or above which a file is flagged. Mirrors `cli.GATE_SEVERITY`
 #: rather than importing it, because the CLI imports this module.
@@ -488,8 +487,10 @@ def scan_files(items: Iterable[tuple[str, Path]],
                per_file: bool = False,
                limit: int | None = None,
                extensions: list[str] | None = None,
-               known_good: set[str] | None = None) -> CorpusResult:
-    """Run maltriage over labelled files and count what happened.
+               known_good: set[str] | None = None,
+               jobs: int = 1) -> CorpusResult:
+    """Run maltriage over labelled files, `jobs` at once, and count what
+    happened.
 
     Extractors are built once and reused, which is the contract
     `analyse_directory` relies on and the reason a corpus run is not a
@@ -509,13 +510,11 @@ def scan_files(items: Iterable[tuple[str, Path]],
     if known_good is not None:
         known_good = known.normalise(known_good)
 
-    extractors = extractors if extractors is not None else default_extractors()
     started = time.perf_counter()
 
-    for label, path in items:
-        try:
-            report = analyse(path, config, extractors)
-        except OSError:
+    found = parallel.analysed([path for _, path in items], config, jobs, extractors)
+    for report, (label, _) in zip(found, items):
+        if isinstance(report, OSError):
             # Unreadable file. A corpus is somebody's directory and this is
             # expected rather than exceptional, but it must not silently
             # shrink the denominator.
