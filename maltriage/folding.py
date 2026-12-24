@@ -23,13 +23,16 @@ import base64
 import binascii
 import re
 
+from . import tables
+
 #: Of the text folded, and of what a round may add to it.
 _MOST, _MOST_ADDED = 2 << 20, 1 << 20
 _ROUNDS = 3
 
 _QUOTE = r"[\"']"
 #: `'a' + 'b'`, `"a" & _` and a new line, `'a'` and `$x += 'b'` or `x = x & "b"`.
-_JOINED = re.compile(rf"{_QUOTE}\s{{0,80}}[+&]\s{{0,80}}(?:_\s{{0,80}})?{_QUOTE}")
+#: A `&` that starts a line is PowerShell calling something.
+_JOINED = re.compile(rf"{_QUOTE}(?:\s{{0,80}}\+|[ \t]{{0,80}}&)\s{{0,80}}(?:_\s{{0,80}})?{_QUOTE}")
 _ADDED = re.compile(
     rf"{_QUOTE}[ \t;]{{0,20}}[\r\n]\s{{0,80}}([$\w.]{{1,64}})\s{{0,8}}"
     rf"(?:[+.]=|=\s{{0,8}}\1\s{{0,8}}[+&.])\s{{0,8}}{_QUOTE}", re.I)
@@ -54,6 +57,7 @@ _PS_SET = re.compile(r"(?:^|[;{(\r\n])\s{0,80}\$(\w{1,40})\s{0,8}=\s{0,8}(?:'([^
                      r"(?=\s{0,8}(?:[;\r\n)}]|\Z))")
 _PS_USE = re.compile(r"\$(?:\{(\w{1,40})\}|(\w{1,40})\b)(?!\s{0,8}=)")
 _BAT_SET = re.compile(r"(?:^|[\r\n&(])[ \t@]{0,20}set\s{1,8}\"?(\w{1,40})=([^\r\n\"&]{0,400})", re.I)
+_BAT_PART = re.compile(r"%(\w{1,40}):~(-?\d{1,4})(?:,(-?\d{1,4}))?%")
 _BAT_USE = re.compile(r"%(\w{1,40})%")
 _BASE64 = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{32,65536}={0,2}")
 _REPLACE = re.compile(
@@ -69,7 +73,70 @@ _BACKWARDS = tuple(word[::-1] for word in (
 
 #: A text with none of these is as it was: most are, and cost only the look.
 _HINTS = ("[char]", "chr", "fromcharcode", "\\x", "\\u", "\\1", "\\0", "%u", "`", "^", "-f", "+", "&",
-          "set ", "replace", "('", '("')
+          "set ", "replace", "('", '("', "*", "-", "xor", "[")
+
+
+#: A sum of plain numbers, on its own: nothing that binds tighter beside it.
+_NUM = r"(?:0x[0-9a-f]{1,8}|\d{1,10})"
+_SUM = re.compile(rf"(?:(?<![\w.$\])'\"%/*+-])(?<![-+*/%]\s)(?<!\s\s)"
+                  # A minus that takes away from something is not the sum's.
+                  rf"|(?<![\w.$\])'\"%/*+-])(?<![-+*/%\w$\])'\"]\s)(?<!\s\s)-\s?){_NUM}(?:\s{{0,4}}[-+*/]\s{{0,4}}-?\s?{_NUM}){{1,64}}"
+                  r"(?![\w.\[(])(?!\s{0,4}[*/%])", re.I)
+_TERM = re.compile(rf"([-+*/])?\s*(-?)\s*({_NUM})", re.I)
+_XOR = re.compile(rf"(?<![\w.])({_NUM})\s{{0,4}}(?:-bxor|\bxor\b)\s{{0,4}}({_NUM})(?![\w.])", re.I)
+_ALONE = re.compile(rf"(?<![\w$\])])\(\s{{0,4}}({_NUM}|\(-{_NUM}\))\s{{0,4}}\)", re.I)
+_SUMS = re.compile(rf"{_NUM}\s{{0,4}}(?:[-+*/]|-?b?xor)\s{{0,4}}-?\s?{_NUM}", re.I)
+
+#: What PowerShell holds in these on every Windows: a letter at a time, they
+#: spell `iex` with no letter of it in the script.
+#: Only where letters are picked out of them: `& $env:ComSpec /c` hides nothing.
+_EVERYWHERE = tuple((re.compile(name + r"(?=\s{0,4}\)?\s{0,4}\[)", re.I), f"'{value}'") for name, value in (
+    (r"\$env:comspec\b", r"C:\WINDOWS\system32\cmd.exe"),
+    (r"\$pshome\b", r"C:\Windows\System32\WindowsPowerShell\v1.0"),
+    (r"\$shellid\b", "Microsoft.PowerShell"),
+    (r"\$verbosepreference(?:\.tostring\(\))?", "SilentlyContinue")))
+_INDEXED = re.compile(r"\(?'([^'\r\n]{1,400})'\)?\s{0,4}\[\s{0,4}(-?\d{1,4}(?:\s{0,4},\s{0,4}-?\d{1,4}){0,200})\s{0,4}\]"
+                      r"(\s{0,4}-join\s{0,4}(?:''|\"\"))?", re.I)
+_JOIN = re.compile(r"(?:-join|\[string\]::join)", re.I)
+
+
+def _worked_out(match: re.Match) -> str:
+    """The sum, if it comes out whole."""
+    total, term, first = 0, None, True
+    for sign, minus, number in _TERM.findall(match.group()):
+        value = int(number, 16) if number[:2].lower() == "0x" else int(number)
+        value = -value if minus else value
+        if first or sign in "+-":
+            total += term or 0
+            term, first = (-value if sign == "-" else value), False
+        elif sign == "*":
+            term *= value
+        elif value and term % value == 0:
+            term //= value
+        else:
+            return match.group()
+        if abs(term) > 1 << 53:
+            return match.group()
+    total += term
+    return str(total) if total >= 0 else f"({total})"
+
+
+def sums(text: str) -> str:
+    """`text` with the sums of plain numbers in it worked out."""
+    for _ in range(4):
+        before = text
+        text = _ALONE.sub(r"\1", _SUM.sub(_worked_out, text))
+        if text == before:
+            break
+    return text
+
+
+def _picked(match: re.Match) -> str:
+    text = match.group(1)
+    try:
+        return _quoted("".join(text[int(n)] for n in match.group(2).split(",")))
+    except IndexError:
+        return match.group()
 
 
 def _printable(code: int) -> str:
@@ -104,7 +171,8 @@ def _format(match: re.Match) -> str:
     return _quoted(text)
 
 
-def _constants(text: str, assigned: re.Pattern, used: re.Pattern, quote) -> str:
+def _constants(text: str, assigned: re.Pattern, used: re.Pattern, quote,
+               part: re.Pattern | None = None) -> str:
     """The names given one constant, once, where they are used."""
     values: dict[str, str | None] = {}
     for match in assigned.finditer(text):
@@ -124,10 +192,31 @@ def _constants(text: str, assigned: re.Pattern, used: re.Pattern, quote) -> str:
             return match.group()
         budget[0] -= len(value)
         return quote(value)
+    if part is not None:
+        text = part.sub(lambda m: _part(values, m), text)
     return used.sub(put, text)
 
 
-def _once(text: str, folded: str, javascript: bool) -> str:
+def _part(values: dict[str, str | None], match: re.Match) -> str:
+    """`%name:~3,2%`, as batch reads it."""
+    value = values.get(match.group(1).lower())
+    if value is None:
+        return match.group()
+    start, length = int(match.group(2)), match.group(3)
+    start = max(0, start + len(value)) if start < 0 else start
+    end = None if length is None else int(length) if int(length) < 0 else start + int(length)
+    return value[start:end]
+
+
+def _once(text: str, folded: str, javascript: bool, notes: dict[str, int] | None) -> str:
+    if _SUMS.search(text):
+        if "xor" in folded:
+            text = _XOR.sub(lambda m: str(_number(m.group(1)) ^ _number(m.group(2))), text)
+        text = sums(text)
+    if javascript or "parseint" in folded:
+        text, restored = tables.restore(text)
+        if notes is not None:
+            notes["from_a_table"] = notes.get("from_a_table", 0) + restored
     if "fromcharcode" in folded:
         text = _CODES.sub(_codes, text)
     if "\\" in text or "%u" in text:
@@ -146,9 +235,12 @@ def _once(text: str, folded: str, javascript: bool) -> str:
     if "-f" in folded:
         text = _FORMAT.sub(_format, text)
     if "$" in text:
+        for name, value in _EVERYWHERE:
+            text = name.sub(lambda _, value=value: value, text)
         text = _constants(text, _PS_SET, _PS_USE, _quoted)
+        text = _INDEXED.sub(_picked, text)
     if "set " in folded and "%" in text:
-        text = _constants(text, _BAT_SET, _BAT_USE, str)
+        text = _constants(text, _BAT_SET, _BAT_USE, str, _BAT_PART)
     text = _ADDED.sub("", _JOINED.sub("", text))
     return _CALLED.sub(lambda m: (m.group(1) or "&").replace("&", " ") + (m.group(2) or m.group(3)), text)
 
@@ -187,7 +279,7 @@ def _written(text: str, folded: str) -> list[str]:
     return out
 
 
-def fold(text: str, javascript: bool = False) -> str:
+def fold(text: str, javascript: bool = False, notes: dict[str, int] | None = None) -> str:
     """`text` with its strings put together, or `text` itself if there was
     nothing to do."""
     text = start = text[:_MOST]
@@ -195,7 +287,7 @@ def fold(text: str, javascript: bool = False) -> str:
         before = text
         folded = text.casefold()
         if any(hint in folded for hint in _HINTS):
-            text = _once(text, folded, javascript)
+            text = _once(text, folded, javascript, notes)
         if text != before:
             folded = text.casefold()
         added = [read for read in _written(text, folded) if read not in text]

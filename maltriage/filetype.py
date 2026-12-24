@@ -19,7 +19,10 @@ from . import icon, images, pdf
 #: Families whose magic number is too weak to name a file on. The signature
 #: counts only if the structure behind it checks out against the file; if it
 #: does not, the search goes on as though the signature had not matched.
-VALIDATORS = {"ico": icon.is_icon}
+VALIDATORS = {"ico": icon.is_icon,
+              # `BZh`, how much is packed at a time, and one of two marks.
+              "bzip2": lambda header, size: header[3:4] in b"123456789" and header[4:10] in (
+                  b"1AY&SY", b"\x17\x72\x45\x38\x50\x90")}
 
 
 #: The furthest a signature may make the pipeline read for its header. A

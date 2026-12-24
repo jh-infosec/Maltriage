@@ -133,7 +133,8 @@ def render_human(report: Report) -> str:
         certificate = pe.get("certificate") or {}
         if certificate.get("present"):
             named = ", ".join(certificate.get("common_names") or []) or "no name found"
-            lines.append(f"  signed   {named} (not validated)")
+            lines.append(f"  signed   {named} (not validated)" if certificate.get("signature_bytes")
+                         else "  signed   no: a signature is announced, and what is there is not one")
 
     elf = report.data.get("elf")
     if elf and elf.get("elf_class"):

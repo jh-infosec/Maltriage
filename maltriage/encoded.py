@@ -101,6 +101,7 @@ _DENSE = re.compile(rb"(?<![!-~\r\n])[!-~\r\n]{16384,}")
 #: Different letters in 32 that are two apart: 27 in base85, 15 at most in a
 #: table of a character set's pairs, which is as even as base85 is.
 _CHANGING = 20
+_MOST_BASE32 = 4 << 20
 #: Inflated to say what is inside.
 _MOST_INFLATED = 32 << 20
 #: What is read of an archive written as text.
@@ -143,10 +144,11 @@ def _read(text: bytes) -> tuple[str, bytes]:
     """What the letters of `text` stand for, by which of them it uses."""
     if not text.translate(None, _HEX):
         return "hexadecimal", bytes.fromhex(text[:len(text) // 2 * 2].decode())
-    if not text.translate(None, _UPPER + b"234567"):
-        return "base32", base64.b32decode(text[:len(text) // 8 * 8])
-    if not text.translate(None, _LOWER + b"234567"):
-        return "base32", base64.b32decode(text[:len(text) // 8 * 8].upper())
+    for letters in (_UPPER, _LOWER):
+        if not text.translate(None, letters + b"234567"):
+            # Python reads it slowly, and what it starts with says what it is.
+            text = text[:min(len(text), _MOST_BASE32) // 8 * 8]
+            return "base32", base64.b32decode(text.upper())
     return "base64", _decode(text.translate(_STANDARD))
 
 

@@ -66,7 +66,8 @@ _WINDOWS_ONLY = re.compile(r"\bWScript\.|ActiveXObject\s*\(\s*[\"'](?:WScript|Sc
 
 #: What starts with these is opened as a member, under a name that says so.
 _FILES = ((b"PK\x03\x04", "zip"), (b"MSCF\x00\x00\x00\x00", "cab"), (b"\xd0\xcf\x11\xe0", "ole"),
-          (b"Rar!\x1a\x07", "rar"), (b"7z\xbc\xaf\x27\x1c", "7z"), (b"%PDF", "pdf"),
+          (b"Rar!\x1a\x07", "rar"), (b"7z\xbc\xaf\x27\x1c", "7z"), (b"\xfd7zXZ\x00", "xz"), (b"BZh91AY&SY", "bz2"),
+           (b"%PDF", "pdf"),
           (b"{\\rt", "rtf"), (b"L\x00\x00\x00\x01\x14\x02\x00", "lnk"), (b"ITSF\x03\x00\x00\x00", "chm"),
           (b"\xe4\x52\x5c\x7b\x8c\xd8\xa7\x4d", "one"), (b"\x7fELF", "elf"),
           (b"conectix", "vhd"), (b"vhdxfile", "vhdx"))

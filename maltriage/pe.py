@@ -19,7 +19,7 @@ import zlib
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from . import apis
 from . import images, installers, resources
@@ -620,14 +620,19 @@ class PEExtractor(RandomAccessExtractor):
         pe.parse_data_directories(
             directories=[_pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
         entries = getattr(pe, "DIRECTORY_ENTRY_IMPORT", None)
+        listed: Any = ((entry.dll, entry.imports) for entry in entries or [])
+        if entries and any("Excessive number of imports" in w for w in getattr(pe, "get_warnings", list)()):
+            # `pefile` stops at 8,192 symbols, and every library after that
+            # was not reported: 8,192 imports of nothing hid the rest (v0.7.39).
+            listed = _every_import(pe, directory[DIRECTORY_IMPORT].VirtualAddress)
         limit = config_int(config, "pe_max_listed_symbols", 256)
         imports: dict[str, list[str]] = {}
         total, truncated = 0, False
         matched: set[str] = set()
-        for entry in entries or []:
-            dll = safe_text(entry.dll or b"", 256)
+        for library, symbols in listed:
+            dll = safe_text(library or b"", 256)
             names = []
-            for imported in entry.imports:
+            for imported in symbols:
                 total += 1
                 symbol = (safe_text(imported.name, 256) if imported.name
                           else f"#{imported.ordinal}")
@@ -668,7 +673,7 @@ class PEExtractor(RandomAccessExtractor):
                  for s in symbols[:limit]]
         return {
             "exports": names,
-            "export_count": len(symbols),
+            "export_count": _export_count(pe, directory, len(symbols)),
             "exports_truncated": len(symbols) > limit,
         }
 
@@ -1352,6 +1357,78 @@ def _named_resource(pe, kind: int, name: int, limit: int) -> bytes | None:
         return None
     rva, size = struct.unpack("<II", leaf)
     return _safe_data(pe, rva, min(size, limit)) or None
+
+
+class _Imported(NamedTuple):
+    name: bytes | None
+    ordinal: int | None
+
+
+#: Libraries and symbols read by `_every_import`.
+_MOST_LIBRARIES, _MOST_SYMBOLS = 4096, 500_000
+
+
+def _every_import(pe, table: int):
+    """(library, symbols) for the whole import table at the address `table`,
+    read directly. What does not resolve ends the library it is in."""
+    data, size = pe.__data__, len(pe.__data__)
+    wide = pe.OPTIONAL_HEADER.Magic == MAGIC_PE32_PLUS
+    step, by_number = (8, 1 << 63) if wide else (4, 1 << 31)
+    left = _MOST_SYMBOLS
+
+    def place(address: int) -> int | None:
+        try:
+            at = pe.get_offset_from_rva(address)
+        except _pefile.PEFormatError:
+            return None
+        return at if at is not None and 0 <= at < size else None
+
+    def text(at: int) -> bytes:
+        end = data.find(b"\x00", at, at + 512)
+        return bytes(data[at:end if end >= 0 else at + 512])
+
+    def symbols(address: int):
+        nonlocal left
+        at = place(address)
+        while at is not None and at + step <= size and left > 0:
+            value = int.from_bytes(data[at:at + step], "little")
+            if not value:
+                return
+            left -= 1
+            if value & by_number:
+                yield _Imported(None, value & 0xFFFF)
+            else:
+                name = place(value & 0x7FFFFFFF)
+                if name is None:
+                    return
+                yield _Imported(text(name + 2), None)
+            at += step
+
+    at = place(table)
+    for _ in range(_MOST_LIBRARIES):
+        if at is None or at + 20 > size:
+            return
+        names, _, _, library, addresses = struct.unpack_from("<5I", data, at)
+        if not library or not (names or addresses):
+            return
+        where = place(library)
+        if where is not None:
+            yield text(where), symbols(names or addresses)
+        at += 20
+
+
+def _export_count(pe, directory, read: int) -> int:
+    """How many symbols are exported, past where `pefile` stops reading."""
+    claimed = directory.struct.NumberOfFunctions if directory else 0
+    if claimed <= read:
+        return read
+    try:
+        at = pe.get_offset_from_rva(directory.struct.AddressOfFunctions)
+    except _pefile.PEFormatError:
+        return read
+    table = bytes(pe.__data__[at:at + 4 * min(claimed, 1 << 20)])
+    there = sum(1 for (address,) in struct.iter_unpack("<I", table[:len(table) // 4 * 4]) if address)
+    return max(read, there)
 
 
 def _overlay_spans(pe, ctx: dict[str, Any], start: int, end: int) -> list[tuple[str, int, int]]:

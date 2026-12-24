@@ -16267,6 +16267,7 @@ def test_a_command_taken_apart_is_named(write, name):
     "Dim d\nd = Chr(34) & \"name\" & Chr(34)\nd = d & \"x\"\n",
     "$a = 'x' + 'y'\n$env:TEMP\n\"{0} of {1}\" -f 'a', 'b'\n",
     "set a=b\necho %a% %PATH%\n@echo off\n",
+    "$env:TEMP\n$a = 1\n$lines = (& $env:comspec /c \"$b 2>&1\")\nWrite-Host $PSHOME\n",
     "1, 2, 3, 4, 5, 6, 7, 8, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74\n",
     "x = re.compile('[^a^b^c^d]')\n", "Use `a` or `b`, and `c`d.\n"])
 def test_ordinary_string_building_says_nothing(write, text):
@@ -16395,3 +16396,422 @@ def test_odd_spaces_and_numbers_do_not_stop_the_reading():
 def test_folding_is_bounded():
     text = "$a = '" + "x" * 390 + "'\n" + "$b = $a + $a\n" * 60_000
     assert len(folding_module.fold(text)) < 8 << 20
+
+
+# v0.7.39: a table of strings, sums, 7z and its relations, and long import tables.
+
+import bz2
+import lzma
+
+from maltriage import inflate64, sevenzip
+from maltriage import tables as tables_module
+from maltriage import zips as zips_module
+
+_ODD_ALPHABET = tables_module._ALPHABET
+
+
+def _js_escape(text):
+    return "".join(c if 32 <= ord(c) < 127 and c not in "'\\" else
+                   f"\\x{ord(c):02x}" if ord(c) < 256 else f"\\u{ord(c):04x}" for c in text)
+
+
+def _in_a_table(strings, turns=3, kind="plain", wrapped=False, old=False):
+    """The shape an obfuscator gives a script: the calls for `strings`, and
+    what has to be in front of them."""
+    numbers = [f"{n * 7 + 1}abc" for n in range(6)]
+    table = [*numbers, *strings]
+    keys = [f"k{n % 5}$" for n in range(len(table))]
+
+    def packed(n, text):
+        if kind == "rc4":
+            text = tables_module._rc4(text, keys[n])
+        if kind == "plain":
+            return text
+        raw = base64.b64encode(text.encode()).decode().rstrip("=")
+        return raw.translate(str.maketrans(tables_module._STANDARD, _ODD_ALPHABET))
+
+    stored = [packed(n, s) for n, s in enumerate(table)]
+    turned = stored[-turns:] + stored[:-turns] if turns else stored
+
+    def call(n, name="A"):
+        key = f",'{keys[n]}'" if kind == "rc4" else ""
+        return f"W(0x{n + 500:x},'x'{key})" if wrapped else f"{name}(0x{n + 100:x}{key})"
+
+    array = ",".join(f"'{_js_escape(s)}'" for s in turned)
+    body = f"var al='{_ODD_ALPHABET}=';" if kind != "plain" else ""
+    body += "x=(x+0x1)%0x100;" if kind == "rc4" else ""
+    if old:
+        front = (f"var T=[{array}];(function(a,b){{var c=function(d){{while(--d){{a['push'](a['shift']());}}}};"
+                 f"c(++b);}}(T,0x{turns:x}));var A=function(i,k){{i=i-0x64;var r=T[i];{body}return r;}};")
+    else:
+        asked = "+".join(f"parseInt({call(n, 'B')})/0x{n + 1:x}" for n in range(6))
+        front = (f"function T(){{var t=[{array}];T=function(){{return t;}};return T();}}"
+                 f"function A(i,k){{i=i-(0x32*0x2);var u=T();var r=u[i];{body}return r;}}"
+                 + (("function W(a,b,c){return A(a-0x190,c);}" if kind == "rc4" else
+                     "function W(a,b){return A(a-0x190,b);}") if wrapped else "")
+                 + f"(function(f,g){{var B=A;var s=f();while(!![]){{try{{var v={asked};if(v===g)break;else "
+                   f"s['push'](s['shift']());}}catch(e){{s['push'](s['shift']());}}}}}}(T,0x1234));")
+    return front, [call(n + 6) for n in range(len(strings))]
+
+
+_KINDS_OF_TABLE = [(kind, wrapped, old) for kind in ("plain", "base64", "rc4")
+                   for wrapped, old in ((False, False), (True, False), (False, True))]
+
+
+@pytest.mark.parametrize("kind,wrapped,old", _KINDS_OF_TABLE)
+def test_strings_from_a_table_are_put_back(kind, wrapped, old):
+    wanted = ["WScript.Shell", "Run", "calc.exe", "caf\u00e9", "MSXML2.XMLHTTP"]
+    for turns in (0, 1, 4, 10):
+        front, calls = _in_a_table(wanted, turns, kind, wrapped, old)
+        script = front + f"var s=new ActiveXObject({calls[0]});s[{calls[1]}]({calls[2]},0x0);f({calls[3]},{calls[4]});"
+        text = folding_module.fold(script, True)
+        assert "new ActiveXObject('WScript.Shell');s.Run('calc.exe',0x0);f('caf\u00e9','MSXML2.XMLHTTP');" in text
+
+
+def test_a_call_through_a_negative_sum_is_followed():
+    front, _ = _in_a_table(["WScript.Shell"], 2)
+    script = front + "function V(a,b){return A(b- -0x2b7,a);}function U(c,d,e){return V(c,e-0x5);}"
+    for call in (f"V(0x1,-0x{0x2b7 - 106:x})", f"U('q',0x9,-0x{0x2b7 - 111:x})"):
+        assert "f('WScript.Shell')" in folding_module.fold(script + f"f({call});", True)
+
+
+def test_a_script_with_its_commands_in_a_table_is_held(write):
+    for kind in ("plain", "base64", "rc4"):
+        front, calls = _in_a_table(["WScript.Shell", "Run", "calc.exe"], 2, kind)
+        script = front + f"var s=new ActiveXObject({calls[0]});s[{calls[1]}]({calls[2]});"
+        finding = _text_keys(write, "a.js", script)["script_hidden_command"]
+        assert finding["severity"] == "medium" and "WScript.Shell" in finding["evidence"][0]["value"]
+        front, calls = _in_a_table(["getElementById", "innerHTML", "total"], 2, kind)
+        script = front + f"var e=document[{calls[0]}]({calls[2]});e[{calls[1]}]='';"
+        assert not {"script_dropper", "script_hidden_command"} & set(_text_keys(write, "b.js", script))
+
+
+def test_a_table_that_does_not_add_up_is_left_alone():
+    front, calls = _in_a_table(["a", "b"], 2)
+    for broken in (front.replace("];T=", ",x];T="), front.replace("i=i-", "i=j-"), front.replace("'1abc'", "'zabc'"),
+                   front[:200], "function T(){var t=['a','b'];T=function(){return t;};return T();}"):
+        text = folding_module.fold(broken + f"f({calls[0]});", True)
+        assert "f(" in text or len(broken) == 200
+
+
+@pytest.mark.parametrize("text,worked_out", [
+    ("(60+13)", "73"), ("Chr(10*8-2)", "Chr(78)"), ("(-0x1*0x22f3+0x2560-0x109)", "356"), ("f(0x1a4/2)", "f(210)"),
+    ("(7/2)", "(7/2)"), ("a-1+2", "a-1+2"), ("a - 1+2", "a - 1+2"), ("b*2+1", "b*2+1"), ("(1+2)*c", "3*c"), ("(1.5+2)", "(1.5+2)"),
+    ("(2+3)*(4+1)", "25"), ("(1-5)", "(-4)"), ("x[1+2]", "x[3]"), ("(1/0)", "(1/0)"), ("(1+2*d)", "(1+2*d)")])
+def test_sums_of_plain_numbers_are_worked_out(text, worked_out):
+    assert folding_module.sums(text) == worked_out
+
+
+_WORKED_OUT = {
+    "sums": _PS + "IEX (" + "+".join(f"[char]({ord(c) - 9}+9)" for c in _CRADLE) + ")\n",
+    "xor": _PS + "IEX (" + "+".join(f"[char]({ord(c) ^ 35} -bxor 35)" for c in _CRADLE) + ")\n",
+    "ComSpec": _PS + "&($env:ComSpec[4,24,25]-join'') (New-Object Net.WebClient).DownloadString($u)\n",
+    "PSHome": _PS + "&($PSHOME[4]+$PSHOME[30]+'x') (New-Object Net.WebClient).DownloadString($u)\n",
+    "ShellId": _PS + "& ($ShellId[1]+$ShellId[13]+'x') (New-Object Net.WebClient).DownloadString($u)\n",
+    "a preference": _PS + "&($VerbosePreference.ToString()[1,3]+'x'-join'') (New-Object Net.WebClient)"
+                          ".DownloadString($u)\n",
+    "letters of its own": _PS + "$k='zxei'\n&($k[3]+$k[2]+$k[1]) (New-Object Net.WebClient).DownloadString($u)\n",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_WORKED_OUT))
+def test_a_dropper_worked_out_from_other_things_is_one(write, name):
+    assert "script_dropper" in _text_keys(write, "a.ps1", _WORKED_OUT[name])
+
+
+def test_slices_of_a_batch_variable_are_read(write):
+    letters = "slhewopr.x"
+    word = "".join(f"%q:~{letters.index(c)},1%" for c in "powershell")
+    keys = _text_keys(write, "a.bat", f"@echo off\nsetlocal\nset q={letters}\n{word} -File a.txt\n")
+    assert keys["script_hidden_command"]["evidence"][0]["value"] == ["powershell"]
+    fold = folding_module.fold
+    assert "[ab][ell][h][he]" in fold("set a=abhell\n@echo off\n[%a:~0,2%][%a:~-3%][%a:~2,1%][%a:~2,-2%]\n")
+    assert "[el][ab]" in fold("set a=abhell\n@echo off\n[%a:~-3,2%][%a:~-9,2%]\n")
+
+
+def _number7(value):
+    for size in range(9):
+        if value < 1 << (7 * size + 7) or size == 8:
+            first = (0xFF00 >> size) & 0xFF
+            low = value & ((1 << 8 * size) - 1)
+            return bytes([first | (value >> 8 * size if size < 8 else 0)]) + low.to_bytes(size, "little")
+
+
+def _build_7z(files, coders=None, encrypted=False, packed=None, crc=True, sizes=None):
+    """One stream of LZMA2, or of `coders` over `packed`."""
+    body = b"".join(b for _, b in files)
+    if packed is None:
+        packed = lzma.compress(body, lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA2, "dict_size": 1 << 16}])
+    steps = coders or b"\x01\x21\x21\x01\x08"
+    if encrypted:
+        steps = b"\x01\x24\x06\xf1\x07\x01\x01\x00"
+    header = b"\x01\x04\x06\x00\x01\x09" + _number7(len(packed)) + b"\x00"
+    header += b"\x07\x0b\x01\x00" + steps + b"\x0c" + _number7(len(body)) + b"\x00"
+    header += b"\x08\x0d" + _number7(len(files))
+    if len(files) > 1:
+        header += b"\x09" + b"".join(_number7(n) for n in (sizes or [len(b) for _, b in files[:-1]]))
+    header += (b"\x0a\x01" + b"".join(struct.pack("<I", zlib.crc32(b)) for _, b in files) if crc else b"") + b"\x00\x00"
+    names = b"\x00" + b"".join(n.encode("utf-16-le") + b"\x00\x00" for n, _ in files)
+    header += b"\x05" + _number7(len(files)) + b"\x11" + _number7(len(names)) + names + b"\x00\x00"
+    start = struct.pack("<QQI", len(packed), len(header), zlib.crc32(header))
+    return sevenzip.MAGIC + b"\x00\x04" + struct.pack("<I", zlib.crc32(start)) + start + packed + header
+
+
+@needs_pefile
+def test_the_files_of_a_7z_are_analysed(write):
+    report = analyse(write("a.7z", _build_7z([("read me.txt", b"words " * 50), ("sub/b.exe", _HELD), ("c.txt", b"x")])))
+    assert report.severity == "medium" and not report.thin()
+    assert [c.path.split("!/")[1] for c in report.children] == ["read me.txt", "sub/b.exe", "c.txt"]
+    assert report.children[1].data["hashes"]["sha256"] == hashlib.sha256(_HELD).hexdigest()
+
+
+def test_an_encrypted_7z_says_so(write):
+    report = analyse(write("a.7z", _build_7z([("b.exe", _HELD)], encrypted=True)))
+    assert report.data["archive"]["encrypted_members"] == 1 and not report.children
+    packed = b"\x00" * 64
+    header = (b"\x17\x06\x00\x01\x09" + _number7(64) + b"\x00\x07\x0b\x01\x00\x01\x24\x06\xf1\x07\x01\x01\x00\x0c"
+              + _number7(60) + b"\x00\x00")
+    start = struct.pack("<QQI", 64, len(header), zlib.crc32(header))
+    hidden = sevenzip.MAGIC + b"\x00\x04" + struct.pack("<I", zlib.crc32(start)) + start + packed + header
+    report = analyse(write("b.7z", hidden))
+    assert report.data["archive"]["encrypted_members"] == 1 and "not even names" in str(report.thin())
+
+
+def test_a_damaged_7z_gives_what_reads(write):
+    data = bytearray(_build_7z([("a.txt", b"words " * 5000), ("b.exe", _HELD)]))
+    for at in (32 + 20, 32 + 4000, len(data) - 40, 14, 30):
+        changed = bytearray(data)
+        changed[at] ^= 0xFF
+        report = analyse(write("a.7z", bytes(changed)))
+        assert report.thin(), at
+    late = bytearray(data)
+    late[32 + 9000] ^= 0xFF         # in the second file
+    report = analyse(write("a.7z", bytes(late)))
+    assert report.children[0].data["hashes"]["sha256"] == hashlib.sha256(b"words " * 5000).hexdigest()
+    wrong = _build_7z([("a.txt", b"words"), ("b.txt", b"more")]).replace(
+        struct.pack("<I", zlib.crc32(b"words")), b"\x00\x00\x00\x00")
+    size = struct.unpack_from("<Q", wrong, 20)[0]
+    wrong = bytearray(wrong)
+    struct.pack_into("<I", wrong, 28, zlib.crc32(wrong[-size:]))
+    assert analyse(write("c.7z", bytes(wrong))).data["archive"]["unsound_members"] == 1
+
+
+def test_a_7z_that_lies_about_itself_is_refused(write):
+    files = [("a.txt", b"words"), ("b.txt", b"more words")]
+    report = analyse(write("a.7z", _build_7z(files, sizes=[999_999])))
+    assert "longer than the stream" in str(report.thin()) and not report.children
+    # A dictionary of 4 GB is more than anything in here can refer to.
+    asks = _build_7z(files, coders=b"\x01\x21\x21\x01\x28")
+    assert len(analyse(write("b.7z", asks)).children) == 2
+
+
+def test_what_nobody_wants_in_a_7z_is_not_passed_over_for_ever():
+    archive = sevenzip.Archive(io.BytesIO(_build_7z([("a", bytes(3_000_000)), ("b", b"words")])))
+    read = []
+    for member, content in archive.contents(lambda: True):
+        if member.name == "b":
+            with pytest.raises(TimeoutError):
+                content.read(1)
+            read.append(member.name)
+    assert read == ["b"]
+
+
+@needs_pefile
+def test_what_runs_is_opened_first_in_a_long_7z(write):
+    files = [(f"{n}.txt", b"%d" % n) for n in range(1500)] + [("z.exe", _HELD)]
+    report = analyse(write("a.7z", _build_7z(files)))
+    assert report.severity == "medium" and any(c.filename == "z.exe" for c in report.children)
+    assert "what runs came first" in str(report.thin())
+    assert len(report.children) <= 1 + 3 * DEFAULT_CONFIG["archive_max_entries"] // 4
+    many = [(f"{n}.exe", b"%d" % n) for n in range(1200)]
+    assert analyse(write("b.7z", _build_7z(many))).data["archive"]["unopened_files"] == 200
+
+
+def _bcj2_streams(data):
+    """The four streams of 7-Zip's x86 filter, every address converted."""
+    main, calls, jumps, bits = bytearray(), b"", b"", []
+    at, before = 0, 0
+    while at < len(data):
+        byte = data[at]
+        main.append(byte)
+        at += 1
+        marked = byte in (0xE8, 0xE9) or (before == 0x0F and byte & 0xF0 == 0x80)
+        if marked:
+            taken = at + 4 <= len(data)
+            bits.append((before if byte == 0xE8 else 256 if byte == 0xE9 else 257, taken))
+            if taken:
+                target = (int.from_bytes(data[at:at + 4], "little") + at + 4) & 0xFFFFFFFF
+                if byte == 0xE8:
+                    calls += target.to_bytes(4, "big")
+                else:
+                    jumps += target.to_bytes(4, "big")
+                at += 4
+                before = data[at - 1]
+                continue
+        before = byte
+    low, span, chances, out = 0, 0xFFFFFFFF, [1024] * 258, bytearray()
+    total = 0       # the whole of the code as one number, however long
+    shift = 0
+    for which, taken in bits:
+        bound = (span >> 11) * chances[which]
+        if taken:
+            total += bound
+            span -= bound
+            chances[which] -= chances[which] >> 5
+        else:
+            span = bound
+            chances[which] += (2048 - chances[which]) >> 5
+        if span < 1 << 24:
+            span = span << 8 & 0xFFFFFFFF
+            total <<= 8
+            shift += 1
+    code = b"\x00" + total.to_bytes(4 + shift, "big") + b"\x00" * 4
+    return [bytes(main), calls, jumps, code]
+
+
+def test_the_x86_filter_with_four_streams_is_undone():
+    source = random.Random(46)
+    data = b"".join(source.choice([b"\xe8", b"\xe9", b"\x0f\x84", b"\x0f", b"\x90", b"\x00\x00"]) + source.randbytes(
+        source.choice((0, 1, 4, 5))) for _ in range(9000))
+    for size in (1, 7, 4096):
+        streams = [io.BufferedReader(sevenzip._Pieces(iter(_each(s + bytes(-len(s) % size), size) if s else [])))
+                   for s in _bcj2_streams(data)]
+        assert b"".join(sevenzip._bcj2(streams, len(data))) == data
+
+
+@needs_pefile
+@pytest.mark.parametrize("name,packed", [
+    ("a.xz", lzma.compress(_HELD)), ("a.xz", lzma.compress(_HELD[:900]) + lzma.compress(_HELD[900:])),
+    ("a.bz2", bz2.compress(_HELD)), ("a.bz2", bz2.compress(_HELD[:900]) + bz2.compress(_HELD[900:]))])
+def test_an_xz_and_a_bzip2_are_opened(write, name, packed):
+    for data in (packed, packed + bytes(16)):
+        report = analyse(write(name, data))
+        assert report.children[0].data["hashes"]["sha256"] == hashlib.sha256(_HELD).hexdigest()
+        assert report.severity == "medium" and "not the size" not in str(report.thin())
+    more = analyse(write(name, packed + b"something else"))
+    assert more.children[0].data["hashes"]["sha256"] == hashlib.sha256(_HELD).hexdigest()
+    assert "not the size" in str(more.thin())
+    cut = analyse(write(name, packed[:len(packed) // 2]))
+    assert "could not be read to the end" in str(cut.thin())
+    assert analyse(write("b.txt", b"BZh is three letters, and so on\n" * 9)).data["filetype"]["family"] != "bzip2"
+
+
+_DEFLATE64 = {
+    # 7-Zip's: 70,000 zeros, and words repeated from further back than 32 KiB.
+    "zeros": ("7bc10101000000809 0feaf6e4840010000000000000000000000000000000000000000000000000000000000000000000000"
+              .replace(" ", ""), None),
+}
+
+
+def _deflate64_stored(data):
+    return b"".join(bytes([at + 65535 >= len(data)]) + struct.pack("<HH", len(p), len(p) ^ 0xFFFF) + p
+                    for at in range(0, len(data), 65535) for p in [data[at:at + 65535]])
+
+
+def _fixed64(*steps):
+    """Literals, and (length, distance) under the fixed codes."""
+    bits = [1, 1, 0]
+
+    def code(value, size):
+        bits.extend(value >> n & 1 for n in range(size - 1, -1, -1))
+
+    def extra(value, size):
+        bits.extend(value >> n & 1 for n in range(size))
+    for step in steps:
+        if isinstance(step, int):
+            code(0x30 + step, 8) if step < 144 else code(0x190 + step - 144, 9)
+            continue
+        length, distance = step
+        which = max((n for n, (base, size) in enumerate(inflate64._LENGTHS)
+                     if base <= length < base + (1 << size)), key=lambda n: (inflate64._LENGTHS[n][1] == 16, n)
+                    ) if length > 257 else next(n for n, (base, size) in enumerate(inflate64._LENGTHS)
+                                                if base <= length < base + (1 << size))
+        symbol = 257 + which
+        code(symbol - 256, 7) if symbol < 280 else code(0xC0 + symbol - 280, 8)
+        extra(length - inflate64._LENGTHS[which][0], inflate64._LENGTHS[which][1])
+        which = max(n for n, (base, _) in enumerate(inflate64._DISTANCES) if base <= distance)
+        code(which, 5)
+        extra(distance - inflate64._DISTANCES[which][0], inflate64._DISTANCES[which][1])
+    code(0, 7)
+    bits += [0] * (-len(bits) % 8)
+    return bytes(sum(bit << n for n, bit in enumerate(bits[at:at + 8])) for at in range(0, len(bits), 8))
+
+
+def _inflate64(data, piece=1000):
+    decoder = inflate64.Decompressor()
+    decoder.decompress(data, 0)
+    out = b""
+    while not decoder.eof:
+        out += decoder.decompress(b"", piece)
+    return out
+
+
+def test_deflate64_is_read():
+    for size in (0, 5, 65535, 200_000):
+        data = random.Random(size).randbytes(size)
+        packed = _deflate64_stored(data) or b"\x01\x00\x00\xff\xff"
+        assert _inflate64(packed, 70_000) == data
+    # What only Deflate64 has: a length of up to 65,538 and a distance past 32,768.
+    wanted = b"ab" * 30_000 + b"c" + (b"ab" * 30_000 + b"c")[-60_001:][:300]
+    assert _inflate64(_fixed64(97, 98, (59_998, 2), 99, (257, 60_001), (43, 60_001))) == wanted
+    long = random.Random(48).randbytes(65535 * 5)
+    blocks = bytearray(_deflate64_stored(long))
+    blocks[-65535 - 5] = 0          # not the last
+    assert _inflate64(bytes(blocks) + _fixed64((43, 65_000)), 90_000) == long + long[-65_000:][:43]
+    # And everything ordinary Deflate has, but its longest length.
+    source = random.Random(47)
+    for _ in range(40):
+        data = bytes(source.choice(b"abcdefgh") for _ in range(source.randrange(9000)))
+        deflater = zlib.compressobj(9, zlib.DEFLATED, -15)
+        assert _inflate64(deflater.compress(data) + deflater.flush()) == data
+    for broken in (b"", b"\x07", b"\x01\x05\x00\x00\x00", _fixed64(97, (4, 9)), _fixed64(97, 98)[:1]):
+        with pytest.raises((ValueError, EOFError)):
+            _inflate64(broken)
+
+
+def test_a_zip_in_deflate64_is_opened(write):
+    plain = _zip_bytes([("b.exe", _HELD)], zipfile.ZIP_STORED)
+    at = plain.index(_HELD)
+    packed = _deflate64_stored(_HELD)
+    header = bytearray(plain[:at])
+    struct.pack_into("<H", header, 8, 9)
+    struct.pack_into("<I", header, 18, len(packed))
+    report = analyse(write("a.zip", bytes(header) + packed))
+    assert report.children[0].data["hashes"]["sha256"] == hashlib.sha256(_HELD).hexdigest()
+
+
+def _importing(first, then):
+    """A program with `first` imports from one library before the others."""
+    return build_pe(imports={"FIRST.dll": [f"Nothing{n}" for n in range(first)], **then})
+
+
+@needs_pefile
+def test_what_is_imported_after_thousands_of_others_is_read(write):
+    wanted = {"KERNEL32.dll": ["VirtualAllocEx", "WriteProcessMemory", "CreateRemoteThread"], "WS2_32.dll": ["connect"]}
+    few = analyse(write("a.exe", _importing(3, wanted))).data["pe"]
+    many = analyse(write("b.exe", _importing(9000, wanted))).data["pe"]
+    assert many["import_count"] == 9004 and few["import_count"] == 7
+    assert list(many["imports"]) == ["FIRST.dll", "KERNEL32.dll", "WS2_32.dll"]
+    assert many["api_names"] == few["api_names"] and many["api_names"]
+
+
+def test_every_export_is_counted():
+    from types import SimpleNamespace as Some
+    addresses = struct.pack("<9I", 1, 2, 0, 4, 5, 6, 0, 8, 9)
+    pe = Some(__data__=b"\x00" * 8 + addresses, get_offset_from_rva=lambda rva: rva - 100)
+    table = Some(struct=Some(NumberOfFunctions=9, AddressOfFunctions=108))
+    assert pe_module._export_count(pe, table, 3) == 7
+    assert pe_module._export_count(pe, table, 9) == 9 and pe_module._export_count(pe, None, 0) == 0
+
+
+@needs_pefile
+def test_a_signature_table_that_holds_none_is_not_called_signed(write):
+    report = analyse(write("a.exe", build_pe(certificate=b"\x00" * 512)))
+    assert "signed   no:" in cli.render_human(report)
+
+
+def test_a_library_with_a_long_string_table_keeps_its_names(write):
+    names = [f"lib{n}.so" for n in range(3)]
+    plain = analyse(write("a.so", build_elf(needed=names))).data["elf"]
+    assert plain["needed"] == names
+    assert DEFAULT_CONFIG["elf_max_string_table_bytes"] >= 1 << 24

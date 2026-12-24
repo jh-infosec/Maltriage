@@ -38,6 +38,10 @@ DEFAULT_CONFIG = {
         [0, "1f8b", "GZIP stream", "gzip"],
         [257, "7573746172", "TAR archive", "tar"],
         [0, "377abcaf271c", "7-Zip archive", "7z"],
+        [0, "fd377a585a00", "XZ stream", "xz"],
+        [0, "28b52ffd", "Zstandard stream", "zstd"],
+        # Three letters, so `filetype.VALIDATORS` looks at what follows.
+        [0, "425a68", "BZIP2 stream", "bzip2"],
         # `MSCF` and four reserved zero bytes: a cabinet, the archive Windows
         # installs from and IExpress packages are built on.
         [0, "4d53434600000000", "Microsoft Cabinet", "cab"],
@@ -105,7 +109,8 @@ DEFAULT_CONFIG = {
     # ratio had a median of 0.996 of what random data of that length reaches,
     # and `high_file_entropy` fired on 94.7% of them. A finding that fires on
     # nineteen files in twenty of a format says something about the format.
-    "compressed_families": ["zip", "gzip", "png", "jpeg", "gif", "pdf", "chm", "ico", "cab"],
+    "compressed_families": ["zip", "gzip", "png", "jpeg", "gif", "pdf", "chm", "ico", "cab",
+                            "7z", "xz", "bzip2", "zstd"],
     # Containers stored, not compressed, whose members are unpacked and
     # analysed as children. A hot window in one is a member's, and is that
     # member's finding; at the container it is `low`. Added in v0.7.5 with
@@ -113,7 +118,8 @@ DEFAULT_CONFIG = {
     # gzip since v0.7.19: a ZIP is compressed members around stored ones (an
     # Office document stores its XML and deflates the rest), so a hot window
     # at the container was a member's, said again at `medium`.
-    "member_analysed_families": ["tar", "iso", "fat", "onenote", "chm", "zip", "gzip", "cab"],
+    "member_analysed_families": ["tar", "iso", "fat", "onenote", "chm", "zip", "gzip", "cab",
+                                 "7z", "xz", "bzip2", "zstd"],
     # Files searched for a whole program inside them, as it is or XOR-ed
     # (v0.7.32). Programs only: that is what was measured.
     "embedded_program_families": ["pe", "elf", "macho"],
@@ -521,7 +527,7 @@ DEFAULT_CONFIG = {
     "elf_max_dynamic_entries": 1024,
     "elf_max_listed_names": 128,
     "elf_max_string_bytes": 4096,
-    "elf_max_string_table_bytes": 262144,
+    "elf_max_string_table_bytes": 16777216,
     "elf_region_entropy_bytes": 16777216,
     "elf_entropy_budget_bytes": 67108864,
     "elf_section_entropy_ratio": 0.94,
