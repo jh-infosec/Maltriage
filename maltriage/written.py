@@ -34,7 +34,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Iterator
 
-from . import encoded, scripts
+from . import encoded, folding, scripts
 from .base import StreamExtractor
 from .config import config_int, config_list
 from .models import mk_finding
@@ -43,6 +43,8 @@ from .models import mk_finding
 #: name of a long variable come between two strings of one text.
 _APART = 64
 _TOKEN = re.compile(rb"[A-Za-z0-9+/_-]{48,}={0,2}")
+_SHORT = re.compile(rb"(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_-]{16,47}(?![A-Za-z0-9+/_-])")
+_MANY = 12
 _PADDING = re.compile(rb"={1,2}(?![A-Za-z0-9+/_=-])")
 #: 12 or more numbers in a row, which is one line of a longer list.
 _NUMBERS = re.compile(rb"(?:(?:0[xX]|&[hH]|\\x)?[0-9A-Fa-f]{1,3}[hH]?[,;:\s-]{1,3}){12,}"
@@ -50,6 +52,7 @@ _NUMBERS = re.compile(rb"(?:(?:0[xX]|&[hH]|\\x)?[0-9A-Fa-f]{1,3}[hH]?[,;:\s-]{1,
                       rb"|(?:\\x[0-9A-Fa-f]{2}){12,}")
 #: Letters that are too few to say anything, and enough to look random.
 _LEAST, _LEAST_RANDOM = 400, 5400
+_LONG = re.compile(rb"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{%d,}={0,2}" % _LEAST)
 
 #: How a text writes the characters of base64 that mean something to it.
 _ESCAPES = ((b"\\/", b"/"), (b"\\r", b""), (b"\\n", b""), (b"\\u002b", b"+"), (b"\\u002B", b"+"),
@@ -84,6 +87,9 @@ _SMUGGLING = tuple(re.compile(p) for p in (
     rb"(?i)\bdownload\b|msSave(?:OrOpen)?Blob"))
 #: The same without a script: a link to text that is a file.
 _DATA_LINK = re.compile(rb"(?i)\bdata:[\w.+-]{0,80}/?[\w.+-]{0,80}(?:;[\w=.-]{0,40}){0,3};base64,\s*\Z")
+
+
+_KINDS = ("program", "file", "script", "random", "claimed")
 
 
 def _whole(data: bytes) -> bool:
@@ -148,6 +154,10 @@ def identify(data: bytes, inside: bool = False) -> tuple[str, str, bytes]:
         language = scripts.language(text)
         if language and (language != "jscript" or _runs_on_windows(language, text)):
             return "script", "txt", data
+        # Letters that are themselves something written out: the member's own
+        # reading goes on from there.
+        if _TOKEN.search(data) and max(map(len, _TOKEN.findall(data))) >= _LEAST:
+            return "script", "txt", data
         return "nothing", "", data
     return ("random" if len(data) >= 4096 and encoded._hot(data) else "nothing"), "", data
 
@@ -182,6 +192,43 @@ def _segments(text: bytes) -> Iterator[tuple[int, int, list[bytes]]]:
         end = match.end()
     if parts:
         yield start, end, parts + _last_line(text, spans)
+
+
+def _plain(raw: bytes) -> bytes:
+    for written, meant in _ESCAPES:
+        if written in raw:
+            raw = raw.replace(written, meant)
+    return raw
+
+
+def _put_together(text: bytes, before: bytes) -> Iterator[tuple[int, int, list[bytes]]]:
+    """The long runs of letters in `text` that are not in it as it came.
+    Where one starts is not known to better than its first string."""
+    known: set[int] | None = None
+    for match in _LONG.finditer(text):
+        if known is None:
+            known = {hash(m.group()) for m in _LONG.finditer(before)}
+        run = match.group()
+        if hash(run) not in known:
+            at = max(0, before.find(run[:8]))
+            yield at, at, [run]
+
+
+def _cut_short(text: bytes) -> Iterator[tuple[int, int, list[bytes]]]:
+    """Strings too short to be taken for pieces of a text, but many of them,
+    one after another and all of one length: a line of a batch file each."""
+    group: list[re.Match] = []
+    for match in _SHORT.finditer(text):
+        if group and (len(match.group()) != len(group[-1].group())
+                      or match.start() - group[-1].end() > _APART):
+            if len(group) >= _MANY:
+                last = [match] if match.start() - group[-1].end() <= _APART and \
+                    len(match.group()) < len(group[-1].group()) else []
+                yield group[0].start(), group[-1].end(), [m.group() for m in group + last]
+            group = []
+        group.append(match)
+    if len(group) >= _MANY:
+        yield group[0].start(), group[-1].end(), [m.group() for m in group]
 
 
 def _ends_before(text: bytes, spans: list[tuple[int, int]], at: int) -> bool:
@@ -266,21 +313,23 @@ class WrittenFileExtractor(StreamExtractor):
         if not self._text:
             self._buffer = bytearray()
 
-    def finish(self, path: Path, ctx: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
-        if self._text is None:
-            self._decide()
-        raw = scripts.unpadded(bytes(self._buffer))
-        self._buffer = bytearray()
-        if raw[:2] in (b"\xff\xfe", b"\xfe\xff") or raw[1:4096:2].count(0) > 0.9 * len(raw[1:4096:2]):
-            # UTF-16. What is read here is ASCII, so the other half of each
-            # letter can go.
-            raw = raw[1::2] if raw[:2] == b"\xfe\xff" else raw[::2]
-        for written, meant in _ESCAPES:
-            if written in raw:
-                raw = raw.replace(written, meant)
+    def _found(self, raw: bytes) -> list[tuple]:
+        """Every file written in `raw`, and random-looking data."""
+        found = self._judged(_segments(raw), raw)
+        for start, data in _lists(raw):
+            if len(data) < _LEAST // 2:
+                continue
+            kind, extension, data = identify(data)
+            if kind == "random" and not encoded._hot(encoded._steps(data)):
+                continue
+            found.append((kind, extension, data, encoded._LIST, start, False))
 
+        return [f for f in found if f[0] in _KINDS]
+
+    @staticmethod
+    def _judged(segments, raw: bytes) -> list[tuple]:
         found = []
-        for start, end, parts in _segments(raw):
+        for start, end, parts in segments:
             size = sum(map(len, parts))
             if size < _LEAST:
                 continue
@@ -295,17 +344,35 @@ class WrittenFileExtractor(StreamExtractor):
             linked = bool(_DATA_LINK.search(raw[max(0, start - 200):start]))
             found.append((kind, extension, data, form + (" in pieces" if len(parts) > 1 else ""),
                           start, linked))
-        for start, data in _lists(raw):
-            if len(data) < _LEAST // 2:
-                continue
-            kind, extension, data = identify(data)
-            if kind == "random" and not encoded._hot(encoded._steps(data)):
-                continue
-            found.append((kind, extension, data, encoded._LIST, start, False))
+        return [f for f in found if f[0] in _KINDS]
 
-        found = [f for f in found if f[0] in ("program", "file", "script", "random", "claimed")]
+    def finish(self, path: Path, ctx: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+        if self._text is None:
+            self._decide()
+        raw = scripts.unpadded(bytes(self._buffer))
+        self._buffer = bytearray()
+        if raw[:2] in (b"\xff\xfe", b"\xfe\xff") or raw[1:4096:2].count(0) > 0.9 * len(raw[1:4096:2]):
+            # UTF-16. What is read here is ASCII, so the other half of each
+            # letter can go.
+            raw = raw[1::2] if raw[:2] == b"\xfe\xff" else raw[::2]
+        came, raw = raw, _plain(raw)
+
+        found = self._found(raw)
+        # And once more with strings that were cut short put together. What is
+        # found in both is one thing (v0.7.38).
+        seen = {hash(data[:4096]) for _, _, data, *_ in found}
+        apart = []
+        for text in folding.together(came.decode("latin-1")):
+            for item in self._judged(_put_together(_plain(text.encode("latin-1", "replace")), raw), raw):
+                if hash(item[2][:4096]) not in seen:
+                    seen.add(hash(item[2][:4096]))
+                    apart.append(item)
+        for item in self._judged(_cut_short(raw), raw):
+            if hash(item[2][:4096]) not in seen:
+                seen.add(hash(item[2][:4096]))
+                apart.append(item)
         page = windows = False
-        if found:
+        if found or apart:
             text = raw.decode("utf-8", "replace")
             windows = _runs_on_windows(scripts.language(text), text)
             page = (ctx.get("extension") in _PAGES or raw[:4096].lstrip(b"\xef\xbb\xbf \t\r\n")[:1] == b"<"
@@ -316,6 +383,10 @@ class WrittenFileExtractor(StreamExtractor):
         # page does something with it: then it is what it looks like.
         found = [("random", *f[1:]) if f[0] == "claimed" else f for f in found
                  if f[0] != "claimed" or windows or page]
+        # Random-looking when joined is how lists of names and hashes can come
+        # out too, so there it counts only in what Windows runs.
+        found += [("random", *f[1:]) if f[0] == "claimed" else f for f in apart
+                  if f[0] not in ("random", "claimed") or windows]
         listed = config_int(config, "embedded_max_listed", 64)
         out: dict[str, Any] = {
             "files": [{"kind": kind, "type": extension, "size": len(data), "form": form,

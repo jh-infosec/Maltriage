@@ -80,6 +80,8 @@ It never claims a file is malicious. It ranks a queue.
 - Files written as text inside scripts, web pages and document parts (base64,
   hexadecimal, lists of numbers), read back and analysed as members, and pages
   that build a download from their own text (HTML smuggling)
+- Scripts taken apart by an obfuscator, read again with their strings put back
+  together, by fixed rewritings and without running anything
 - Extension mismatch detection
 - Validated config, so a bad threshold is reported rather than absorbed
 - Severity scoring and a non-zero exit gate
