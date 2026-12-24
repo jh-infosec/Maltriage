@@ -35,13 +35,14 @@ import bisect
 import io
 import re
 import struct
-from collections import Counter
+import zlib
 from itertools import chain
 from pathlib import Path
 from typing import Any
 
 from . import icon, images, zips
 from .base import StreamExtractor
+from .embedded import EmbeddedProgramExtractor
 from .config import config_int, config_list, config_ratio
 from .entropy import ratio, shannon
 from .models import mk_finding
@@ -65,6 +66,7 @@ _PIECE = _LETTERS + b"-_"
 _HEX = b"0123456789abcdefABCDEF"
 _BETWEEN = b" \t\r\n\x00,;:.-_/|'\"(){}[]"
 _NUMBER = _HEX + _BETWEEN + b"xXhH&\\"
+_STANDARD = bytes.maketrans(b"-_", b"+/")
 _NOT_HEX = bytes(set(range(256)) - set(_HEX))
 _NIBBLES = bytes(range(16))
 _PRINTED = bytes(range(33, 127)) + b"\r\n"
@@ -73,6 +75,9 @@ _APART = 16
 _TOKEN = re.compile(rb"[A-Za-z0-9+/_-]{48,}")
 #: This one and the long ones below start only where a run starts. Tried again
 #: at every byte of a run that is a little too short, they take minutes.
+#: A `+` or `_` joins two strings only between spaces: beside a letter it is
+#: one of the text's own.
+_LAST = re.compile(rb"[\x00\s\"'`,;&#]{1,12}(?:[+_][\s\"'`]{1,12})?([A-Za-z0-9+/_-]{1,47})(?![A-Za-z0-9+/_-])")
 _NUMBERS = re.compile(rb"(?<![%s])[%s]{4096,}" % ((re.escape(_NUMBER),) * 2))
 _GAP = re.compile(rb"[ \t\r\n\x00,;:.\-_/|'\"(){}\[\]]{%d,}" % (_APART + 1))
 _WIDE = re.compile(rb"(?:[\t\r\n -~]\x00){4,}")
@@ -96,6 +101,8 @@ _DENSE = re.compile(rb"(?<![!-~\r\n])[!-~\r\n]{16384,}")
 #: Different letters in 32 that are two apart: 27 in base85, 15 at most in a
 #: table of a character set's pairs, which is as even as base85 is.
 _CHANGING = 20
+#: Inflated to say what is inside.
+_MOST_INFLATED = 32 << 20
 #: What is read of an archive written as text.
 _MOST_READ, _MOST_FILES = 16 << 20, 1000
 
@@ -140,7 +147,7 @@ def _read(text: bytes) -> tuple[str, bytes]:
         return "base32", base64.b32decode(text[:len(text) // 8 * 8])
     if not text.translate(None, _LOWER + b"234567"):
         return "base32", base64.b32decode(text[:len(text) // 8 * 8].upper())
-    return "base64", _decode(text.translate(bytes.maketrans(b"-_", b"+/")))
+    return "base64", _decode(text.translate(_STANDARD))
 
 
 def _numbers(run: bytes) -> bytes:
@@ -161,6 +168,57 @@ def _numbers(run: bytes) -> bytes:
         # `0x0`, and the `0FCh` of an assembler, where the 0 is only a mark.
         n if len(n) % 2 == 0 else n[1:] if len(n) > 1 and n[0] == "0" else "0" + n
         for n in re.findall("[0-9a-f]+", text.decode())))
+
+
+def is_program(data: bytes) -> bool:
+    if data[:2] != b"MZ" or len(data) < 0x100:
+        return False
+    at = struct.unpack_from("<I", data, 0x3C)[0]
+    return at <= len(data) - 26 and data[at:at + 4] == b"PE\x00\x00"
+
+
+def inflated(data: bytes) -> bytes | None:
+    """`data` decompressed, if it is one whole compressed stream."""
+    for bits in ((31,) if data[:2] == b"\x1f\x8b" else (15, -15)):
+        inflater = zlib.decompressobj(bits)
+        try:
+            out = inflater.decompress(data, _MOST_INFLATED)
+        except zlib.error:
+            continue
+        if len(out) >= 64 and (inflater.eof or inflater.unconsumed_tail) and \
+                len(inflater.unused_data) <= 16:
+            return out
+    return None
+
+
+def hidden_program(data: bytes) -> bytes | None:
+    """A program further inside `data`, or one XOR-ed with a repeating key."""
+    finder, ctx = EmbeddedProgramExtractor(), {"size": len(data) + 1}
+    finder.begin(Path(), ctx, {})
+    # One byte in front, because a program at 0 is the file's own to the
+    # finder.
+    finder.feed(b"\x00" + data)
+    finder.finish(Path(), ctx, {})
+    for program in ctx.get("embedded_programs", []):
+        start, key = program["offset"] - 1, program["key"]
+        body = data[start:start + (program["length"] or len(data))]
+        if program["keeps_zeros"]:
+            return body.translate(bytes(b if b in (0, key[0]) else b ^ key[0] for b in range(256)))
+        stream = (key * (len(body) // len(key) + 1))[:len(body)]
+        return (int.from_bytes(body, "little") ^ int.from_bytes(stream, "little")
+                ).to_bytes(len(body), "little")
+    return None
+
+
+def carries_program(data: bytes) -> bool:
+    """A program as it is, or compressed. How hot it is does not matter:
+    nobody writes a program out as text but to hide it."""
+    if is_program(data):
+        return True
+    inner = inflated(data) if data[:1] in (b"\x1f", b"\x78") else None
+    if inner is not None:
+        return is_program(inner)
+    return hidden_program(data) is not None
 
 
 def _hot(decoded: bytes, least: int = 4096) -> bool:
@@ -271,24 +329,45 @@ def _pieces(text: bytes):
     group: list[tuple[int, int]] = []
     for match in _TOKEN.finditer(text):
         if group and match.start() - group[-1][1] > _APART:
-            yield from _joined(text, group)
+            yield from _joined(text, group + last_piece(text, group))
             group = []
         group.append(match.span())
     if group:
-        yield from _joined(text, group)
+        yield from _joined(text, group + last_piece(text, group))
+
+
+def last_piece(text: bytes, group: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """What is left over for the last of many strings of one length is often
+    too short to be taken for one on its own. Without it an archive has no
+    end, and one with nothing in it was held (v0.7.37)."""
+    if len(group) < 2 or group[-1][1] - group[-1][0] != group[-2][1] - group[-2][0]:
+        return []
+    match = _LAST.match(text, group[-1][1])
+    if not match:
+        return []
+    low, high = group[-1]
+    piece = match.group(1)
+    if not text[low:high].translate(None, _HEX) and piece.translate(None, _HEX):
+        return []
+    return [match.span(1)]
 
 
 def _joined(text: bytes, group: list[tuple[int, int]]):
     if sum(high - low for low, high in group) < 5400:
         return
-    forms: Counter[str] = Counter()
-    out = []
-    for low, high in group:
-        form, found = _read(text[low:high])
-        forms[form] += high - low
-        out.append(found)
-    form = forms.most_common(1)[0][0]
-    yield form + " in pieces" if len(group) > 1 else form, group[0][0], group[-1][1], b"".join(out)
+    form, found = read_pieces([text[low:high] for low, high in group],
+                              any(text[high:high + 1] == b"=" for _, high in group[:-1]))
+    yield form + " in pieces" if len(group) > 1 else form, group[0][0], group[-1][1], found
+
+
+def read_pieces(pieces: list[bytes], apart: bool) -> tuple[str, bytes]:
+    """What strings stand for together, or each on its own when they were
+    written that way. Which letters there are is asked of all of them: a
+    string of nothing but A is base64 for zeros, and looks like base32."""
+    form, whole = _read(b"".join(pieces))
+    if not apart or form != "base64":
+        return form, whole
+    return form, b"".join(_decode(piece.translate(_STANDARD)) for piece in pieces)
 
 
 def _lists(text: bytes):
@@ -381,6 +460,7 @@ class EncodedDataExtractor(StreamExtractor):
         self._other: list[list[Any]] = []
         self._overlap = self._keep
         self._looked = 0
+        self._programs = 0
 
     def feed(self, chunk: bytes) -> None:
         self._buffer += chunk
@@ -425,6 +505,11 @@ class EncodedDataExtractor(StreamExtractor):
         form, decoded = _read(text)
         if len(decoded) < self._least:
             return
+        if form in ("base64", "hexadecimal") and (
+                carries_program(decoded) or carries_program(_read(text[::-1])[1])):
+            self._programs += 1
+            self._spans.append([low, high, len(decoded), form])
+            return
         # A long stretch of it will do: 100 KB of the letter A after a payload
         # does not make it less of one. Node.js carries WebAssembly like this,
         # with stretches of up to 11 KiB.
@@ -467,16 +552,18 @@ class EncodedDataExtractor(StreamExtractor):
                     part, places = _narrow(part)
                 found = chain(_pieces(part), _lists(part), _base85(part))
             for form, at, end, read in found:
-                if form != _BASE85 and (
+                program = form != _BASE85 and carries_program(read)
+                if form != _BASE85 and not program and (
                         len(read) < self._least * _TIMES.get(form, 1)
                         or not _hot(read) or _plain_archive(read)
                         or (form in _TIMES and not _hot(_steps(read)))):
                     continue
                 if places is not None:
                     at, end = _wide_place(places, at), _wide_place(places, end - 1) + 2
-                self._note(form, self._base + low + at, self._base + low + end, len(read))
+                self._note(form, self._base + low + at, self._base + low + end, len(read), program)
 
-    def _note(self, form: str, low: int, high: int, size: int) -> None:
+    def _note(self, form: str, low: int, high: int, size: int, program: bool = False) -> None:
+        self._programs += program
         for span in reversed(self._other):
             if low <= span[1] and high >= span[0]:
                 if high > span[1]:
@@ -494,7 +581,7 @@ class EncodedDataExtractor(StreamExtractor):
             span[0] < high and span[1] > low for low, high, *_ in self._spans)]
         listed = config_int(config, "embedded_max_listed", 64)
         spans = sorted(self._spans + self._other)
-        return {"payloads": len(spans),
+        return {"payloads": len(spans), "programs": min(self._programs, len(spans)),
                 "forms": sorted({form for *_, form in spans}),
                 "largest_decoded_bytes": max((size for _, _, size, _ in spans), default=0),
                 "spans": [{"offset": low, "length": high - low, "decoded_bytes": size,
@@ -503,7 +590,14 @@ class EncodedDataExtractor(StreamExtractor):
     def findings(self, data: dict[str, Any], config: dict[str, Any]) -> list[dict[str, Any]]:
         if not data["payloads"]:
             return []
-        return [mk_finding(self.name, "encoded_data",
+        out = []
+        if data["programs"]:
+            out.append(mk_finding(self.name, "program_as_text",
+                f"{data['programs']} program(s) written out as text in this one", "medium",
+                evidence=[{"name": "count", "value": data["programs"]}]))
+        if data["programs"] == data["payloads"]:
+            return out
+        return out + [mk_finding(self.name, "encoded_data",
             f"{data['payloads']} run(s) of data written as {' and '.join(data['forms'])} that "
             "stand for random-looking data of no format known here, the largest about "
             f"{data['largest_decoded_bytes']} bytes, the first at offset "

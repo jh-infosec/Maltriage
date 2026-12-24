@@ -501,7 +501,7 @@ class ArchiveExtractor(RandomAccessExtractor):
         family = ctx.get("family")
         return (family in ARCHIVE_FAMILIES or family in UNSUPPORTED_FAMILIES
                 or ctx.get("container") == "pyinstaller" or bool(ctx.get("resource_archives"))
-                or bool(ctx.get("embedded_programs")))
+                or bool(ctx.get("embedded_programs")) or bool(ctx.get("written_files")))
 
     def parse(self, path: Path, ctx: dict[str, Any],
               config: dict[str, Any]) -> dict[str, Any]:
@@ -555,7 +555,7 @@ class ArchiveExtractor(RandomAccessExtractor):
                     self._cabinet(cab.Window(handle, 0, ctx.get("size") or path.stat().st_size),
                                   "", Path(staging) if staging else None, budget, data, config)
             elif (ctx.get("container") == "pyinstaller" or ctx.get("resource_archives")
-                  or ctx.get("embedded_programs")):
+                  or ctx.get("embedded_programs") or ctx.get("written_files")):
                 if ctx.get("container") == "pyinstaller":
                     data["format"] = "pyinstaller"
                     self._pyinstaller(path, ctx, Path(staging) if staging else None, budget, data)
@@ -569,6 +569,10 @@ class ArchiveExtractor(RandomAccessExtractor):
                         data["format"] = "programs"
                     self._embedded_programs(path, ctx, Path(staging) if staging else None,
                                             budget, data)
+                if ctx.get("written_files") and not data["truncated"]:
+                    if data["format"] not in ("pyinstaller", "resources", "programs"):
+                        data["format"] = "text"
+                    self._written_files(ctx, Path(staging) if staging else None, budget, data)
             elif family in disk.READERS:
                 self._disk(path, family, Path(staging) if staging else None, budget, data)
             else:
@@ -1132,6 +1136,20 @@ class ArchiveExtractor(RandomAccessExtractor):
                 info["opened"] += bool(entry["staged"])
                 if data["truncated"]:
                     return
+
+    def _written_files(self, ctx: dict[str, Any], staging: Path | None, budget: Budget,
+                       data: dict[str, Any]) -> None:
+        """The files `written.py` read out of text, under names it gives them."""
+        for name, body in ctx["written_files"]:
+            if budget.out_of_time() or not budget.take_listing():
+                data["truncated"] = True
+                return
+            data["member_count"] += 1
+            entry = {"name": name, "declared_size": len(body), "compressed_size": None,
+                     "encrypted": False}
+            self._stage(io.BytesIO(body), name, entry, staging, budget, data)
+            if data["truncated"]:
+                return
 
     def _stage(self, handle, raw_name: str, entry: dict[str, Any],
                staging: Path | None, budget: Budget, data: dict[str, Any]) -> None:

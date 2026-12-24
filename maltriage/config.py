@@ -123,6 +123,10 @@ DEFAULT_CONFIG = {
     # Bytes a base64 run has to decode to before it is judged (v0.7.34).
     # Never less than 4096, the smallest the search is sure to land in.
     "base64_min_decoded_bytes": 4096,
+    # Text of any kind, read for the files written in it (v0.7.37). A shortcut
+    # is not text, and can have some after it.
+    "written_families": ["unknown", "script", "xml", "lnk"],
+    "written_max_bytes": 33554432,
     # Extensions whose name promises the file may carry macros. The point of
     # the list is the disagreement: a `.docx` holding a compiled VBA project
     # is a document whose name says it cannot run code and whose content says
@@ -758,6 +762,7 @@ def validate_config(config):
     check_int("embedded_max_candidates")
     check_int("embedded_max_listed")
     check_int("base64_min_decoded_bytes")
+    check_int("written_max_bytes")
     check_int("pe_min_timestamp")
     check_ratio("pe_section_entropy_ratio")
 
@@ -801,7 +806,7 @@ def validate_config(config):
     for key in ("executable_families", "document_extensions", "signatures",
                 "pe_packer_sections", "pe_standard_sections", "yara_rule_paths",
                 "strings_run_keys", "member_analysed_families",
-                "embedded_program_families",
+                "embedded_program_families", "written_families",
                 "elf_packer_sections", "elf_standard_sections"):
         if key in config and not isinstance(config[key], list):
             problems.append(f"{key} is not a list, default used")

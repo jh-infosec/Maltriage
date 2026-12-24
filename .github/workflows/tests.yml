@@ -1,0 +1,64 @@
+# The suite on the systems people run this on. Nothing here is a sample: every
+# file the tests read is one they write.
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  suite:
+    name: ${{ matrix.os }}, Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-22.04, python: "3.10", extras: "all,test"}
+          - {os: ubuntu-24.04, python: "3.12", extras: "all,test"}
+          - {os: ubuntu-24.04, python: "3.13", extras: "test"}
+          - {os: ubuntu-24.04-arm, python: "3.13", extras: "pe,test"}
+          - {os: windows-latest, python: "3.10", extras: "all,test"}
+          - {os: windows-latest, python: "3.13", extras: "all,test"}
+          # As the release script has it: pefile, and no yara-python.
+          - {os: windows-latest, python: "3.14", extras: "pe,test"}
+          - {os: macos-latest, python: "3.13", extras: "pe,test"}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install ".[${{ matrix.extras }}]"
+      - run: python -m pytest tests -q
+
+  distributions:
+    name: ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {image: "debian:stable", setup: "apt-get update && apt-get install -y python3-venv"}
+          - {image: "fedora:latest", setup: "dnf install -y python3 python3-pip"}
+          - {image: "archlinux:latest", setup: "pacman -Syu --noconfirm python"}
+    steps:
+      - run: ${{ matrix.setup }}
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m venv /tmp/venv && /tmp/venv/bin/pip install ".[pe,test]"
+      - run: /tmp/venv/bin/python -m pytest tests -q

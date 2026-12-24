@@ -1,5 +1,73 @@
 # Changelog
 
+## Version 0.7.37 - what a script carries
+
+### What was missed
+
+Most of what is mailed today is a script or a web page that carries the next
+stage as text and puts it back together when opened. Of 140 test files, a
+harmless program or random bytes written ten ways in fourteen kinds of file
+(PowerShell, VBScript, JavaScript, batch, HTA, HTML, SVG, Python, shell, XML,
+text, shortcuts, Word documents), 14 were held, all by one YARA rule for one
+spelling. Without `yara-python`, none. The reading of encoded text added in
+v0.7.34 and v0.7.36 looked only inside programs.
+
+### The change
+
+`written.py` reads text of any kind for files written in it: base64, plain,
+in pieces, backwards or with its characters escaped, hexadecimal, and lists of
+numbers. It is asked what it stands for:
+
+- a program, as it is, compressed or XOR-ed: `program_as_text`, `medium`, in
+  any kind of file, and the program is opened and analysed as a member;
+- an archive, a document, a disk image or a script: `file_as_text`, `info`,
+  and opened the same way, so that what it does is said about it;
+- random-looking data of no known format: `encoded_data`, `medium` in a
+  script Windows runs and `low` in other text;
+- any of these in a page that builds a download from its own text:
+  `html_smuggling`, `medium`.
+
+Pictures, fonts, WebAssembly, sound and certificates are what text in a page
+is for, and are read to their end before they are taken for that.
+
+110 of the 140 are held now. The other 30 are random bytes in plain text,
+XML, a shortcut's tail and JavaScript that asks for nothing of Windows, all
+reported at `low`.
+
+Measured on 42,616 ordinary scripts, pages, style sheets, documents and data
+files from 40 public repositories and 144 npm packages: 2 are held for this.
+One is a list of test programs in hexadecimal, and one a certificate altered
+on purpose in PowerShell's own tests.
+
+A program written as text in a program is `program_as_text` too. Being
+ordinary code it is not random-looking, so in hexadecimal, as numbers or
+backwards nothing said anything about it.
+
+### Also: scripts that run what they decode
+
+`script_dropper` knows six more shapes: PowerShell loading an assembly from
+base64 or running what it decompresses, `certutil` decoding to a program,
+Python and JavaScript running what they decode. None of the 42,616 files has
+any of them. A long script is now read at both ends, not only the first MiB:
+code can come after the payload.
+
+### Also: what repeating every scan with small changes turned up
+
+2,276 files were scanned again in other block sizes, under other names and
+with zeros after them. The first two changed no verdict. The third did:
+
+- 5,000 zeros after a script made it a binary, and it was not read;
+- a program for Linux whose header points past its end is `no_section_headers`
+  until zeros are added there.
+
+### Also: v0.7.36 on Windows
+
+One of its tests failed there, rightly. The last of many strings was dropped
+when it was under 48 letters, so an archive lost its end; 23 of 100 sizes did
+it, and Python on Windows compresses to one of them. v0.7.36 was not published
+on its own. The suite is now also run with the compression library Windows
+has, and on GitHub at every push.
+
 ## Version 0.7.36 - a payload written some other way
 
 ### What was missed

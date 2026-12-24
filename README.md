@@ -77,6 +77,9 @@ It never claims a file is malicious. It ranks a queue.
   entry count, bytes written, wall-clock time and the expansion ratio, which
   is measured from bytes actually written rather than from the sizes the
   archive declares
+- Files written as text inside scripts, web pages and document parts (base64,
+  hexadecimal, lists of numbers), read back and analysed as members, and pages
+  that build a download from their own text (HTML smuggling)
 - Extension mismatch detection
 - Validated config, so a bad threshold is reported rather than absorbed
 - Severity scoring and a non-zero exit gate
@@ -237,8 +240,9 @@ pip install '.[all]'
 With Python 3.14 on Linux (Ubuntu 26.04) `yara-python` 4.5.4 has no ready-made
 build, so `.[all]` also needs `sudo apt install gcc python3-dev`; `.[pe,fast]`
 does without both. Ubuntu 22.04, 24.04, 25.10 and 26.04 are tested (v0.7.35)
-and gave the same findings on the same 1,536 files. Other distributions are
-expected to work and have not been tried.
+and gave the same findings on the same 1,536 files. The suite runs on GitHub
+at every push on Ubuntu, Debian, Fedora, Arch, macOS and Windows; the Actions
+tab says how the last one went.
 
 ## Running maltriage
 
