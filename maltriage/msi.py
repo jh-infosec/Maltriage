@@ -46,6 +46,17 @@ def is_package(head: bytes, read) -> bool:
     return read(((first + 1) << shift) + 80, 16) in ole._MSI_CLSIDS
 
 
+def package(head: bytes, data, most: int):
+    """What `streams` finds, when this is a package: by its class, or by
+    having a database's tables, whatever its class says (v0.7.42)."""
+    from . import ole
+
+    if not is_package(head, lambda at, size: bytes(data[at:at + size])) and not any(
+            entry["name"][:1] == _TABLE for entry in ole.CompoundFile(data, most).entries()):
+        return None
+    return streams(data, most)
+
+
 def name_of(raw: str) -> str:
     out = []
     for letter in raw:

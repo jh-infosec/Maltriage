@@ -188,6 +188,13 @@ _KNOWN_HINTS: tuple[tuple[str, ...], ...] = (
 _CONTEXT_HINTS = ("pass", "secret", "api", "access", "auth", "client", "private",
                   "credential")
 
+#: All of the above at once. Most strings in a program are short and have none
+#: of them, and asking one question of those rather than 36 is most of what
+#: scanning a large program costs (v0.7.42). On a long one it is the slower way.
+_ANY_KNOWN = re.compile("|".join(re.escape(h) for hints in _KNOWN_HINTS for h in hints))
+_ANY_CONTEXT = re.compile("|".join(_CONTEXT_HINTS), re.IGNORECASE)
+_SHORT = 64
+
 
 # Context
 #
@@ -381,7 +388,9 @@ def scan(text: str, base: int = 0, min_length: int = 24,
     def overlaps(start: int, end: int) -> bool:
         return any(start < c_end and end > c_start for c_start, c_end in claimed)
 
-    for (name, pattern), hints in zip(_KNOWN_RULES, _KNOWN_HINTS):
+    short = len(text) <= _SHORT
+    for (name, pattern), hints in (() if short and not _ANY_KNOWN.search(text)
+                                   else zip(_KNOWN_RULES, _KNOWN_HINTS)):
         if not any(hint in text for hint in hints):
             continue
         for match in pattern.finditer(text):
@@ -392,8 +401,11 @@ def scan(text: str, base: int = 0, min_length: int = 24,
             found.append(Candidate(name, KNOWN, base + stride * match.start(),
                                    match.end() - match.start(), observed, ratio))
 
-    lowered = text.lower()
-    context = _CONTEXT.finditer(text) if any(h in lowered for h in _CONTEXT_HINTS) else ()
+    if short and not _ANY_CONTEXT.search(text):
+        context = iter(())
+    else:
+        lowered = text.lower()
+        context = _CONTEXT.finditer(text) if any(h in lowered for h in _CONTEXT_HINTS) else ()
     for match in context:
         value = match.group(1)
         start = match.start(1)
@@ -404,7 +416,8 @@ def scan(text: str, base: int = 0, min_length: int = 24,
         found.append(Candidate("assigned_to_secret_name", CONTEXT, base + stride * start,
                                len(value), observed, ratio))
 
-    for match in _TOKEN.finditer(text):
+    # A token has to be the whole string, below, so a short one has none.
+    for match in _TOKEN.finditer(text) if len(text) >= min_length else ():
         token = match.group()
         if len(token) < min_length or overlaps(match.start(), match.end()):
             continue

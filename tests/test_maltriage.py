@@ -6449,8 +6449,29 @@ def test_an_entry_that_escapes_the_container_is_refused_and_scored(write):
     assert [r["reason"] for r in refused] == ["path escapes the container"]
     traversal = next(f for f in report.findings if f["key"] == "archive_path_traversal")
     assert traversal["severity"] == "high"
-    # Refused means not written, not merely not reported.
-    assert [child.filename for child in report.children] == ["ok.txt"]
+    # Its name is refused, and what it is, is looked at (v0.7.42).
+    assert [child.filename for child in report.children] == ["escape.txt", "ok.txt"]
+
+
+def test_no_name_decides_where_a_member_is_written(write, tmp_path, monkeypatch):
+    """Whatever it is called, it is one file in a numbered directory of its
+    own, inside the one that is deleted."""
+    names = ["../a.txt", "..", "/etc/passwd", "C:\\Windows\\x.dll", "\\\\server\\share\\x", "a/../../b", "...", "nul",
+             "a.txt:stream", "..\\..\\b.exe", "x/.", "~/.bashrc", "a\nb", " ", "\u202egnp.exe"]
+    written, real = [], archives_module._copy_bounded
+
+    def watched(source, target, budget):
+        written.append(target.resolve())
+        return real(source, target, budget)
+    monkeypatch.setattr(archives_module, "_copy_bounded", watched)
+    root = tmp_path / "staging"
+    root.mkdir()
+    report = analyse(write("a.zip", _zip_bytes([(name, b"text") for name in names])),
+                     config={**DEFAULT_CONFIG, "archive_staging_dir": str(root)})
+    assert len(written) == len(report.children) == len(names)
+    for path in written:
+        assert path.parents[2] == root.resolve() and re.fullmatch(r"\d{6}", path.parent.name)
+    assert not any(root.iterdir())
 
 
 @pytest.mark.parametrize("name", [
@@ -6889,13 +6910,13 @@ def test_members_can_be_staged_somewhere_the_caller_chooses(write, tmp_path,
     # cleaned up or never used at all, and the first version of this test
     # could not tell those apart.
     seen = {}
-    real = tempfile.TemporaryDirectory
+    real = tempfile.mkdtemp
 
-    def spy(*args, **kwargs):
-        seen["dir"] = kwargs.get("dir")
-        return real(*args, **kwargs)
+    def spy(suffix=None, prefix=None, dir=None):
+        seen["dir"] = dir
+        return real(suffix, prefix, dir)
 
-    monkeypatch.setattr(pipeline_module.tempfile, "TemporaryDirectory", spy)
+    monkeypatch.setattr(tempfile, "mkdtemp", spy)
     body = _zip_bytes([("payload.exe", build_pe())])
     report = analyse(write("bundle.zip", body),
                      config={**DEFAULT_CONFIG, "archive_staging_dir": str(chosen)})
@@ -14113,7 +14134,7 @@ def test_a_member_that_does_not_inflate_is_counted_and_not_staged(write):
 def test_a_bundle_member_cannot_escape_the_staging_directory(write):
     report = analyse(write("tool.exe", _bundle([("..\\..\\evil.exe", "b", build_pe(), False),
                                                 ("tool", "s", b"\xe3code", True)])))
-    assert len(report.children) == 1
+    assert [c.filename for c in report.children] == ["evil.exe", "tool"]
     assert report.data["archive"]["refused"][0]["reason"] == "path escapes the container"
 
 
@@ -15182,8 +15203,6 @@ _PRETENDERS = {
     "inno past the end": lambda: _inno_setup(_BLOB, claim=len(_BLOB) + 1),
     "inno that claims little": lambda: _inno_setup(_BLOB, claim=600),
     "burn with another magic": lambda: _burn_program([_BLOB], magic=1),
-    "burn that ends elsewhere": lambda: _burn_program(
-        [build_cab([("a", b"x")]), build_cab([("b", _BLOB)])], off=8),
     "burn around no cabinet": lambda: _burn_program([_BLOB]),
     "7-zip with a wrong crc": lambda: _STUB + _seven_zip_data(_BLOB, spoil=1),
     "7-zip cut short": lambda: _STUB + _seven_zip_data(_BLOB)[:-1],
@@ -15869,7 +15888,7 @@ def test_nowhere_to_unpack_leaves_the_rest_of_the_scan(tmp_path, monkeypatch):
     (tmp_path / "c.txt").write_bytes(b"words")
     def refuse(*args, **kwargs):
         raise PermissionError(errno.EACCES, "Permission denied", "/somewhere/maltriage-x")
-    monkeypatch.setattr("maltriage.pipeline.tempfile.TemporaryDirectory", refuse)
+    monkeypatch.setattr(tempfile, "mkdtemp", refuse)
     archive, words = analyse_directory(tmp_path)
     assert archive.unfinished == ["staging"] and "somewhere" not in archive.to_json()
     assert archive.data["archive"]["member_count"] == 1
@@ -17198,8 +17217,11 @@ def test_a_packages_streams_are_named_and_only_its_files_are_opened(write):
     assert {_sha256_of(b"x" * 9000), _sha256_of(b"small one")} == {
         c.data["hashes"]["sha256"] for c in report.children}
     assert report.data["archive"]["format"] == "msi"
+    # By its tables too, when its class says nothing, and not without either.
     other = analyse(write("b.doc", _msi({"Binary.WixCA": b"x" * 9000}, clsid=bytes(16))))
-    assert not other.children
+    assert [c.filename for c in other.children] == ["Binary.WixCA"]
+    none = analyse(write("c.doc", _msi({"Binary.WixCA": b"x" * 9000}, clsid=bytes(16), tables=False)))
+    assert not none.children
 
 
 def test_a_package_is_read_from_start_to_end_where_mapping_a_file_rewinds_it(write, monkeypatch):
@@ -17343,7 +17365,9 @@ def test_where_processes_cannot_share_work_the_files_are_taken_in_turn(tmp_path,
     def none(*args):
         raise PermissionError(13, "no shared memory")
     monkeypatch.setattr(parallel_module, "ProcessPoolExecutor", none)
+    before = set(staging_module._open)
     assert len(pipeline_module.analyse_directory(folder, jobs=2)) == 6
+    assert staging_module._open == before
 
 
 def test_one_file_that_cannot_be_read_does_not_end_the_scan(tmp_path, monkeypatch):
@@ -17731,3 +17755,265 @@ def test_a_package_that_runs_a_script_from_a_table_is_held(write):
     odd = report([(34, "TARGETDIR", "a")], rows=["one", "two", "three"])
     assert any("what it runs does not read" in note for note in odd.thin().values())
     assert [c.filename for c in odd.children] == ["Binary.a"]
+
+
+# v0.7.42: an archive wherever it is, and what is left behind.
+
+from maltriage import carve as carve_module
+from maltriage import staging as staging_module
+
+
+def _zip64(files):
+    data = bytearray(_zip_bytes(files))
+    end = data.rindex(b"PK\5\6")
+    count, size, offset = struct.unpack_from("<HII", data, end + 10)
+    longer = struct.pack("<4sQHHIIQQQQ", b"PK\6\6", 44, 45, 45, 0, 0, count, count, size, offset)
+    longer += struct.pack("<4sIQI", b"PK\6\7", 0, end, 1)
+    last = bytearray(data[end:])
+    struct.pack_into("<HHII", last, 8, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF)
+    return bytes(data[:end]) + longer + bytes(last)
+
+
+def _in_section(data, name=".data"):
+    return build_pe(imports=DEMO_IMPORTS, sections=[
+        (".text", SECTION_CODE, _quiet(0x400)), (name, SECTION_DATA, data + bytes(-len(data) % 512))])
+
+
+_WORDS, _NOTHING = b"just some words. " * 40, [("a.txt", b"nothing here " * 30), ("lib.dll", _STUB)]
+_PLACES = {
+    "nsis after 512 bytes of nothing": lambda f: _STUB + bytes(512) + _nsis(f),
+    "nsis after another": lambda f: _STUB + _nsis(_NOTHING) + _nsis(f),
+    "7z after another": lambda f: _STUB + _build_7z(_NOTHING) + _build_7z(f),
+    "7z after a zip": lambda f: _STUB + _zip_bytes(_NOTHING) + _build_7z(f),
+    "zip before another": lambda f: _STUB + _zip_bytes(f) + _zip_bytes(_NOTHING),
+    "zip after another": lambda f: _STUB + _zip_bytes(_NOTHING) + _zip_bytes(f),
+    "zip before nsis": lambda f: _STUB + _zip_bytes(f) + _nsis(_NOTHING),
+    "nsis after a zip": lambda f: _STUB + _zip_bytes(_NOTHING) + _nsis(f),
+    "cabinet after text": lambda f: _STUB + _WORDS + build_cab(f),
+    "zip with 64-bit sizes": lambda f: _STUB + _zip64(f),
+    "zip with text on both sides, in a section": lambda f: _in_section(_WORDS + _zip_bytes(f) + _WORDS),
+    "7z in a section": lambda f: _in_section(_build_7z(f)),
+    "7z as a resource": lambda f: build_pe(imports=DEMO_IMPORTS, resources=[(10, _build_7z(f))]),
+    "msi as a resource": lambda f: build_pe(imports=DEMO_IMPORTS, resources=[(10, _behind("msi", f))]),
+    "msi behind a program": lambda f: _STUB + _behind("msi", f),
+    "tar.gz behind a program": lambda f: _STUB + gzip.compress(_tar_bytes(f)),
+}
+
+
+@pytest.mark.parametrize("place", list(_PLACES))
+def test_an_archive_is_found_wherever_in_a_program_it_is(write, place):
+    report = analyse(write("a.exe", _PLACES[place](_INSTALLED)))
+    found = [r.data["hashes"]["sha256"] for r in _all_reports(report)]
+    assert {_sha256_of(d) for _, d in _INSTALLED} <= set(found)
+    # Once: no archive is opened as part of another as well.
+    assert found.count(_sha256_of(_HELD)) == 1
+
+
+@pytest.mark.parametrize("pack", [
+    gzip.compress, bz2.compress, lzma.compress, zlib.compress, lambda d: zlib.compress(d, 1), lambda d: zlib.compress(d, 9)])
+def test_a_program_that_is_only_compressed_is_opened(write, pack):
+    for program in (_STUB + pack(_HELD), _in_section(_WORDS + pack(_HELD) + _WORDS)):
+        report = analyse(write("a.exe", program))
+        assert [c.data["hashes"]["sha256"] for c in report.children] == [_sha256_of(_HELD)]
+    # What is compressed and does not run is what most programs have in them.
+    assert not analyse(write("b.exe", _STUB + pack(_TEXT * 9))).children
+    assert not analyse(write("c.exe", _STUB + pack(b"MZ" + bytes(range(256)) * 9))).children
+
+
+def test_a_program_deflated_into_a_resource_is_opened(write):
+    """How Costura carries a .NET program's libraries."""
+    program = build_pe(imports=DEMO_IMPORTS, resources=[(10, _raw_deflate(_HELD)), (10, _raw_deflate(_TEXT))])
+    assert [c.data["hashes"]["sha256"] for c in analyse(write("a.exe", program)).children] == [_sha256_of(_HELD)]
+
+
+def test_marks_with_nothing_behind_them_are_nothing(write):
+    marks = b"".join(mark + bytes(60) for _, mark in carve_module._MARKS) + b"BZh91AY&SY\x78\x9c\x78\xda"
+    report = analyse(write("a.exe", _in_section(marks * 50)))
+    assert not report.children and "carve" not in report.errors
+
+
+def test_when_there_are_too_many_marks_it_is_said(write, monkeypatch):
+    monkeypatch.setattr(carve_module, "_MOST_TRIED", 20)
+    report = analyse(write("a.exe", _STUB + (b"7z\xbc\xaf\x27\x1c" + bytes(26)) * 30 + _build_7z(_INSTALLED)))
+    assert "more marks" in report.errors["carve"]
+    monkeypatch.undo()
+    monkeypatch.setattr(carve_module, "_MOST_FOUND", 5)
+    report = analyse(write("b.exe", _STUB + build_cab([("a", b"x")]) * 9))
+    assert "more marks" in report.errors["carve"] and len(report.children) == 5
+
+
+def test_marks_across_two_reads_are_seen(monkeypatch):
+    data = _STUB + bytes(3000) + _build_7z(_INSTALLED) + bytes(100) + zlib.compress(_HELD)
+    whole = carve_module.find(bytes_reader(data), len(data), len(data))
+    assert [f.kind for f in whole[0]] == ["7-Zip", "zlib"]
+    where = [f.first for f in whole[0]]
+    for size in (511, 1000, 4097, where[0] + 3, where[0] + 1, where[1] - 1, where[1] + 1):
+        monkeypatch.setattr(carve_module, "_CHUNK", size)
+        assert carve_module.find(bytes_reader(data), len(data), len(data)) == whole
+
+
+def test_what_is_found_ends_where_it_does():
+    for pack in (gzip.compress, bz2.compress, lzma.compress, zlib.compress):
+        packed = pack(_HELD)
+        data = _STUB + packed + bytes(5000)
+        found, _ = carve_module.find(bytes_reader(data), len(data), len(data))
+        assert [(f.first, f.end) for f in found] == [(len(_STUB), len(_STUB) + len(packed))]
+    # A start that is spoiled, and a compound file that is no package.
+    spoiled = bytearray(_build_7z(_INSTALLED))
+    spoiled[8] ^= 1             # its checksum
+    document = bytes(_cfb({"WordDocument": b"w" * 5000})[0])
+    for body in (bytes(spoiled), document):
+        data = _STUB + body
+        assert carve_module.find(bytes_reader(data), len(data), len(data))[0] == []
+
+
+def test_the_files_of_a_zip_with_64_bit_entries_are_placed():
+    data = bytearray(_zip_bytes([("a.bin", _HELD)]))
+    at = data.index(b"PK\1\2")
+    stored, plain = struct.unpack_from("<II", data, at + 20)
+    struct.pack_into("<II", data, at + 20, 0xFFFFFFFF, 0xFFFFFFFF)
+    struct.pack_into("<H", data, at + 30, 20)
+    data[at + 46 + 5:at + 46 + 5] = struct.pack("<HHQQ", 1, 16, plain, stored)
+    struct.pack_into("<I", data, data.rindex(b"PK\5\6") + 12, 46 + 5 + 20)
+    spans = installers_module.zip_spans(bytes_reader(bytes(data)), 0, len(data))
+    assert (0, 30 + 5 + stored) in spans
+    assert zipfile.ZipFile(io.BytesIO(bytes(data))).read("a.bin") == _HELD
+
+
+def test_a_zip_counted_from_the_program_does_not_take_the_one_before_it(write):
+    front = _STUB + _zip_bytes([("first.exe", _HELD)])
+    data = bytearray(_zip_bytes(_NOTHING))
+    for match in re.finditer(b"PK\1\2", bytes(data)):
+        struct.pack_into("<I", data, match.start() + 42, struct.unpack_from("<I", data, match.start() + 42)[0] + len(front))
+    end = data.rindex(b"PK\5\6") + 16
+    struct.pack_into("<I", data, end, struct.unpack_from("<I", data, end)[0] + len(front))
+    report = analyse(write("a.exe", front + bytes(data)))
+    assert sorted(c.filename for c in report.children) == ["a.txt", "first.exe", "lib.dll"]
+
+
+def test_a_program_in_a_program_keeps_its_own_archive(write):
+    """Found from outside too, and left to it."""
+    report = analyse(write("a.exe", _STUB + _in_section(_build_7z(_INSTALLED))))
+    assert [c.filename for c in report.children] == ["program 1.exe"]
+    assert len(report.children[0].children) == len(_INSTALLED)
+
+
+def test_a_file_mailed_the_way_they_are_is_reached(write):
+    msi = _msi({"Data.cab": build_cab([("setup.exe", _HELD)])})
+    mailed = _zip_bytes([("disk.iso", build_iso([("setup.exe", _STUB + _build_7z([("a.msi", msi)]), False)]))])
+    report = analyse(write("invoice.zip", mailed))
+    assert _sha256_of(_HELD) in {r.data["hashes"]["sha256"] for r in _all_reports(report)}
+
+
+def test_a_package_nobody_had_the_budget_to_open_is_not_a_payload(write):
+    """What ran out says so. The last packages of a large installer were held."""
+    package = _msi({"a.txt": b"quiet text. " * 20000, "b.zip": _zip_bytes([("a.bin", _BLOB)])})
+    report = analyse(write("a.zip", _zip_bytes([("a.msi", package)])), config={**DEFAULT_CONFIG, "archive_max_entries": 1})
+    assert [f["severity"] for f in _hotspot(report.children[0])] == ["low"]
+    assert any("limit" in note for note in report.children[0].thin().values())
+
+
+@pytest.mark.parametrize("system", ["elf", "macho"])
+def test_an_archive_behind_any_program_is_opened(write, system):
+    program = build_elf() if system == "elf" else b"\xcf\xfa\xed\xfe\x07\x00\x00\x01" + bytes(4096)
+    for body in (_build_7z(_INSTALLED), _zip_bytes(_INSTALLED)):
+        found = {r.data["hashes"]["sha256"] for r in _all_reports(analyse(write("a", program + body)))}
+        assert _sha256_of(_HELD) in found
+
+
+def test_what_is_packed_too_deep_to_open_is_held(write):
+    body = _TEXT
+    for _ in range(8):
+        body = _zip_bytes([("a.zip", body)])
+    report = analyse(write("a.zip", body))
+    deepest = list(_all_reports(report))[-1]
+    assert [f["severity"] for f in deepest.findings if f["key"] == "archive_too_deep"] == ["medium"]
+
+
+def test_no_name_from_an_archive_is_in_the_envelope(write):
+    report = analyse(write("a.zip", _zip_bytes([("../../marked-name.exe", _HELD)])))
+    assert any("marked-name" in f["detail"] for f in report.findings)
+    text = json.dumps(list(envelope_module.envelopes_for(report)))
+    assert "archive_path_traversal" in text and "marked-name" not in text
+
+
+def test_short_strings_are_asked_one_question_and_answer_as_before():
+    """The quick check in front of the rules must let through all they want."""
+    for hints in secrets_module._KNOWN_HINTS + (secrets_module._CONTEXT_HINTS,):
+        for hint in hints:
+            assert secrets_module._ANY_KNOWN.search(hint) or secrets_module._ANY_CONTEXT.search(hint.upper())
+    for hints in strings_module._IOC_HINTS.values():
+        assert all(strings_module._ANY_HINT.search(hint) for hint in hints)
+
+
+# Stopped from outside.
+
+def _leftover(root, name="maltriage-abcd1234", inner=("000001",), age=2):
+    folder = root / name
+    for part in inner:
+        (folder / part).mkdir(parents=True)
+        (folder / part / "a.exe").write_bytes(b"MZ")
+    folder.mkdir(exist_ok=True)
+    os.utime(folder, (time.time() - age * 86400,) * 2)
+    return folder
+
+
+def test_what_a_killed_scan_left_is_deleted_by_a_later_one(tmp_path):
+    gone = [_leftover(tmp_path), _leftover(tmp_path, "maltriage-abcd1235", ("maltriage-zzzz0000",)),
+            _leftover(tmp_path, "maltriage-abcd1236", ())]
+    kept = [_leftover(tmp_path, "maltriage-abcd1237", age=0), _leftover(tmp_path, "maltriage-results"),
+            _leftover(tmp_path, "maltriage-abcd1238", ("000001", "notes")), _leftover(tmp_path, "other-abcd1239")]
+    (tmp_path / "maltriage-abcd1240").write_bytes(b"a file")
+    assert staging_module.sweep(str(tmp_path), time.time()) == 3
+    assert not any(path.exists() for path in gone) and all(path.exists() for path in kept)
+    assert staging_module.sweep(str(tmp_path / "nowhere")) == 0
+
+
+@pytest.mark.parametrize("jobs", ["1", "2"])
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows ends a process without asking it")
+def test_a_scan_that_is_asked_to_end_leaves_nothing(tmp_path, jobs):
+    samples, root = tmp_path / "in", tmp_path / "tmp"
+    samples.mkdir()
+    root.mkdir()
+    for number in range(4):
+        (samples / f"{number}.zip").write_bytes(_zip_bytes([(f"{n}.js", b"var a = %d; " % n * 4000) for n in range(300)]))
+    running = subprocess.Popen([sys.executable, "-m", "maltriage.cli", "scan", str(samples), "-q", "-j", jobs],
+                               env={**os.environ, "TMPDIR": str(root), "PYTHONPATH": str(Path(cli.__file__).parents[1])},
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    end = time.time() + 60
+    while time.time() < end and not any(p.is_file() for p in root.rglob("*")):
+        time.sleep(0.05)
+    running.terminate()
+    assert running.wait(30) != 0
+    end = time.time() + 20
+    while time.time() < end and any(p.is_file() for p in root.rglob("*")):
+        time.sleep(0.1)
+    assert not [p for p in root.rglob("*") if p.is_file()]
+
+
+def test_ctrl_c_ends_a_scan_with_a_word_and_not_a_traceback(tmp_path, monkeypatch, capsys):
+    def stopped(*args, **kwargs):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(cli, "analyse_directory", stopped)
+    assert cli.main(["scan", str(tmp_path)]) == 2
+    assert "stopped before it was finished" in capsys.readouterr().err
+
+
+def test_files_given_up_on_are_ended_and_not_waited_for(tmp_path, monkeypatch):
+    """Leaving the loop early is what Ctrl+C does to it."""
+    ended, real = [], parallel_module._Pool._end
+    monkeypatch.setattr(parallel_module._Pool, "_end", lambda pool: (ended.append(1), real(pool)))
+    paths = []
+    for number in range(6):
+        paths.append(tmp_path / f"{number}.zip")
+        paths[-1].write_bytes(_zip_bytes([(f"{n}.js", b"var a = %d; " % n * 3000) for n in range(200)]))
+    before = set(staging_module._open)
+    reports = parallel_module.analysed(paths, jobs=2)
+    next(reports)
+    mine = set(staging_module._open) - before
+    if not mine:
+        pytest.skip("processes cannot share work here, so there is only this one")
+    reports.close()
+    assert ended == [1]
+    assert not any(Path(name).exists() for name in mine)
+    assert staging_module._open == before and not staging_module.before_the_end

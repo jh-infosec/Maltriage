@@ -1446,6 +1446,10 @@ def _overlay_spans(pe, ctx: dict[str, Any], start: int, end: int) -> list[tuple[
         spans.append(("PyInstaller", at, at + length))
     # Programs carried whole, each opened and reported on its own (v0.7.34).
     spans.extend(("program", at, at + length) for at, length in ctx.get("member_spans") or [])
+    # And what is opened wherever in the overlay it is (v0.7.42).
+    spans.extend((next((f.kind for f in ctx.get("overlay_archives") or []
+                        if f.first <= at < f.end), "archive"), at, at + length)
+                 for at, length in ctx.get("appended_spans") or [])
     return spans
 
 

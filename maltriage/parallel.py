@@ -16,12 +16,16 @@ from __future__ import annotations
 import logging
 import multiprocessing
 import os
+import signal
+import threading
 from collections import deque
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+from . import staging
+from .config import DEFAULT_CONFIG, config_str
 from .extractors import default_extractors
 from .models import Report
 from .pipeline import analyse
@@ -49,9 +53,24 @@ def jobs_from(asked: int) -> int:
 
 
 def _begin(config: dict[str, Any] | None, level: int, own: int) -> None:
+    # Ctrl+C reaches every process there is. The first of them decides, and
+    # these used to report the file they had and take the next (v0.7.42).
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    staging.end_cleanly()
+    parent = multiprocessing.parent_process()
+    if parent is not None:
+        threading.Thread(target=_outlive_nobody, args=(parent,), daemon=True).start()
     logging.basicConfig(level=level, format="%(levelname)s %(name)s: %(message)s")
     logging.getLogger(__package__).setLevel(own)
     _state.update(config=config, extractors=default_extractors())
+
+
+def _outlive_nobody(parent: Any) -> None:
+    """Ends this process when the one that started it is gone, however that
+    ended. What is unpacked is deleted first: nobody is left to do it."""
+    parent.join()
+    staging.clear(str((_state.get("config") or {}).get("archive_staging_dir") or ""))
+    os._exit(1)
 
 
 def _one(path: str) -> Report | OSError:
@@ -63,9 +82,20 @@ def _one(path: str) -> Report | OSError:
 
 class _Pool:
     def __init__(self, config: dict[str, Any] | None, jobs: int):
+        # Everything the processes unpack goes in one directory, which is
+        # this process's to delete: one that is ended deletes nothing.
+        config = dict(DEFAULT_CONFIG if config is None else config)
+        self._root = staging.Directory(config_str(config, "archive_staging_dir", "") or None)
+        config["archive_staging_dir"] = self._root.name
         self._settings = (config, logging.getLogger().level,
                           logging.getLogger(__package__).level)
-        self._jobs, self._inner = jobs, self._new(jobs)
+        self._jobs = jobs
+        try:
+            self._inner = self._new(jobs)
+        except BaseException:
+            self._root.cleanup()
+            raise
+        staging.before_the_end.append(self._end)
 
     def _new(self, jobs: int) -> ProcessPoolExecutor:
         return ProcessPoolExecutor(jobs, multiprocessing.get_context("spawn"),
@@ -92,8 +122,20 @@ class _Pool:
             except BrokenProcessPool:
                 return unread(path, _ENDED)
 
-    def close(self) -> None:
+    def _end(self) -> None:
+        running = list((getattr(self._inner, "_processes", None) or {}).values())
+        for process in running:
+            process.kill()
+        for process in running:
+            process.join(2)
+
+    def close(self, now: bool) -> None:
+        """`now` ends the files being worked on, rather than waiting."""
+        staging.before_the_end.remove(self._end)
+        if now:
+            self._end()
         self._inner.shutdown(wait=True, cancel_futures=True)
+        self._root.cleanup()
 
 
 def unread(path: Path, why: str) -> Report:
@@ -132,7 +174,7 @@ def analysed(paths: Iterable[Path], config: dict[str, Any] | None = None,
         return
     upcoming = deque(paths)
     waiting: deque[tuple[Path, Future]] = deque()
-    careful = 0
+    careful, done = 0, False
     try:
         while True:
             while upcoming and len(waiting) < jobs * (1 if careful else _AHEAD):
@@ -140,6 +182,7 @@ def analysed(paths: Iterable[Path], config: dict[str, Any] | None = None,
                 waiting.append((path, pool.submit(path)))
                 careful = max(0, careful - 1)
             if not waiting:
+                done = True
                 return
             path, future = waiting.popleft()
             try:
@@ -155,4 +198,4 @@ def analysed(paths: Iterable[Path], config: dict[str, Any] | None = None,
                 upcoming.extendleft(p for p, _ in reversed(waiting))
                 waiting.clear()
     finally:
-        pool.close()
+        pool.close(now=not done)

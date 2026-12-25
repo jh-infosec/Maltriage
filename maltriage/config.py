@@ -357,10 +357,11 @@ DEFAULT_CONFIG = {
     # limit does not see it.
     "archive_recursion": True,
 
-    # How deep the walk goes. Three is an installer inside a zip inside a zip,
-    # which is further than triage needs to look and far short of what a
-    # nesting bomb requires.
-    "archive_max_depth": 3,
+    # How deep the walk goes. It was three until v0.7.42, and a mailed zip with
+    # a disk image, an MSI in that and its cabinet is four before the program.
+    # Six is still far short of what a nesting bomb requires, and what is spent
+    # on the way is one budget for all of it.
+    "archive_max_depth": 6,
 
     # Members unpacked across the whole tree, and bytes written across it.
     # 256 MiB is the budget a scan may spend on a container; a member larger

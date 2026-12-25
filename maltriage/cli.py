@@ -34,7 +34,8 @@ if sys.version_info < (3, 10):
     sys.exit(2)
 
 from . import __version__
-from . import html_report, known, parallel
+from . import html_report, known, parallel, staging
+from .config import DEFAULT_CONFIG
 from .models import SEVERITY_RANK, Report, at_gate, max_severity
 from .pipeline import analyse, analyse_directory
 from .fixtures import write_samples
@@ -626,8 +627,14 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.DEBUG if getattr(args, "verbose", False) else logging.WARNING,
         format="%(levelname)s %(name)s: %(message)s",
     )
+    staging.end_cleanly()
     try:
+        if args.func in (cmd_scan, cmd_corpus):
+            staging.sweep(str(DEFAULT_CONFIG.get("archive_staging_dir") or "") or None)
         return args.func(args)
+    except KeyboardInterrupt:
+        print(f"{APP_NAME}: stopped before it was finished", file=sys.stderr)
+        return EXIT_UNFINISHED
     except OSError as exc:
         # Unreadable file, permission denied, broken symlink. A triage tool
         # is pointed at hostile input by definition, so this is expected
