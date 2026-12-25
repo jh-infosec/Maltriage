@@ -83,7 +83,8 @@ It never claims a file is malicious. It ranks a queue.
 - Self-extracting programs opened: a ZIP, 7z or cabinet behind a program, WiX
   bundles, and NSIS and Inno Setup installers with the text of their script.
   MSI packages too, with the programs, scripts and command lines one runs while
-  it installs
+  it installs, and what it sets to start later: services, programs at sign-in,
+  and settings that have Windows start something else or Defender look away
 - Files written as text inside scripts, web pages and document parts (base64,
   hexadecimal, lists of numbers), read back and analysed as members, and pages
   that build a download from their own text (HTML smuggling)
