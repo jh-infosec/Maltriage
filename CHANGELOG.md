@@ -1,5 +1,47 @@
 # Changelog
 
+## Version 0.7.41 - Inno Setup, and what an MSI runs
+
+### Inno Setup
+
+Installers made with Inno Setup are opened (`inno.py`). They were recognised
+in v0.7.35, and the report said that nothing in them had been read.
+
+The installer has a row for every file, with its hash, and each file is
+checked against it. In seven real installers, made with versions 5.3.10,
+5.4.2, 5.5.7, 6.0.0 and 7.0.0, all 2,133 files come out with the right hash,
+and with the names `innoextract` gives them wherever it can open the
+installer, but for one capital letter. The text of the installer's script is a member, and so is the
+program that does the installing, which is checked too.
+
+Not read: files under a password, files kept beside the installer, and
+versions before 5.2. Versions 6.1 to 6.6 are read by what was seen of the
+ones on either side of them, and a layout that does not fit is said not to.
+
+An Inno Setup installer accounts for its own files and nothing beside them,
+as a ZIP and a 7z do since v0.7.40. One of a layout that is not read still
+accounts for all of it, and says that it was not opened.
+
+### What an MSI runs from its tables
+
+A package can run a command line, or a script, that is in no file: it is in a
+cell of its database. Both are read now. Each script is a member under its own
+language, and the command lines are one more, `commands.txt`.
+
+### What was held for nothing
+
+- A picture in a web page inside a .NET program. .NET cuts the page into
+  strings of 1,024 letters, and the picture's were taken for a payload.
+- The names the C# compiler gives a program's constant arrays, which are
+  SHA-256 hashes in order, one after another.
+- A program whose first stretch of code is as random as a payload, for the
+  512 bytes of header in the same window.
+
+Found on Microsoft's and Oracle's own libraries, in one of the installers.
+
+Measured with the whole tool before and after on 42,616 ordinary text files,
+4,604 programs, 186 Python installers and 26 MSI packages: no verdict changed.
+
 ## Version 0.7.40 - what an installer installs
 
 ### What was missed

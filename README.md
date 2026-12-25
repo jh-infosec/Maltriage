@@ -79,9 +79,9 @@ It never claims a file is malicious. It ranks a queue.
   is measured from bytes actually written rather than from the sizes the
   archive declares
 - Self-extracting programs opened: a ZIP, 7z or cabinet behind a program, WiX
-  bundles, and NSIS installers with the strings of their script. MSI packages
-  too, with the programs one runs while it installs. Inno Setup's data is
-  recognised and not opened, and the report says so
+  bundles, and NSIS and Inno Setup installers with the text of their script.
+  MSI packages too, with the programs, scripts and command lines one runs while
+  it installs
 - Files written as text inside scripts, web pages and document parts (base64,
   hexadecimal, lists of numbers), read back and analysed as members, and pages
   that build a download from their own text (HTML smuggling)

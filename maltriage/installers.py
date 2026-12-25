@@ -41,7 +41,7 @@ import struct
 import zlib
 from typing import Any, Callable
 
-from . import cab, resources, sevenzip
+from . import cab, inno as inno_setup, resources, sevenzip
 
 Read = Callable[[int, int], bytes]
 Span = tuple[str, int, int]
@@ -268,6 +268,11 @@ def explain(read: Read, start: int, end: int, inno_table: bytes | None = None,
         if span[0] in ("ZIP", "7-Zip"):
             out.extend((span[0], max(lo, start), hi) for lo, hi in member_spans(read, *span)
                        if start < hi <= end and lo < hi)
+        elif span[0] == "Inno Setup":
+            # Of a version nothing here reads, all of it: that is said, and
+            # an installer is no more a payload for being new.
+            out.extend((span[0], max(lo, start), min(hi, end))
+                       for lo, hi in member_spans(read, *span) or [span[1:]])
         else:
             out.append(span)
     return out
@@ -334,6 +339,11 @@ def member_spans(read: Read, kind: str, start: int, end: int) -> list[tuple[int,
     What is random there is a member's, and judged in the member's report."""
     if kind == "ZIP":
         return zip_spans(read, start, end)
+    if kind == "Inno Setup":
+        try:
+            return inno_setup.Installer(read, end).extents()
+        except Exception:       # said when it is opened
+            return []
     if kind == "7-Zip":
         try:
             return sevenzip.Archive(_Window(read, start, end)).extents(start)
