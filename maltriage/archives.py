@@ -48,6 +48,7 @@ import struct
 import tarfile
 import time
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
@@ -121,6 +122,17 @@ def _reader(handle):
     return read
 
 
+def _inflated(handle, bits: int):
+    decoder = zlib.decompressobj(bits)
+    while not decoder.eof:
+        piece = decoder.unconsumed_tail or handle.read(65536)
+        if not piece:
+            raise EOFError("the data stops before its own end")
+        out = decoder.decompress(piece, 262144)
+        if out:
+            yield out
+
+
 @dataclass
 class Budget:
     """What the whole recursion may spend, not what one archive may.
@@ -131,7 +143,7 @@ class Budget:
     it.
     """
 
-    max_depth: int = 3
+    max_depth: int = 6
     max_entries: int = 1000
     max_total_bytes: int = 268435456        # 256 MiB written across the tree
     max_member_bytes: int = 67108864        # 64 MiB for any single member
@@ -577,6 +589,7 @@ class ArchiveExtractor(RandomAccessExtractor):
 
         if depth >= budget.max_depth:
             budget.note(f"depth limit of {budget.max_depth} reached")
+            data["too_deep"] = True
             data["parse_errors"].append(
                 f"depth: {depth} is at the configured limit, so the members "
                 f"of this container were not unpacked")
@@ -1202,25 +1215,35 @@ class ArchiveExtractor(RandomAccessExtractor):
     def _overlay_archives(self, path: Path, ctx: dict[str, Any], staging: Path | None,
                           budget: Budget, data: dict[str, Any],
                           config: dict[str, Any]) -> None:
-        """What a program has behind it when that is an archive, or the data
-        of an installer: a self-extracting file is one or the other. Each file
-        is a member, named under "appended N.7z/" or what the kind is."""
+        """What `carve.py` found in a program: archives, installers' data and
+        compressed programs. Each file is a member, named under "appended
+        N.7z/", or "inside N.7z/" for one that is not behind the program."""
         described = []
         opened = data["_opened"] = []
+        # One in a program carried whole is that program's.
+        programs = [(p["offset"], p["offset"] + p["length"]) for p in ctx.get("embedded_programs") or []
+                    if p["length"] and not p["key_bytes"]]
         with path.open("rb") as handle:
             read = _reader(handle)
-            for number, (kind, start, end) in enumerate(ctx["overlay_archives"], start=1):
+            behind = installers.overlay_start(read)
+            for number, found in enumerate(ctx["overlay_archives"], start=1):
+                kind, start, end = found.kind, found.start, found.end
                 if data["truncated"]:
                     break
-                short = {"7-Zip": "7z", "cabinet": "cab", "Inno Setup": "inno"}.get(kind, kind.lower())
-                if short not in ("7z", "cab", "zip", "nsis", "inno"):
+                if any(low <= found.first < high for low, high in opened) or \
+                        any(low < found.first < high for low, high in programs):
+                    continue
+                short = {"7-Zip": "7z", "cabinet": "cab", "Inno Setup": "inno", "gzip": "gz",
+                         "bzip2": "bz2"}.get(kind, kind.lower())
+                if kind == "RAR":
                     data["parse_errors"].append(
                         f"appended: the {kind} data behind the program is recognised and not "
                         "opened, so nothing here says what is in it")
                     described.append({"kind": kind, "bytes": end - start, "files": 0,
                                       "opened": False})
                     continue
-                before, prefix = data["member_count"], f"appended {number}.{short}/"
+                where = "appended" if found.first >= behind > 0 else "inside"
+                before, prefix = data["member_count"], f"{where} {number}.{short}/"
                 try:
                     if short == "7z":
                         self._sevenzip(_Slice(handle, start, end - start), staging, budget, data,
@@ -1229,23 +1252,47 @@ class ArchiveExtractor(RandomAccessExtractor):
                         self._cabinet(cab.Window(handle, start, end - start), prefix, staging,
                                       budget, data, config)
                     elif short == "zip":
-                        behind = installers.overlay_start(read)
+                        # Files it does not list are looked for from where the
+                        # program ends, or from the end of what was opened.
+                        floor = max([min(found.first, behind or found.first)]
+                                    + [high for _, high in opened if high <= found.first])
                         self._zip(_Slice(handle, start, end - start), staging, budget, data,
-                                  prefix, max(0, behind - start))
+                                  prefix, max(0, floor - start))
                     elif short == "inno":
                         self._inno(read, end, staging, budget, data, prefix)
-                    else:
+                    elif short == "nsis":
                         self._nsis(read, start, end, staging, budget, data, prefix)
+                    else:
+                        self._one(_Slice(handle, start, end - start), short, f"{where} {number}",
+                                  staging, budget, data)
                 except Exception as exc:
                     if machine_fault(exc):
                         raise
                     data["parse_errors"].append(f"appended: {kind}: {reason(exc)}")
                 files = data["member_count"] - before
-                described.append({"kind": kind, "bytes": end - start, "files": files,
+                described.append({"kind": kind, "bytes": end - found.first, "files": files,
                                   "opened": bool(files)})
                 if files:
-                    opened.append((max(start, installers.overlay_start(read)), end))
+                    opened.append((found.first, end))
         data["appended_archives"] = described
+
+    def _one(self, handle, kind: str, name: str, staging: Path | None, budget: Budget,
+             data: dict[str, Any]) -> None:
+        """A package kept whole, or one compressed file with no name."""
+        if kind == "msi":
+            name += ".msi"
+        elif kind in ("zlib", "deflate"):
+            handle = sevenzip.Pieces(_inflated(handle, 15 if kind == "zlib" else -15))
+        elif kind == "gz":
+            handle = zips.Gunzip(handle)
+        else:
+            handle = zips.Unpacked(handle, {"bz2": "bzip2"}.get(kind, kind))
+        if budget.out_of_time() or not budget.take_listing():
+            data["truncated"] = True
+            return
+        data["member_count"] += 1
+        entry = {"name": name, "declared_size": None, "compressed_size": None, "encrypted": False}
+        self._stage(handle, name, entry, staging, budget, data)
 
     def _package(self, path: Path, ctx: dict[str, Any], staging: Path | None,
                  budget: Budget, data: dict[str, Any]) -> None:
@@ -1475,14 +1522,14 @@ class ArchiveExtractor(RandomAccessExtractor):
             return
 
         if safe_member_path(staging, raw_name) is None:
+            # Said, and then analysed like any other (v0.7.42): where it is
+            # written below has nothing to do with its name, and a program with
+            # such a name is the one to look at.
             data["refused"].append(
                 {"name": entry["name"], "reason": "path escapes the container"})
-            entry["staged"] = False
-            data["entries"].append(entry)
-            return
 
-        # Checked above, and then not used. The name decides whether a member
-        # may be written; it no longer decides where. Two entries both called
+        # Checked above, and then not used. The name does not decide where a
+        # member is written. Two entries both called
         # `invoice.pdf` used to share one file, the second overwrote the
         # first, and recursion analysed the second payload twice and the
         # first not at all. On a case-insensitive filesystem `Payload.exe`
@@ -1494,6 +1541,8 @@ class ArchiveExtractor(RandomAccessExtractor):
         # directory of its own.
         slot = staging / f"{data['member_count']:06d}"
         target = slot / staging_name(raw_name)
+        if target.parent != slot or target.name in ("", ".", ".."):
+            raise ValueError("a member's place that is not in its own directory")
 
         with handle:
             try:
@@ -1658,6 +1707,12 @@ class ArchiveExtractor(RandomAccessExtractor):
                     f"entry {refusal['name']!r} is a link rather than a file, "
                     f"so it was named and not followed", "low",
                     evidence=[{"name": "entry_name", "value": refusal["name"]}]))
+
+        if data.get("too_deep"):
+            out.append(mk_finding(
+                self.name, "archive_too_deep",
+                "a container inside so many others that it was not opened; nothing ordinary is "
+                "packed like that, and nothing here says what is in it", "medium"))
 
         encrypted = data.get("encrypted_members") or 0
         if encrypted:
@@ -1932,7 +1987,7 @@ def _appended_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, A
     files = sum(a["files"] for a in found)
     return [mk_finding(
         extractor, "self_extracting",
-        f"the program has {' and '.join(kinds)} data behind it, holding {files} file(s), each "
+        f"the program carries {' and '.join(kinds)} data holding {files} file(s), each "
         "analysed as a member", "low",
         evidence=[{"name": "archives", "value": len(found)},
                   {"name": "files", "value": files}])]

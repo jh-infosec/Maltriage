@@ -41,7 +41,7 @@ import struct
 import zlib
 from typing import Any, Callable
 
-from . import cab, inno as inno_setup, resources, sevenzip
+from . import cab, inno as inno_setup, nsis as nsis_setup, resources, sevenzip
 
 Read = Callable[[int, int], bytes]
 Span = tuple[str, int, int]
@@ -286,46 +286,84 @@ def _joined(read: Read, end: int, inside: list[Span]) -> list[Span]:
 
 def joined_zip(read: Read, end: int) -> Span | None:
     """The ZIP that ends where a program does, wherever in it that starts:
-    after everything, or in a section of its own. Its offsets count from the
-    program's start or from its own, and the start given is what they count
-    from."""
+    after everything, or in a section of its own."""
+    record = _last_record(read, end)
+    found = zip_ending(read, record, end) if record is not None else None
+    return ("ZIP", *found[:2]) if found else None
+
+
+def _last_record(read: Read, end: int) -> int | None:
     search = max(0, end - resources._EOCD_SEARCH)
-    tail = read(search, end - search)
-    at = tail.rfind(resources._EOCD)
-    if at < 0 or at + 22 > len(tail):
+    at = read(search, end - search).rfind(resources._EOCD)
+    return search + at if at >= 0 else None
+
+
+def _directory(read: Read, record: int) -> tuple[int, int, int, int] | None:
+    """(files, size of the directory, where it is counted to be, where it
+    is), by the end record at `record` and the longer one before it that a
+    large ZIP has, and any ZIP can."""
+    data = read(record, 22)
+    if len(data) < 22:
         return None
-    files, size, directory, comment = struct.unpack_from("<HIIH", tail, at + 10)
-    first = search + at - size
-    base = first - directory
-    if not files or base < 0 or read(first, 4) != b"PK\x01\x02":
+    files, size, offset = struct.unpack_from("<HII", data, 10)
+    ends = record
+    if files == 0xFFFF or 0xFFFFFFFF in (size, offset):
+        locator = read(record - 20, 20) if record >= 76 else b""
+        if locator[:4] != b"PK\x06\x07":
+            return None
+        ends = record - 76
+        longer = read(ends, 56)
+        if longer[:4] != b"PK\x06\x06" or len(longer) < 56:
+            return None
+        files, size, offset = struct.unpack_from("<QQQ", longer, 32)
+    return files, size, offset, ends - size
+
+
+def zip_ending(read: Read, record: int, end: int) -> tuple[int, int, int] | None:
+    """(what its offsets count from, its end, its first byte) of the ZIP whose
+    end record is at `record`. The offsets count from the program's start or
+    from its own."""
+    found = _directory(read, record)
+    if found is None:
         return None
-    member = struct.unpack("<I", read(first + 42, 4))[0]
+    files, _, offset, at = found
+    base = at - offset
+    if not files or base < 0 or read(at, 4) != b"PK\x01\x02":
+        return None
+    entry = read(at, 46)
+    member = struct.unpack_from("<I", entry, 42)[0] if len(entry) == 46 else 0
     if read(base + member, 4) != b"PK\x03\x04":
         return None
-    return "ZIP", base, min(end, search + at + 22 + comment)
+    comment = struct.unpack("<H", read(record + 20, 2))[0]
+    last = min(end, record + 22 + comment)
+    return base, last, min((lo for lo, _ in zip_spans(read, base, last, record)), default=base)
 
 
-def zip_spans(read: Read, base: int, end: int) -> list[tuple[int, int]]:
+def zip_spans(read: Read, base: int, end: int, record: int | None = None) -> list[tuple[int, int]]:
     """Where in the file a ZIP's members are, each as long as its directory
     says, and the directory. Not what is between them, nor a member that is
     encrypted or packed in no way that is read: the rest of the program's
     own bytes are judged for what they look like, and so are those."""
-    search = max(0, end - resources._EOCD_SEARCH)
-    tail = read(search, end - search)
-    at = tail.rfind(resources._EOCD)
-    if at < 0 or at + 22 > len(tail):
+    record = _last_record(read, end) if record is None else record
+    found = _directory(read, record) if record is not None else None
+    if found is None or found[1] > _MAX_DIRECTORY:
         return []
-    size, directory = struct.unpack_from("<II", tail, at + 12)
-    if size > _MAX_DIRECTORY:
-        return []
-    entries, cursor = read(base + directory, size), 0
-    out = [(base + directory, search + at + 22)]
+    _, size, _, at = found
+    entries, cursor = read(at, size), 0
+    out = [(at, record + 22)]
     while entries[cursor:cursor + 4] == b"PK\x01\x02" and cursor + 46 <= len(entries):
         flags, method = struct.unpack_from("<HH", entries, cursor + 8)
-        stored, = struct.unpack_from("<I", entries, cursor + 20)
+        stored, plain = struct.unpack_from("<II", entries, cursor + 20)
         name, extra, comment = struct.unpack_from("<3H", entries, cursor + 28)
         member, = struct.unpack_from("<I", entries, cursor + 42)
+        fields = entries[cursor + 46 + name:cursor + 46 + name + extra]
         cursor += 46 + name + extra + comment
+        if fields[:2] == b"\x01\x00":
+            # What did not fit, in this order.
+            more = iter(struct.unpack_from(f"<{(len(fields) - 4) // 8}Q", fields, 4))
+            plain = next(more, 0) if plain == 0xFFFFFFFF else plain
+            stored = next(more, 0) if stored == 0xFFFFFFFF else stored
+            member = next(more, 0) if member == 0xFFFFFFFF else member
         head = read(base + member, 30)
         if flags & 1 or method not in _ZIP_METHODS or head[:4] != b"PK\x03\x04" or len(head) < 30:
             continue
@@ -348,6 +386,12 @@ def member_spans(read: Read, kind: str, start: int, end: int) -> list[tuple[int,
         try:
             return sevenzip.Archive(_Window(read, start, end)).extents(start)
         except Exception:       # said when it is opened
+            return []
+    if kind == "NSIS":
+        # Its header is only a mark and two lengths, so its script has to read.
+        try:
+            nsis_setup.Installer(read, start, end)
+        except Exception:
             return []
     return [(start, end)] if kind in ("NSIS", "cabinet") else []
 

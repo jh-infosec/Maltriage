@@ -215,17 +215,23 @@ def _scrub(text: str, report: Report) -> str:
 
 
 def _finding(finding: dict[str, Any], report: Report) -> dict[str, Any]:
+    summary, evidence = finding["detail"], list(finding.get("evidence") or [])
+    for item in [e for e in evidence if e.get("name") == "entry_name"]:
+        # The name of a file in an archive: a filename all the same, and it
+        # went out until v0.7.42 when it tried to leave the archive.
+        evidence.remove(item)
+        summary = summary.replace(repr(item["value"]), "<file>")
     out: dict[str, Any] = {
         "key": finding["key"],
         "source": finding["extractor"],
         "severity": finding["severity"],
         "validated": _validated(finding, report),
-        "summary": finding["detail"],
+        "summary": summary,
         # Empty means this site has not been taught to supply evidence yet,
         # not that there is none. `findings-envelope.md` says so explicitly,
         # because a consumer treating `[]` as a weaker finding would be
         # reading a fact about this codebase as a fact about the sample.
-        "evidence": list(finding.get("evidence") or []),
+        "evidence": evidence,
     }
     discriminator = finding.get("discriminator")
     if discriminator:

@@ -42,7 +42,6 @@ import logging
 import mmap
 import os
 import struct
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -57,7 +56,8 @@ from .extractors import (
 from .archives import Budget, budget_from
 from .models import Report, machine_fault, reason
 from .filetype import signature_reach
-from . import installers, msi, pyinstaller, resources
+from . import staging as staging_module
+from . import carve, msi, pyinstaller, resources
 from .pe import signature_extent
 from .config import DEFAULT_CONFIG, config_bool, config_int, config_str, validate_config
 
@@ -162,11 +162,11 @@ def analyse(
                 continue
             _file(report, extractor, data, config)
 
-        # Whether what is found below will be opened, and judged there.
-        may_open = (config_bool(config, "archive_recursion", True)
-                    and _depth < budget.max_depth and not budget.out_of_time()
-                    and budget.entries_used < budget.max_entries
-                    and budget.bytes_used < budget.max_total_bytes)
+        # Whether what is found below is to be opened, and judged there. That
+        # it may not be, when what may be opened in all has run out, is said
+        # by whatever ran out of it, and does not make it a payload: the
+        # last packages in a large installer were held for that (v0.7.42).
+        may_open = config_bool(config, "archive_recursion", True) and _depth < budget.max_depth
         # A program that carries a PyInstaller archive is a container too,
         # opened in phase 3 like any other. Asked here, through this handle,
         # because the answer is in the file's last few KiB and the parsers
@@ -197,40 +197,45 @@ def analyse(
             found = resources.locate(resources.handle_reader(fh), size)
             if found:
                 ctx["resource_archives"] = found
-            # And what it has behind it, when that is an archive or an
-            # installer's data (v0.7.40).
+        # And what any program has behind it, or in it, that is an archive,
+        # an installer's data or a compressed program (v0.7.40, v0.7.42).
+        if ctx.get("family") in ("pe", "elf", "macho") and size:
+            read = resources.handle_reader(fh)
             signature = ctx.get("certificate_range")
-            carried = installers.carried(resources.handle_reader(fh),
-                                         signature[0] if signature else size)
-            held = ctx.get("container_span")
-            carried = [(kind, start, end) for kind, start, end in carried
-                       if not (held and held[0] <= start < held[0] + held[1])
-                       # What a section ends with can be a resource's.
-                       and not any(at <= end - 1 < at + length for at, length, _ in found)]
+            opened = [(at, at + length) for at, length, _ in ctx.get("resource_archives") or []]
+            if ctx.get("container_span"):
+                at, length = ctx["container_span"]
+                opened.append((at, at + length))
+            found, whole = carve.find(read, size, signature[0] if signature else size)
+            if not whole:
+                report.errors["carve"] = ("more marks of archives in it than are looked at, so one "
+                                          "that is among them may not have been opened")
+            carried = [one for one in found
+                       if not any(low <= one.first < high for low, high in opened)]
             if carried:
                 ctx["overlay_archives"] = carried
-                read = resources.handle_reader(fh)
                 if may_open:
-                    ctx["appended_spans"] = [(low, high - low) for kind, start, end in carried
-                                             for low, high in installers.member_spans(
-                                                 read, kind, start, end)]
+                    ctx["appended_spans"] = [(low, high - low) for low, high in carve.spans(read, carried)]
 
         # A Windows Installer package: its cabinet, and what it runs (v0.7.40).
-        if ctx.get("family") == "ole" and msi.is_package(header, resources.handle_reader(fh)):
+        if ctx.get("family") == "ole":
             # On Windows, mapping a file puts its position back to the start,
             # behind the back of `fh`, which has the rest of it to read.
             position = os.lseek(fh.fileno(), 0, os.SEEK_CUR)
             try:
                 with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
-                    files, signature, tables = msi.streams(
-                        mapped, config_int(config, "ole_max_directory_entries", 8192))
-                ctx["container"], ctx["package_streams"] = "msi", files
-                ctx["package_tables"] = tables
-                if may_open:
+                    found = msi.package(
+                        header, mapped, config_int(config, "ole_max_directory_entries", 8192))
+                if found:
+                    files, signature, tables = found
+                    ctx["container"], ctx["package_streams"] = "msi", files
+                    ctx["package_tables"] = tables
+                if found and may_open:
                     ctx["appended_spans"] = [span for _, _, places in files
                                              for span in places] + signature
             except (OSError, ValueError, struct.error) as exc:
-                _failed(report, "msi", exc)
+                if msi.is_package(header, resources.handle_reader(fh)):
+                    _failed(report, "msi", exc)
             finally:
                 os.lseek(fh.fileno(), position, os.SEEK_SET)
 
@@ -292,7 +297,7 @@ def analyse(
         # deleted, wherever it lives.
         root = config_str(config, "archive_staging_dir", "") or None
         try:
-            staging = tempfile.TemporaryDirectory(prefix="maltriage-", dir=root)
+            staging = staging_module.Directory(root)
         except OSError as exc:
             # Nowhere to unpack to. What the file itself says is still read,
             # and the rest of a directory still scanned.

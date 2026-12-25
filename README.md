@@ -78,6 +78,8 @@ It never claims a file is malicious. It ranks a queue.
   entry count, bytes written, wall-clock time and the expansion ratio, which
   is measured from bytes actually written rather than from the sizes the
   archive declares
+- Archives and compressed programs found anywhere in a program, not only where
+  an installer puts them
 - Self-extracting programs opened: a ZIP, 7z or cabinet behind a program, WiX
   bundles, and NSIS and Inno Setup installers with the text of their script.
   MSI packages too, with the programs, scripts and command lines one runs while
@@ -445,6 +447,10 @@ and seconds are one budget shared by the whole tree, because a thousand small
 archives are the same attack as one enormous member.
 
 `archive_recursion: false` turns it off.
+
+A scan that is stopped, with Ctrl+C or by whatever started it, deletes what it
+had unpacked and exits with 2 or the system's own code. One that is killed has
+no time to; the next scan deletes what it left once that is a day old.
 
 **On Windows, expect the archive tests to be slow.** Members are unpacked
 into the system temporary directory, and an endpoint scanner inspects every

@@ -1,5 +1,54 @@
 # Changelog
 
+## Version 0.7.42 - what the sandbox tests found
+
+The installer reading of v0.7.40 and v0.7.41 was attacked in a sandbox: every
+system call of a scan was watched, scans were interrupted and starved, and a
+harmless program that this tool holds was hidden in installers in every way
+that leaves the installer working.
+
+### What got through
+
+Ten of 37 tricks did, because an archive was looked for in one place, once.
+
+- **A program is searched whole for archives** (`carve.py`): a second archive
+  behind the first, an installer's data after 512 bytes of nothing, a ZIP with
+  64-bit sizes, a 7z in a section, an MSI in a resource. ELF and Mach-O too.
+- **A program that is only compressed** is opened: gzip, zlib, xz and bzip2, and
+  Deflate in a .NET program's resources, which is how Costura keeps libraries.
+- A mark counts only when what follows it holds. When there are more marks than
+  are looked at, the report says so.
+- **Six containers deep, not three.** A mailed ZIP with a disk image, an MSI in it
+  and its cabinet is four before the program. What is packed deeper than six is
+  held, as `archive_too_deep`: nothing ordinary here is.
+- A file whose name tries to leave its archive is analysed too. It was refused,
+  and said to be, and nothing looked at what it was.
+- An MSI is known by its tables as well as by its class.
+
+All 37 tricks are held now, with the hidden file itself reached, and so is
+every pair of 21 kinds of container (441) and 150 chains of three and four.
+
+### What a stopped scan left behind
+
+- Ctrl+C did not end a scan with `--jobs`, and a scan that was ended left its
+  processes running and what it had unpacked on the disk. All of them end now,
+  and it is deleted. Ctrl+C says so in a line and not in a traceback.
+- What a killed scan leaves is deleted by the next one, a day later.
+
+### What was in the envelope
+
+The name of a file that tried to leave its archive. The envelope carries no
+filenames, and now not that one either.
+
+### Also
+
+Visual C++ installers were nearly held again, for packages left unopened when
+the budget ran out. Checking strings is about 30% faster, with the same results.
+
+Measured with the whole tool before and after on 4,604 programs, 186 Python
+installers, 26 MSI packages and 42,616 text files: no verdict changed. In the
+programs, 3,154 files are reached that were 855.
+
 ## Version 0.7.41 - Inno Setup, and what an MSI runs
 
 ### Inno Setup

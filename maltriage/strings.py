@@ -68,6 +68,9 @@ _IOC_HINTS = {
     "unix_paths": ("/",),
 }
 
+#: Something in each of them.
+_ANY_HINT = re.compile(r"[@./\\]|HKEY_")
+
 #: Characters no indicator can contain: every pattern above excludes them
 #: from its value. A long run is cut into tokens at these before it is read,
 #: so a token is never split across two reads. Only printable ASCII reaches
@@ -269,6 +272,8 @@ class StringsExtractor(StreamExtractor):
                 continue
             self._secrets[kind].append(candidate)
 
+        if not _ANY_HINT.search(text):
+            return
         for name, pattern in IOC_PATTERNS.items():
             if not any(hint in text for hint in _IOC_HINTS[name]):
                 continue
