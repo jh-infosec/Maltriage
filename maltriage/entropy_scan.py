@@ -155,8 +155,8 @@ class EntropyExtractor(StreamExtractor):
                 self._hot_outside += 1
             if self._standard is None and not self._carries:
                 pass        # nothing in it is opened, so where does not matter
-            elif self._standard is None or not all(
-                    _inside(piece, self._standard) for piece in pieces):
+            elif self._standard is None or not _mostly_inside(
+                    window, pieces, self._standard, self._threshold):
                 self._hot_unusual += 1
                 if len(self._unusual) <= _MAX_UNUSUAL:
                     self._unusual.append(pieces)
@@ -383,11 +383,6 @@ def _mostly_inside(window: bytes, pieces: list[tuple[int, int]],
         return True
     counts = byte_counts(bytes(loose))
     return _ratio(entropy_from_counts(counts, len(loose)), len(loose)) < threshold
-
-
-def _inside(piece: tuple[int, int], spans: list[tuple[int, int]]) -> bool:
-    low, high = piece
-    return any(start <= low and high <= end for start, end in spans)
 
 
 def _merged(regions: list[tuple[int, int]]) -> list[tuple[int, int]]:

@@ -55,7 +55,7 @@ from typing import Any
 from .base import RandomAccessExtractor
 from .config import config_bool, config_int, config_list
 from .models import machine_fault, mk_finding, reason
-from . import cab, chm, disk, installers, nsis, onenote, pyinstaller, rtf, sevenzip, xlm, zips
+from . import cab, chm, disk, inno, installers, msi, nsis, onenote, pyinstaller, rtf, sevenzip, xlm, zips
 from .embedded import Decoded
 
 #: Families this extractor will open. RAR is recognised by the signature
@@ -1212,8 +1212,8 @@ class ArchiveExtractor(RandomAccessExtractor):
             for number, (kind, start, end) in enumerate(ctx["overlay_archives"], start=1):
                 if data["truncated"]:
                     break
-                short = {"7-Zip": "7z", "cabinet": "cab"}.get(kind, kind.lower())
-                if short not in ("7z", "cab", "zip", "nsis"):
+                short = {"7-Zip": "7z", "cabinet": "cab", "Inno Setup": "inno"}.get(kind, kind.lower())
+                if short not in ("7z", "cab", "zip", "nsis", "inno"):
                     data["parse_errors"].append(
                         f"appended: the {kind} data behind the program is recognised and not "
                         "opened, so nothing here says what is in it")
@@ -1232,6 +1232,8 @@ class ArchiveExtractor(RandomAccessExtractor):
                         behind = installers.overlay_start(read)
                         self._zip(_Slice(handle, start, end - start), staging, budget, data,
                                   prefix, max(0, behind - start))
+                    elif short == "inno":
+                        self._inno(read, end, staging, budget, data, prefix)
                     else:
                         self._nsis(read, start, end, staging, budget, data, prefix)
                 except Exception as exc:
@@ -1255,6 +1257,23 @@ class ArchiveExtractor(RandomAccessExtractor):
             # Its names say nothing of what it runs, so by not being the
             # picture that most of the others are.
             read = _reader(handle)
+            try:
+                found = msi.actions({name: disk.ExtentReader(handle, places, size).read(msi._MOST_TABLE)
+                                     for name, _, places in ctx.get("package_tables") or []})
+            except (ValueError, struct.error) as exc:
+                found = []
+                data["parse_errors"].append(f"msi: what it runs does not read ({reason(exc)})")
+            for name, text in found:
+                if not budget.take_listing():
+                    data["truncated"] = True
+                    return
+                body = text.encode("utf-8", "replace")
+                data["member_count"] += 1
+                entry = {"name": name, "declared_size": len(body), "compressed_size": None,
+                         "encrypted": False}
+                self._stage(io.BytesIO(body), name, entry, staging, budget, data)
+                if data["truncated"]:
+                    return
             runs = {name for name, _, places in ctx["package_streams"]
                     if places and not read(places[0][0], 8).startswith(_PICTURES)}
             for name, length, places in _Queue(ctx["package_streams"], budget, data,
@@ -1271,6 +1290,65 @@ class ArchiveExtractor(RandomAccessExtractor):
                             budget, data)
                 if data["truncated"]:
                     return
+
+    def _inno(self, read, end: int, staging: Path | None, budget: Budget,
+              data: dict[str, Any], prefix: str) -> None:
+        """The files an Inno Setup installer writes, with the text of its
+        script and the program that does the installing as two more."""
+        try:
+            installer = inno.Installer(read, end)
+        except inno.Encrypted as exc:
+            data["encrypted_members"] += 1
+            data["parse_errors"].append(f"appended: {exc}, so not even names are known")
+            return
+        installer.name_files()
+        engine = installer.engine()
+        for name, body in (("installer script.txt", installer.text.encode("utf-8", "replace")),
+                           ("setup engine.exe", engine or b"")):
+            if not body:
+                continue
+            if budget.out_of_time() or not budget.take_listing():
+                data["truncated"] = True
+                return
+            data["member_count"] += 1
+            entry = {"name": _display(prefix + name), "declared_size": len(body),
+                     "compressed_size": None, "encrypted": False}
+            self._stage(io.BytesIO(body), prefix + name, entry, staging, budget, data)
+            if data["truncated"]:
+                return
+        chosen, left = _within(installer.files, budget, lambda f: f.encrypted or f.elsewhere)
+        data.setdefault("_queues", []).append(_Left(left))
+        away = 0
+        for file in installer.files:
+            if id(file) in chosen:
+                continue
+            if not budget.take_listing():
+                data["truncated"] = True
+                return
+            data["member_count"] += 1
+            data["encrypted_members"] += file.encrypted
+            away += file.elsewhere
+            data["entries"].append({"name": _display(prefix + file.name), "declared_size": file.size,
+                                    "compressed_size": None, "encrypted": file.encrypted,
+                                    "staged": False})
+            data["truncated"] = data["truncated"] or not (file.encrypted or file.elsewhere)
+        if away:
+            data["parse_errors"].append(
+                f"appended: {away} of the installer's files are in another file beside it")
+        if data["truncated"]:
+            budget.note("more in the installer than may be opened, so what runs came first")
+        short, data["truncated"] = data["truncated"], False
+        for file, content in installer.contents(lambda f: id(f) in chosen, budget.out_of_time):
+            if budget.out_of_time() or not budget.take_listing():
+                data["truncated"] = True
+                return
+            data["member_count"] += 1
+            entry = {"name": _display(prefix + file.name), "declared_size": file.size,
+                     "compressed_size": None, "encrypted": False}
+            self._stage(content, prefix + file.name, entry, staging, budget, data)
+            if data["truncated"]:
+                return
+        data["truncated"] = short
 
     def _nsis(self, read, start: int, end: int, staging: Path | None, budget: Budget,
               data: dict[str, Any], prefix: str) -> None:

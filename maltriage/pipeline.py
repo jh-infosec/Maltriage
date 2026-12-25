@@ -222,9 +222,10 @@ def analyse(
             position = os.lseek(fh.fileno(), 0, os.SEEK_CUR)
             try:
                 with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
-                    files, signature = msi.streams(
+                    files, signature, tables = msi.streams(
                         mapped, config_int(config, "ole_max_directory_entries", 8192))
                 ctx["container"], ctx["package_streams"] = "msi", files
+                ctx["package_tables"] = tables
                 if may_open:
                     ctx["appended_spans"] = [span for _, _, places in files
                                              for span in places] + signature

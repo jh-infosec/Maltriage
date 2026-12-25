@@ -68,6 +68,8 @@ _BETWEEN = b" \t\r\n\x00,;:.-_/|'\"(){}[]"
 _NUMBER = _HEX + _BETWEEN + b"xXhH&\\"
 _STANDARD = bytes.maketrans(b"-_", b"+/")
 _NOT_HEX = bytes(set(range(256)) - set(_HEX))
+#: Everything but the digits of a number as a space.
+_SPACED = bytes(b if b in _HEX else 32 for b in range(256))
 _NIBBLES = bytes(range(16))
 _PRINTED = bytes(range(33, 127)) + b"\r\n"
 #: Strings further apart than this are not pieces of one text.
@@ -357,9 +359,36 @@ def last_piece(text: bytes, group: list[tuple[int, int]]) -> list[tuple[int, int
 def _joined(text: bytes, group: list[tuple[int, int]]):
     if sum(high - low for low, high in group) < 5400:
         return
-    form, found = read_pieces([text[low:high] for low, high in group],
-                              any(text[high:high + 1] == b"=" for _, high in group[:-1]))
+    pieces = [text[low:high] for low, high in group]
+    if _in_order(pieces):
+        return
+    form, found = read_pieces(pieces, any(text[high:high + 1] == b"=" for _, high in group[:-1]))
     yield form + " in pieces" if len(group) > 1 else form, group[0][0], group[-1][1], found
+
+
+def _in_order(pieces: list[bytes]) -> bool:
+    """Hashes, one after another from the lowest to the highest: what the C#
+    compiler names a program's constant arrays after, in the order it sorts
+    them, and more than one such list where programs were merged. Every second
+    piece of anything encrypted is lower than the one before it (v0.7.41)."""
+    size = len(pieces[0]) if pieces else 0
+    return (len(pieces) > 12 and size in (32, 40, 64, 96, 128)
+            and not b"".join(pieces).translate(None, _HEX)
+            and all(len(piece) == size for piece in pieces)
+            and sum(a >= b for a, b in zip(pieces, pieces[1:])) <= len(pieces) // 32)
+
+
+def _between_edges(pieces: list[bytes]) -> list[bytes]:
+    """Without the few short words on either side: `A_0` and `aa` read as
+    numbers beside a list that they are not in."""
+    size = len(pieces[len(pieces) // 2]) if pieces else 0
+    low, high = 0, len(pieces)
+    while low < high and len(pieces[low]) != size:
+        low += 1
+    while high > low and len(pieces[high - 1]) != size:
+        high -= 1
+    edges = sum(map(len, pieces[:low] + pieces[high:]))
+    return pieces[low:high] if edges <= 512 else pieces
 
 
 def read_pieces(pieces: list[bytes], apart: bool) -> tuple[str, bytes]:
@@ -377,7 +406,8 @@ def _lists(text: bytes):
     for match in _NUMBERS.finditer(text):
         at = match.start()
         for part in _GAP.split(match.group()):
-            if len(part) >= 4096:
+            if len(part) >= 4096 and not _in_order(
+                    _between_edges(part.translate(_SPACED).split())):
                 low = text.find(part, at)
                 yield _LIST, low, low + len(part), _numbers(part)
                 at = low + len(part)
@@ -558,6 +588,8 @@ class EncodedDataExtractor(StreamExtractor):
                 if form != _BASE85 and not program and (
                         len(read) < self._least * _TIMES.get(form, 1)
                         or not _hot(read) or _plain_archive(read)
+                        # A picture in a page, cut where .NET cuts a page.
+                        or (form.startswith("base64") and _picture(read, self._threshold))
                         or (form in _TIMES and not _hot(_steps(read)))):
                     continue
                 if places is not None:

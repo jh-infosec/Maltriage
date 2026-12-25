@@ -17083,11 +17083,13 @@ def test_an_archive_accounts_for_its_files_and_nothing_beside_them(write, place)
 
 
 def test_what_is_behind_a_program_and_not_opened_is_said(write):
-    for program, kind in ((_STUB + _rar5_data(_BLOB), "RAR"), (_inno_setup(_BLOB), "Inno Setup")):
-        report = analyse(write("a.exe", program))
-        assert f"{kind} data behind the program is recognised and not opened" in " ".join(
-            report.thin().values())
-        assert not any(f["key"] == "self_extracting" for f in report.findings)
+    report = analyse(write("a.exe", _STUB + _rar5_data(_BLOB)))
+    assert "RAR data behind the program is recognised and not opened" in " ".join(report.thin().values())
+    assert not any(f["key"] == "self_extracting" for f in report.findings)
+    # A table that holds around a description that does not.
+    report = analyse(write("a.exe", _inno_setup(_BLOB)))
+    assert any("Inno Setup" in note for note in report.thin().values())
+    assert not any(f["key"] == "self_extracting" for f in report.findings)
     # An installer's outline around what is none.
     report = analyse(write("b.exe", _STUB + _nsis_data(_BLOB)))
     assert any("NSIS" in note for note in report.thin().values())
@@ -17355,3 +17357,377 @@ def test_one_file_that_cannot_be_read_does_not_end_the_scan(tmp_path, monkeypatc
     reports = pipeline_module.analyse_directory(folder)
     assert len(reports) == 6 and [r.filename for r in reports if r.is_unfinished] == ["c.txt"]
     assert "c.txt" not in reports[2].errors["scan"]
+
+
+# v0.7.41: Inno Setup.
+
+from maltriage import inno as inno_module
+
+
+def _inno_calls(data, flips=True):
+    """The way there: `inno._calls_put_back` is the way back."""
+    out = bytearray(data)
+    at = 0
+    while at < len(data) - 4:
+        if data[at] not in (0xE8, 0xE9):
+            at += 1
+            continue
+        if data[at + 4] in (0, 0xFF):
+            near = int.from_bytes(data[at + 1:at + 4], "little")
+            out[at + 1:at + 4] = (near + at + 5 & 0xFFFFFF).to_bytes(3, "little")
+            if flips and near & 0x800000:
+                out[at + 4] ^= 0xFF
+        at += 5
+    return bytes(out)
+
+
+def _inno_block(data, wide=False, packed=True):
+    if packed:
+        data = _nsis_lzma(data)
+    pieces = b"".join(struct.pack("<I", zlib.crc32(data[at:at + 4096])) + data[at:at + 4096]
+                      for at in range(0, len(data), 4096))
+    head = struct.pack("<QB" if wide else "<IB", len(pieces), packed)
+    return struct.pack("<I", zlib.crc32(head)) + head + pieces
+
+
+_INNO_PACKED = {
+    "lzma": _nsis_lzma, "zlib": zlib.compress, "bzip2": bz2.compress,
+    "lzma2": lambda data: b"\x10" + lzma.compress(data, lzma.FORMAT_RAW, filters=[
+        {"id": lzma.FILTER_LZMA2, "dict_size": 1 << 20}]),
+    "stored": None}
+
+
+def _inno(files, version="5.5.7", unicode=True, packed="lzma", solid=True, calls=(), encrypted=(),
+          away=(), dest="{app}\\", text="powershell -w hidden", engine=None, spoil=None, uninstaller=True,
+          same=(), sealed=False, engine_calls=True):
+    """An Inno Setup installer of `version` around `files`."""
+    number = tuple(int(n) for n in version.split("."))
+    wide = number >= (7,)
+    offset, digest, flag_bytes = ((8, "sha256", 1) if number >= (6, 5) else (4, "sha256", 1) if number >= (6, 4)
+                                  else (4, "sha1", 2) if number >= (5, 3, 9) else (4, "md5", 2))
+    bits = (4, 8, 16) if flag_bytes == 1 else (16, 64, 128)
+    letter = (lambda t: t.encode("utf-16-le")) if unicode else (lambda t: t.encode("cp1252"))
+    string = lambda t: struct.pack("<I", len(letter(t))) + letter(t)
+    strings, between, after = (16, 53, 24) if number >= (6, 5) else (10, 20, 19)
+    blob = lambda body: b"zlb\x1a" + (_INNO_PACKED[packed](body) if _INNO_PACKED[packed] else body)
+    ready = [(_inno_calls(d, number >= (5, 3, 9)) if n in calls else d) for n, (_, d) in enumerate(files)]
+    data, rows, entries = b"", b"", string("Installer") + string(text) + string("https://a.example/inno")
+    chunk = blob(b"".join(ready)) if solid else b""
+    inside = 0
+    for n, (name, plain) in enumerate(files):
+        if not solid:
+            chunk, inside = blob(ready[n]), 0
+        flags = bits[0] * (n in calls) | bits[1] * (n in encrypted) | bits[2] * (packed != "stored")
+        at = 0 if solid else len(data)
+        body = hashlib.new(digest, plain).digest()
+        if n in same:
+            plain, inside = files[0][1], 0      # the first file's bytes under another name
+            body = hashlib.new(digest, plain).digest()
+        rows += (struct.pack("<ii", *((1, 1) if n in away else (0, 0))) + at.to_bytes(offset, "little")
+                 + struct.pack("<qqq", inside, len(plain), len(chunk) - 4) + body + bytes(16)
+                 + flags.to_bytes(flag_bytes, "little"))
+        entries += (string("") + string(dest + name) + string("") * (strings - 2) + bytes(between)
+                    + struct.pack("<I", n) + bytes(after))
+        inside += len(ready[n])
+        data = chunk if solid else data + chunk
+    if uninstaller:
+        entries += string("") * strings + bytes(between) + b"\xff" * 4 + bytes(after)
+    entries += string("{group}\\not a file")
+    described = f"Inno Setup Setup Data ({version}){' (u)' if unicode and number < (7,) else ''}".encode().ljust(64, b"\0")
+    described += (struct.pack("<I", 0) + bytes(49) if number >= (6, 5) else b"")
+    if sealed:
+        described = described[:-1] + b"\2"
+        entries, rows = (random.Random(n).randbytes(9000) for n in (85, 86))
+    described += _inno_block(entries, wide, not sealed) + _inno_block(rows, wide, not sealed)
+    engine = _STUB if engine is None else engine
+    program = _inno_block(_inno_calls(engine) if engine_calls else engine, wide)
+    overlay = data + described + program
+    if spoil:
+        overlay = spoil(bytearray(overlay), len(data))
+
+    def build(start):
+        places = (start + len(overlay), start + len(data) + len(described), len(engine), zlib.crc32(engine),
+                  start + len(data), start)
+        head = b"rDlPtS\xcd\xe6\xd7\x7b\x0b\x2a" + struct.pack("<I", 2 if wide else 1)
+        body = struct.pack("<qqIIqqI", *places, 0) if wide else struct.pack("<IIIIII", *places)
+        table = head + body + struct.pack("<I", zlib.crc32(head + body))
+        return build_pe(imports=DEMO_IMPORTS, overlay=bytes(overlay),
+                        resources=[(10, b"another", 7), (10, table, 11111)])
+    return build(len(build(0)) - len(overlay))
+
+
+def _read_inno(program):
+    installer = inno_module.Installer(bytes_reader(program), len(program))
+    installer.name_files()
+    out = []
+    for file, content in installer.contents(lambda f: True):
+        body = io.BufferedReader(content).read()
+        out.append((file.name, body, content.sound))
+    return installer, out
+
+
+_CALLING = b"".join(bytes([op]) + struct.pack("<i", to) + b"\x90" * (n % 7) for n, (op, to) in enumerate(
+    (random.Random(n).choice((0xE8, 0xE9)), random.Random(n).randrange(-0xFFFFFF, 0xFFFFFF)) for n in range(20000)))
+
+
+@pytest.mark.parametrize("version", ["5.2.3", "5.3.9", "5.5.7", "6.0.0", "6.4.0", "6.5.1", "7.0.0"])
+@pytest.mark.parametrize("solid", [True, False])
+def test_the_files_of_an_inno_setup_installer_are_read_by_name(version, solid):
+    files = _INSTALLED + [("calls.dll", _CALLING)]
+    installer, found = _read_inno(_inno(files, version, solid=solid, calls=(1, 3)))
+    assert [(name, body) for name, body, _ in found] == files
+    assert all(sound for *_, sound in found)
+    assert installer.engine() == _STUB
+    assert "powershell -w hidden" in installer.text and "https://a.example/inno" in installer.text
+    if version < "6":
+        assert [f[:2] for f in _read_inno(_inno(files, version, unicode=False))[1]] == files
+
+
+@pytest.mark.parametrize("packed", list(_INNO_PACKED))
+def test_each_compression_of_inno_setup_is_known_by_how_it_starts(packed):
+    for solid in (True, False):
+        found = _read_inno(_inno(_INSTALLED, packed=packed, solid=solid))[1]
+        assert [(n, b, s) for n, b, s in found] == [(n, b, True) for n, b in _INSTALLED]
+
+
+def test_a_name_is_believed_only_beside_another_entry():
+    one = [("only.exe", _HELD)]
+    assert _read_inno(_inno(one))[1][0][0] == "only.exe"            # the uninstaller's follows
+    assert _read_inno(_inno(one, uninstaller=False))[1][0][0] == "file 1"
+    # Not every path starts with a folder of the installer's own.
+    odd = _inno(_INSTALLED[:1], uninstaller=False)
+    assert _read_inno(odd)[1][0][0] == "file 1"
+
+
+def test_files_of_an_installer_that_are_not_read_are_said_to_be(write):
+    report = analyse(write("a.exe", _inno(_INSTALLED, solid=False, encrypted=(1,))))
+    assert report.data["archive"]["encrypted_members"] == 1
+    names = {c.path.split("inno/")[-1] for c in report.children}
+    assert names == {"installer script.txt", "setup engine.exe", "readme.txt", "last.dat"}
+    apart = analyse(write("b.exe", _inno(_INSTALLED, solid=False, away=(0, 2))))
+    assert "2 of the installer's files are in another file" in " ".join(apart.thin().values())
+    assert len(apart.children) == 3
+
+
+def test_a_file_that_is_not_what_its_hash_says_is_read_and_counted(write):
+    def spoil(overlay, data):
+        overlay[100] ^= 1       # in the first file, which is stored
+        return overlay
+    program = _inno(_INSTALLED, packed="stored", spoil=spoil)
+    assert [sound for *_, sound in _read_inno(program)[1]] == [False, True, True]
+    assert analyse(write("a.exe", program)).data["archive"]["unsound_members"] == 1
+
+
+@needs_pefile
+def test_random_bytes_beside_an_installers_files_are_not_its_own(write):
+    """The table's length used to account for all that was in it."""
+    ordinary = _inno([("a.txt", _TEXT), ("b.zip", _zip_bytes([("n.bin", _BLOB)]))])
+    assert "unexplained_overlay" not in _pe_keys(analyse(write("a.exe", ordinary)))
+    for spoil in (lambda overlay, data: overlay + _BLOB,):
+        report = analyse(write("b.exe", _inno([("a.txt", _TEXT)], spoil=spoil)))
+        assert _pe_keys(report)["unexplained_overlay"]["severity"] == "medium"
+    hidden = analyse(write("c.exe", _inno([("a.bin", _BLOB), ("b.txt", _TEXT)], solid=False, encrypted=(0,))))
+    assert _pe_keys(hidden)["unexplained_overlay"]["severity"] == "medium"
+
+
+@needs_pefile
+def test_an_inno_setup_installer_is_opened_under_the_budget(write):
+    junk = [(f"{n}.txt", b"x" * 3000) for n in range(40)]
+    program = _inno(junk + [("setup.exe", _HELD)])
+    for limit in ({"archive_max_entries": 16}, {"archive_max_total_bytes": 60_000}):
+        report = analyse(write("a.exe", program), config={**DEFAULT_CONFIG, **limit})
+        assert _sha256_of(_HELD) in {c.data["hashes"]["sha256"] for c in report.children}
+        assert report.data["archive"]["truncated"] is True
+        assert report.data["archive"]["unopened_files"] == 0
+    few = analyse(write("b.exe", _inno([(f"{n}.exe", b"MZ%d" % n) for n in range(9)])),
+                  config={**DEFAULT_CONFIG, "archive_max_entries": 6})
+    assert few.data["archive"]["unopened_files"] == 5       # the script and the engine took two
+
+
+def test_an_inno_setup_installer_survives_anything(write):
+    rng = random.Random(80)
+    for version in ("5.2.3", "6.0.0", "7.0.0"):
+        program = _inno(_INSTALLED[:2], version, solid=False)
+        start = installers_module.overlay_start(bytes_reader(program))
+        for _ in range(40):
+            spoiled = bytearray(program)
+            for _ in range(rng.randrange(1, 5)):
+                spoiled[rng.randrange(start, len(spoiled))] = rng.randrange(256)
+            report = analyse(write("a.exe", bytes(spoiled)))
+            assert not report.is_unfinished and "archive" not in report.errors
+    # Lengths and a dictionary nobody could mean.
+    row = struct.pack("<iiIqqq", 0, 0, 0, 0, 1 << 60, 4) + bytes(38)
+    big = bytearray(_inno_block(row))
+    installer = inno_module.Installer.__new__(inno_module.Installer)
+    installer._data, installer.end = 10, 1000
+    assert installer._rows(row)[0].size == 1 << 60          # read only as far as there is data
+    with pytest.raises(inno_module.Unreadable):
+        installer._rows(row + b"x")
+    with pytest.raises(inno_module.Unreadable):
+        list(inno_module._unpacked(iter([b"\x5d\x00\x00\x00\x7f\x00" + bytes(big[:90])])))
+
+
+def test_two_names_for_the_same_bytes_are_two_files():
+    files = [("a.bin", _HELD), ("b.txt", _TEXT), ("c.bin", b"")]
+    found = _read_inno(_inno(files, same=(2,)))[1]
+    assert sorted(found) == [("a.bin", _HELD, True), ("b.txt", _TEXT, True), ("c.bin", _HELD, True)]
+
+
+def test_a_description_that_is_damaged_or_encrypted_is_said_to_be(write):
+    def spoil(at):
+        def change(overlay, data):
+            overlay[data + at] ^= 1
+            return overlay
+        return change
+    for at in (64 + 9 + 4 + 50, 64 + 9 + 1):       # in the first piece, and its checksum
+        program = _inno(_INSTALLED, spoil=spoil(at))
+        with pytest.raises(inno_module.Unreadable, match="checksum"):
+            inno_module.Installer(bytes_reader(program), len(program))
+    sealed = analyse(write("a.exe", _inno(_INSTALLED, "6.5.1", sealed=True)))
+    assert any(f["key"] == "archive_encrypted" for f in sealed.findings)
+    # A block that says it is longer than the file, or packed in a third way.
+    for head in (struct.pack("<IB", 1000, 1), struct.pack("<IB", 5, 2)):
+        block = struct.pack("<I", zlib.crc32(head)) + head + bytes(60)
+        assert inno_module._stored(bytes_reader(block), 0, len(block), False) is None
+    for start in (b"\x78\x00" + bytes(20), b"\xff" * 20):
+        with pytest.raises((inno_module.Unreadable, lzma.LZMAError)):
+            list(inno_module._unpacked(iter([start])))
+
+
+def test_a_row_that_points_past_the_program_is_in_no_layout():
+    installer = inno_module.Installer.__new__(inno_module.Installer)
+    installer._data, installer.end = 10, 1000
+    row = lambda packed: struct.pack("<iiIqqq", 0, 0, 0, 0, 5, packed) + bytes(38)
+    assert len(installer._rows(row(900))) == 1
+    with pytest.raises(inno_module.Unreadable):
+        installer._rows(row(1000))
+
+
+def test_the_engine_is_put_back_only_as_far_as_its_checksum_says():
+    engine = b"MZ" + _CALLING
+    for rewritten in (True, False):
+        program = _inno(_INSTALLED[:1], engine=engine, engine_calls=rewritten)
+        assert _read_inno(program)[0].engine() == engine
+
+
+def test_what_cannot_be_read_is_not_asked_for():
+    program = _inno(_INSTALLED, solid=False, encrypted=(0,), away=(1,))
+    assert [name for name, *_ in _read_inno(program)[1]] == ["last.dat"]
+
+
+def test_an_installer_that_takes_too_long_is_left(monkeypatch):
+    program = _inno([(f"{n}.txt", b"text" * 100_000) for n in range(4)])
+    installer = inno_module.Installer(bytes_reader(program), len(program))
+    assert len(list(installer.contents(lambda f: True, lambda: True))) == 1
+
+
+# Ordinary things that were held.
+
+def _cut_page(pictures, wide=True):
+    """A web page as .NET keeps it: strings of 1,024 letters, each after its length."""
+    out = b""
+    for picture in pictures:
+        page = '<div class="stackerror">\r\n <img src="data:image/png;base64,' + base64.b64encode(
+            picture).decode() + '" alt="a picture of nothing at all" />\r\n'
+        for at in range(0, len(page), 1024):
+            piece = page[at:at + 1024].encode("utf-16-le")
+            out += struct.pack(">H", 0x8000 | len(piece) + 1) + piece + b"\x00"
+    return out
+
+
+def test_a_picture_cut_into_strings_is_a_picture():
+    noise = [random.Random(n).randbytes(12_000) for n in (81, 82)]
+    pages = _cut_page([build_png(zlib.compress(n)) for n in noise])
+    assert _runs(bytes(500) + pages + bytes(500))[0]["payloads"] == 0
+    # The same cut around what is no picture.
+    assert _runs(bytes(500) + _cut_page(noise) + bytes(500))[0]["payloads"] >= 1
+
+
+def test_a_list_of_hashes_in_order_is_no_payload():
+    """What the C# compiler calls a program's constant arrays."""
+    names = [hashlib.sha256(b"%d" % n).hexdigest().upper().encode() for n in range(300)]
+    join = lambda names: bytes(500) + b"\x00".join(names) + bytes(500)
+    assert _runs(join(names))[0]["payloads"] == 1
+    assert _runs(join(sorted(names)))[0]["payloads"] == 0
+    assert _runs(join(sorted(names[:120]) + sorted(names[120:])))[0]["payloads"] == 0
+    beside = [b"A_%d" % n for n in range(8)] + [b"aa", b"ab", b"ac"]
+    assert _runs(join(beside + sorted(names) + beside))[0]["payloads"] == 0
+    many = [b"abc"] * 300
+    assert encoded_module._between_edges(many + sorted(names)) == many + sorted(names)
+    # A payload does not hide behind one.
+    blob = [random.Random(84).randbytes(30).hex().upper().encode() for _ in range(1)] + [
+        random.Random(n).randbytes(30).hex().upper().encode() for n in range(700)]
+    assert _runs(join(sorted(names) + blob))[0]["payloads"] >= 1
+
+
+def test_a_hot_window_is_not_unusual_for_the_header_in_it(write):
+    noise = random.Random(83).randbytes(8192)
+    program = build_pe(imports=DEMO_IMPORTS, sections=[(".text", SECTION_CODE, noise + _quiet(0x30000))])
+    report = analyse(write("a.exe", program))
+    assert _pe_hotspot(report)["severity"] == "low"
+
+
+# What an MSI runs from its own tables.
+
+def _msi_database(actions, properties=(), flags=False, wide_numbers=False, code_page=1252, rows=None):
+    """The tables of an MSI that runs `actions`: (type, source, target)."""
+    strings, number = [""], 3 if wide_numbers else 2
+
+    def ref(text):
+        if text not in strings:
+            strings.append(text)
+        return strings.index(text).to_bytes(number, "little")
+    column = lambda values: b"".join(values)
+    names = ["Action", "Type", "Source", "Target"] + ["ExtendedType"] * flags
+    names = rows or names
+    table = column(ref(f"a{n}") for n in range(len(actions)))
+    table += column(struct.pack("<H", kind | 0x8000) for kind, _, _ in actions)
+    table += column(ref(source) for _, source, _ in actions) + column(ref(target) for *_, target in actions)
+    table += bytes(4 * len(actions)) if flags else b""
+    tables = {
+        "CustomAction": table,
+        "Property": column(ref(k) for k, _ in properties) + column(ref(v) for _, v in properties),
+        "_Columns": column(ref("CustomAction") for _ in names) + column(struct.pack("<H", n) for n in range(len(names)))
+        + column(ref(n) for n in names) + bytes(2 * len(names))}
+    pool = struct.pack("<I", code_page | 0x80000000 * wide_numbers)
+    raw = [t.encode("utf-8" if code_page == 65001 else "cp1252") for t in strings[1:]]
+    for body in raw:
+        pool += struct.pack("<HHI", 0, 1, len(body)) if len(body) > 65535 else struct.pack("<HH", len(body), 1)
+    return {**tables, "_StringPool": pool, "_StringData": b"".join(raw)}
+
+
+_ACTIONS = [
+    (34, "TARGETDIR", "cmd.exe /c echo one"), (37, "", "var a = 1; // script"), (38, "", "x = 1 ' vbs"),
+    (50, "SHELL", "-c two"), (51, "Later", "three"), (53, "JS", ""), (54, "VBS", ""), (1, "Dll", "Entry"),
+    (6, "Binary", "Main"), (0xC00 + 34, "TARGETDIR", "four"), (19, "", "an error message"), (2, "Exe", "five")]
+_PROPERTIES = [("SHELL", "powershell.exe"), ("JS", "var b = 2;"), ("VBS", "y = 2")]
+
+
+@pytest.mark.parametrize("settings", [{}, {"flags": True}, {"wide_numbers": True}, {"code_page": 65001}])
+def test_what_a_package_runs_is_read_from_its_tables(settings):
+    found = msi_module.actions(_msi_database(_ACTIONS, _PROPERTIES, **settings))
+    assert found == [
+        ("action 1.js", "var a = 1; // script"), ("action 2.vbs", "x = 1 ' vbs"), ("action 3.js", "var b = 2;"),
+        ("action 4.vbs", "y = 2"), ("commands.txt", "cmd.exe /c echo one\npowershell.exe -c two\nthree\nfour\nfive")]
+    # Whatever else is said of an action, with letters of any alphabet.
+    word = "na\u00efve"
+    assert msi_module.actions(_msi_database([(0x100 + 51, "", word), (0x40 + 37, "", "js")], **settings)) == [
+        ("action 1.js", "js"), ("commands.txt", word)]
+    long = "x" * 70_000
+    assert msi_module.actions(_msi_database([(38, "", long), (34, "", "after")], **settings)) == [
+        ("action 1.vbs", long), ("commands.txt", "after")]
+
+
+def test_a_package_that_runs_a_script_from_a_table_is_held(write):
+    def report(actions, **settings):
+        tables = {"\u4840" + _msi_name(k): v for k, v in _msi_database(actions, **settings).items()}
+        path = write("a.msi", bytes(_cfb({**tables, _msi_name("Binary.a"): b"small"}, ole_module._MSI_CLSIDS[0])[0]))
+        return analyse(path)
+    held = report([(34, "TARGETDIR", "powershell -w hidden -enc " + _ENCODED)])
+    assert held.severity == "medium"
+    assert [c.filename for c in held.children] == ["commands.txt", "Binary.a"]
+    plain = report([(51, "A", "[TARGETDIR]"), (34, "TARGETDIR", "python.exe -m compileall")])
+    assert plain.severity in ("info", "low")
+    odd = report([(34, "TARGETDIR", "a")], rows=["one", "two", "three"])
+    assert any("what it runs does not read" in note for note in odd.thin().values())
+    assert [c.filename for c in odd.children] == ["Binary.a"]
