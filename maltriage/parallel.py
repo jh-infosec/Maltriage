@@ -19,7 +19,7 @@ import os
 import signal
 import threading
 from collections import deque
-from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Any, Iterable, Iterator
@@ -80,6 +80,14 @@ def _one(path: str) -> Report | OSError:
         return exc
 
 
+def _result(future: Future) -> Report | OSError:
+    """Windows does not interrupt a wait for Ctrl+C, however long it is, so
+    this is many short ones: it was heard when the file was done (v0.7.43)."""
+    while not wait([future], timeout=0.2).done:
+        pass
+    return future.result()
+
+
 class _Pool:
     def __init__(self, config: dict[str, Any] | None, jobs: int):
         # Everything the processes unpack goes in one directory, which is
@@ -118,7 +126,7 @@ class _Pool:
         ended it is known which file did it."""
         with self._new(1) as pool:
             try:
-                return pool.submit(_one, str(path)).result()
+                return _result(pool.submit(_one, str(path)))
             except BrokenProcessPool:
                 return unread(path, _ENDED)
 
@@ -186,7 +194,7 @@ def analysed(paths: Iterable[Path], config: dict[str, Any] | None = None,
                 return
             path, future = waiting.popleft()
             try:
-                yield future.result()
+                yield _result(future)
             except BrokenProcessPool:
                 # Every file given out has gone with it, and which one did it
                 # is not known. The first of them is done alone, and the rest

@@ -1,5 +1,32 @@
 # Changelog
 
+## Version 0.7.43 - what an MSI leaves behind
+
+### What starts later
+
+A package can have a program start with Windows without running anything while
+it installs: it says so in its tables, and those are read now.
+
+- **`msi_starts_by_itself`**, `low`: services that start with Windows, programs that
+  start when somebody signs in, shortcuts in the startup folder. Kinds and
+  counts. A great many ordinary packages are for exactly that.
+- **`msi_takes_over`**, `medium`: the package has Windows start one program in place
+  of another, start one when another ends, or load a library into every
+  program; changes what starts at sign-in in place of Windows' own; gives it a
+  package of its own for passwords; or has Defender leave a folder out or stop.
+- The command lines among them, and those of every shortcut and service, are a
+  member, `startup.txt`, and read like any script: a hidden PowerShell command
+  in a Run key is held as one.
+
+The tables are read by what the package says their columns are. On 29 ordinary
+packages every table reads and nothing is held that was not. None of those has
+a service or a Run key, so those two are tested on packages made for it.
+
+### Ctrl+C on Windows
+
+With `--jobs`, a scan on Windows heard Ctrl+C only when the file it was waiting
+for was done. It is heard at once now.
+
 ## Version 0.7.42 - what the sandbox tests found
 
 The installer reading of v0.7.40 and v0.7.41 was attacked in a sandbox: every

@@ -15,11 +15,18 @@ and are read here.
 The tables hold something that runs too (v0.7.41). An action can be a command
 line, or a script that is nowhere but in a cell of the table, and Windows
 runs either with no file to look at. Both are given as files of their own.
+
+And they say what is to start later (v0.7.43): services, programs that start
+when somebody signs in, and settings that make Windows start one in place of
+another or have Defender look away. Those are kinds and counts; the command
+lines among them are given as a file too.
 """
 
 from __future__ import annotations
 
+import re
 import struct
+from typing import Any
 
 _LETTERS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._"
 #: What a table's name starts with.
@@ -28,7 +35,8 @@ _SIGNATURE = "\x05DigitalSignature"
 _MOST_SIGNATURE = 1 << 16
 
 #: The tables an action is put together from.
-_WANTED = ("_StringPool", "_StringData", "_Columns", "CustomAction", "Property")
+_WANTED = ("_StringPool", "_StringData", "_Columns", "CustomAction", "Property",
+           "Registry", "ServiceInstall", "Shortcut")
 _MOST_TABLE, _MOST_ACTIONS = 32 << 20, 4096
 
 Stream = tuple[str, int, list[tuple[int, int]]]
@@ -192,3 +200,83 @@ def actions(tables: dict[str, bytes]) -> list[tuple[str, str]]:
             commands.append(f"{program} {text}".strip())
     lines = "\n".join(line for line in commands if line)
     return scripts + ([("commands.txt", lines)] if lines else [])
+
+
+def _rows(tables: dict[str, bytes], wanted: str) -> list[dict[str, Any]]:
+    """The rows of a table, by the names of its columns: a string for those
+    that are one, a number for the rest, by what `_Columns` says they are."""
+    body = tables.get(wanted, b"")
+    if not body:
+        return []
+    strings, number = _strings(tables.get("_StringPool", b""), tables.get("_StringData", b""))
+    say = lambda n: strings[n] if n < len(strings) else ""
+    columns = sorted((place ^ 0x8000, say(name), kind ^ 0x8000) for table, place, name, kind in
+                     zip(*_columns(tables.get("_Columns", b""), [number, 2, number, 2]))
+                     if say(table) == wanted)
+    widths = [number if kind & 0x800 else 4 if kind & 0xFF == 4 else 2 for _, _, kind in columns]
+    if not columns or len(body) % sum(widths):
+        raise ValueError(f"a {wanted} table that is not as its columns are")
+    values = [[say(v) for v in found] if kind & 0x800 else
+              [v - (0x8000 if width == 2 else 0x80000000) for v in found]
+              for found, width, (_, _, kind) in zip(_columns(body, widths), widths, columns)]
+    names = [name for _, name, _ in columns]
+    return [dict(zip(names, row)) for row in zip(*values)][:_MOST_ROWS]
+
+
+_MOST_ROWS = 200_000
+#: Where a program is named that starts when somebody signs in.
+_SIGN_IN = re.compile(r"\\(?:currentversion\\(?:policies\\explorer\\)?run(?:once(?:ex)?|services(?:once)?)?"
+                      r"|active setup\\installed components\\[^\\]+)\\?$", re.IGNORECASE)
+#: (what it does, the key, the name of the value). Nothing an installer needs:
+#: each has Windows start one program in place of another, put a library into
+#: every program, or look away.
+_TAKES_OVER = tuple((what, re.compile(key, re.IGNORECASE), re.compile(name, re.IGNORECASE)) for what, key, name in (
+    ("starts another program in place of one", r"\\image file execution options\\[^\\]+\\?$", r"^debugger$"),
+    ("starts a program when another ends", r"\\silentprocessexit\\[^\\]+\\?$", r"^monitorprocess$"),
+    ("changes what starts at sign-in in place of Windows' own", r"\\currentversion\\winlogon\\?$",
+     r"^(?:shell|userinit|taskman|gpextensions)$"),
+    ("puts a library into every program", r"\\currentversion\\windows\\?$", r"^appinit_dlls$"),
+    ("has Defender leave something out", r"\\windows defender\\exclusions\\", r""),
+    ("turns Defender off", r"\\windows defender(?:\\|$)", r"^disable(?:antispyware|antivirus|realtimemonitoring"
+     r"|behaviormonitoring|onaccessprotection|ioavprotection|scanonrealtimeenable)$"),
+    ("gives Windows a package of its own for passwords", r"\\control\\lsa\\?$",
+     r"^(?:notification|authentication|security) packages$")))
+
+
+def starts(tables: dict[str, bytes]) -> tuple[dict[str, int], dict[str, int], list[str]]:
+    """({what will start by itself: how many}, {what is taken over: how
+    many}, the command lines of either)."""
+    later: dict[str, int] = {}
+    taken: dict[str, int] = {}
+    lines: list[str] = []
+
+    def count(where: dict[str, int], what: str) -> None:
+        where[what] = where.get(what, 0) + 1
+
+    for row in _rows(tables, "ServiceInstall"):
+        # 2 with Windows, 0 and 1 before it; 3 is when it is asked for.
+        if row.get("StartType") in (0, 1, 2):
+            count(later, "service")
+        lines.append(row.get("Arguments", ""))
+    for row in _rows(tables, "Shortcut"):
+        if str(row.get("Directory_", "")).lower() == "startupfolder":
+            count(later, "shortcut in the startup folder")
+        target, given = row.get("Target", ""), row.get("Arguments", "")
+        if given:
+            lines.append(f"{target} {given}" if target.startswith("[") else given)
+    for row in _rows(tables, "Registry"):
+        key, name, value = (str(row.get(column, "")) for column in ("Key", "Name", "Value"))
+        # One `#` says that a number follows, or with `%` a text with names of
+        # folders in it; two are a text that starts with one.
+        value = value[2:] if value.startswith("#%") else value
+        what = next((what for what, where, called in _TAKES_OVER
+                     if where.search(key) and called.search(name)), None)
+        if what == "turns Defender off" and value.lstrip("#").strip() in ("", "0"):
+            continue
+        if what:
+            count(taken, what)
+            lines.append(value)
+        elif _SIGN_IN.search(key) and value:
+            count(later, "program at sign-in")
+            lines.append(value)
+    return later, taken, [line for line in lines if line.strip()]

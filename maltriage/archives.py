@@ -1304,11 +1304,19 @@ class ArchiveExtractor(RandomAccessExtractor):
             # Its names say nothing of what it runs, so by not being the
             # picture that most of the others are.
             read = _reader(handle)
+            tables = {name: disk.ExtentReader(handle, places, size).read(msi._MOST_TABLE)
+                      for name, _, places in ctx.get("package_tables") or []}
+            found = []
             try:
-                found = msi.actions({name: disk.ExtentReader(handle, places, size).read(msi._MOST_TABLE)
-                                     for name, _, places in ctx.get("package_tables") or []})
+                later, taken, lines = msi.starts(tables)
+                data["msi"] = {"starts_by_itself": later, "takes_over": taken}
+                if lines:
+                    found.append(("startup.txt", "\n".join(lines)))
             except (ValueError, struct.error) as exc:
-                found = []
+                data["parse_errors"].append(f"msi: what is to start later does not read ({reason(exc)})")
+            try:
+                found = msi.actions(tables) + found
+            except (ValueError, struct.error) as exc:
                 data["parse_errors"].append(f"msi: what it runs does not read ({reason(exc)})")
             for name, text in found:
                 if not budget.take_listing():
@@ -1732,6 +1740,7 @@ class ArchiveExtractor(RandomAccessExtractor):
         out.extend(_pyinstaller_findings(self.name, data))
         out.extend(_resource_findings(self.name, data))
         out.extend(_appended_findings(self.name, data))
+        out.extend(_msi_findings(self.name, data))
 
         ratio = _expansion_ratio(data)
         floor = config_int(config, "archive_ratio_floor_bytes", 1048576)
@@ -1972,6 +1981,30 @@ def _resource_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, A
         f"resources, holding {files} file(s), each analysed as a member", "low",
         evidence=[{"name": "archives", "value": len(found)},
                   {"name": "files", "value": files}])]
+
+
+def _msi_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, Any]]:
+    """What a package leaves behind to start by itself, as kinds and counts:
+    the command lines are read as a member of it.
+
+    A service or a program at sign-in is what a great many ordinary packages
+    are for, so that is `low`. Having Windows start one program in place of
+    another, or Defender leave a folder out, is `medium`.
+    """
+    found, out = data.get("msi") or {}, []
+    for key, field, severity, says in (
+            ("msi_starts_by_itself", "starts_by_itself", "low",
+             "the package sets up what starts by itself once it is installed: "),
+            ("msi_takes_over", "takes_over", "medium",
+             "the package changes a setting of Windows that an installer has no need of: it ")):
+        kinds = found.get(field) or {}
+        if kinds:
+            out.append(mk_finding(
+                extractor, key, says + ", ".join(
+                    f"{n} {what}(s)" if severity == "low" else what + (f" ({n} times)" if n > 1 else "")
+                    for what, n in sorted(kinds.items())), severity,
+                evidence=[{"name": what, "value": n} for what, n in sorted(kinds.items())]))
+    return out
 
 
 def _appended_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, Any]]:

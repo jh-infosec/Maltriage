@@ -17351,12 +17351,15 @@ def test_a_file_that_ends_its_process_costs_only_itself(tmp_path, monkeypatch):
         def __exit__(self, *_):
             pass
     monkeypatch.setattr(parallel_module, "ProcessPoolExecutor", Pool)
+    waited = []
+    monkeypatch.setattr(parallel_module, "_result", lambda future: (waited.append(1), future.result())[1])
     reports = list(parallel_module.analysed(paths, jobs=2))
     assert [r.filename for r in reports] == [p.name for p in paths]
     assert [r.filename for r in reports if r.is_unfinished] == ["bad.zip"]
     assert "ended" in reports[12].errors["scan"]
     # Few were done alone: the rest went out again two at a time.
     assert started.count(1) <= 3 and len(started) <= 8
+    assert len(waited) >= len(paths)        # each by the wait that hears Ctrl+C
 
 
 def test_where_processes_cannot_share_work_the_files_are_taken_in_turn(tmp_path, monkeypatch):
@@ -18017,3 +18020,143 @@ def test_files_given_up_on_are_ended_and_not_waited_for(tmp_path, monkeypatch):
     assert ended == [1]
     assert not any(Path(name).exists() for name in mine)
     assert staging_module._open == before and not staging_module.before_the_end
+
+
+# v0.7.43: what a package sets to start later.
+
+_TABLE_COLUMNS = {      # name: type, as an MSI writes it
+    "Registry": [("Registry", 0x2D48), ("Root", 0x502), ("Key", 0xFFF), ("Name", 0x1FFF), ("Value", 0x1F00),
+                 ("Component_", 0xD48)],
+    "ServiceInstall": [("ServiceInstall", 0x2D48), ("Name", 0xDFF), ("DisplayName", 0x1FFF), ("ServiceType", 0x104),
+                       ("StartType", 0x104), ("ErrorControl", 0x104), ("LoadOrderGroup", 0x1DFF), ("Dependencies", 0x1DFF),
+                       ("StartName", 0x1DFF), ("Password", 0x1DFF), ("Arguments", 0x1DFF), ("Component_", 0xD48),
+                       ("Description", 0x1FFF)],
+    "Shortcut": [("Shortcut", 0x2D48), ("Directory_", 0xD48), ("Name", 0xF80), ("Component_", 0xD48), ("Target", 0xD48),
+                 ("Arguments", 0x1DFF), ("Description", 0x1FFF), ("Hotkey", 0x1502), ("Icon_", 0x1D48),
+                 ("IconIndex", 0x1502), ("ShowCmd", 0x1502), ("WkDir", 0x1D48)]}
+
+
+def _msi_tables(rows, wide_numbers=False, shuffled=False):
+    """The tables of an MSI holding `rows`: {table: [{column: value}]}."""
+    strings, number = [""], 3 if wide_numbers else 2
+
+    def ref(text):
+        if text not in strings:
+            strings.append(text)
+        return strings.index(text).to_bytes(number, "little")
+    out, described = {}, []
+    for table, found in rows.items():
+        body = b""
+        for place, (name, kind) in enumerate(_TABLE_COLUMNS[table], start=1):
+            described.append((table, place, name, kind))
+            for row in found:
+                value = row.get(name, "" if kind & 0x800 else 0)
+                body += ref(value) if kind & 0x800 else (
+                    struct.pack("<I", value + 0x80000000) if kind & 0xFF == 4 else struct.pack("<H", value + 0x8000))
+        out[table] = body
+    if shuffled:
+        random.Random(5).shuffle(described)
+    out["_Columns"] = (b"".join(ref(t) for t, *_ in described)
+                       + b"".join(struct.pack("<H", p | 0x8000) for _, p, *_ in described)
+                       + b"".join(ref(n) for _, _, n, _ in described)
+                       + b"".join(struct.pack("<H", k | 0x8000) for *_, k in described))
+    raw = [t.encode("cp1252") for t in strings[1:]]
+    out["_StringPool"] = struct.pack("<I", 1252 | 0x80000000 * wide_numbers) + b"".join(
+        struct.pack("<HH", len(body), 1) for body in raw)
+    out["_StringData"] = b"".join(raw)
+    return out
+
+
+def _starting_msi(rows, **settings):
+    tables = {"\u4840" + _msi_name(k): v for k, v in _msi_tables(rows, **settings).items()}
+    return bytes(_cfb({**tables, _msi_name("Binary.a"): b"small"}, ole_module._MSI_CLSIDS[0])[0])
+
+
+_RUN_KEY = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+_LATER = {
+    "ServiceInstall": [{"Name": "a", "StartType": 2, "Arguments": "-service"}, {"Name": "b", "StartType": 3},
+                       {"Name": "c", "StartType": 0}],
+    "Shortcut": [{"Directory_": "StartupFolder", "Target": "[INSTALLDIR]a.exe", "Arguments": "/quiet", "ShowCmd": 7},
+                 {"Directory_": "DesktopFolder", "Target": "Main", "Arguments": "--help", "IconIndex": -3},
+                 {"Directory_": "DesktopFolder", "Target": "Main"}],
+    "Registry": [{"Root": -1, "Key": _RUN_KEY, "Name": "a", "Value": "#%[INSTALLDIR]a.exe"},
+                 {"Root": 2, "Key": "SOFTWARE\\WOW6432Node\\" + _RUN_KEY[9:].upper() + "ONCE\\", "Name": "b", "Value": "b.exe"},
+                 {"Root": 2, "Key": _RUN_KEY, "Name": "+"}, {"Root": 2, "Key": _RUN_KEY + "\\deeper", "Name": "x", "Value": "x"},
+                 {"Root": 2, "Key": "Software\\A\\Run", "Name": "x", "Value": "x"}]}
+
+
+@pytest.mark.parametrize("settings", [{}, {"wide_numbers": True}, {"shuffled": True}])
+def test_what_a_package_sets_to_start_later_is_counted(settings):
+    later, taken, lines = msi_module.starts(_msi_tables(_LATER, **settings))
+    assert later == {"service": 2, "shortcut in the startup folder": 1, "program at sign-in": 2}
+    assert not taken
+    assert lines == ["-service", "[INSTALLDIR]a.exe /quiet", "--help", "[INSTALLDIR]a.exe", "b.exe"]
+
+
+_TAKEN = [
+    ("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\sethc.exe", "Debugger", "cmd.exe"),
+    ("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\SilentProcessExit\\a.exe", "MonitorProcess", "b.exe"),
+    ("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", "Shell", "explorer.exe,a.exe"),
+    ("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows", "AppInit_DLLs", "a.dll"),
+    ("SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Exclusions\\Paths", "C:\\", "0"),
+    ("SOFTWARE\\Policies\\Microsoft\\Windows Defender", "DisableAntiSpyware", "#1"),
+    ("SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection", "DisableRealtimeMonitoring", "#1"),
+    ("SYSTEM\\CurrentControlSet\\Control\\Lsa", "Notification Packages", "zz.dll")]
+
+
+@pytest.mark.parametrize("key, name, value", _TAKEN)
+def test_a_package_that_changes_what_windows_starts_is_held(write, key, name, value):
+    report = analyse(write("a.msi", _starting_msi({"Registry": [{"Root": 2, "Key": key, "Name": name, "Value": value}]})))
+    found = next(f for f in report.findings if f["key"] == "msi_takes_over")
+    assert found["severity"] == "medium" and value not in found["detail"]
+    # The same place, for something else.
+    other = analyse(write("b.msi", _starting_msi({"Registry": [
+        {"Root": 2, "Key": key.replace("Exclusions", "Other"), "Name": "Version", "Value": "#1"}]})))
+    assert not any(f["key"] == "msi_takes_over" for f in other.findings)
+
+
+def test_what_a_package_takes_over_is_said_once_with_how_often(write):
+    rows = [{"Root": 2, "Key": k, "Name": n, "Value": v} for k, n, v in (_TAKEN[0], _TAKEN[0], _TAKEN[3])]
+    report = analyse(write("a.msi", _starting_msi({"Registry": rows})))
+    detail = next(f for f in report.findings if f["key"] == "msi_takes_over")["detail"]
+    assert detail.endswith("it puts a library into every program, starts another program in place of one (2 times)")
+
+
+def test_turning_defender_on_is_not_turning_it_off():
+    key = "SOFTWARE\\Policies\\Microsoft\\Windows Defender"
+    tables = _msi_tables({"Registry": [{"Root": 2, "Key": key, "Name": "DisableAntiSpyware", "Value": v} for v in ("#0", "")]})
+    assert msi_module.starts(tables) == ({}, {}, [])
+
+
+def test_an_ordinary_service_is_low_and_a_hidden_command_at_sign_in_is_held(write):
+    plain = analyse(write("a.msi", _starting_msi(_LATER)))
+    found = next(f for f in plain.findings if f["key"] == "msi_starts_by_itself")
+    assert found["severity"] == "low" and "2 service(s)" in found["detail"]
+    assert plain.severity == "low" and plain.children[0].filename == "startup.txt"
+    held = analyse(write("b.msi", _starting_msi({"Registry": [
+        {"Root": 1, "Key": _RUN_KEY, "Name": "a", "Value": "powershell -w hidden -enc " + _ENCODED}]})))
+    assert held.severity == "medium"
+
+
+def test_a_table_that_is_not_as_it_is_described_is_said_to_be(write):
+    tables = _msi_tables(_LATER)
+    tables["Registry"] += b"x"
+    body = _cfb({**{"\u4840" + _msi_name(k): v for k, v in tables.items()}, _msi_name("Binary.a"): b"small"},
+                ole_module._MSI_CLSIDS[0])[0]
+    report = analyse(write("a.msi", bytes(body)))
+    assert any("start later does not read" in note for note in report.thin().values())
+    assert [c.filename for c in report.children] == ["Binary.a"]
+
+
+def test_a_file_is_waited_for_a_little_at_a_time(monkeypatch):
+    """A wait with no end hears no Ctrl+C on Windows."""
+    asked, real = [], parallel_module.wait
+
+    def watched(futures, timeout=None):
+        asked.append(timeout)
+        if len(asked) == 3:
+            futures[0].set_result("done")
+        return real(futures, timeout=0)
+    monkeypatch.setattr(parallel_module, "wait", watched)
+    assert parallel_module._result(parallel_module.Future()) == "done"
+    assert len(asked) == 3 and all(timeout and timeout <= 1 for timeout in asked)
