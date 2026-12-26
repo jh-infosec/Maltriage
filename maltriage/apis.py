@@ -338,6 +338,13 @@ def _build_index():
 
 IMPORT_INDEX, STRING_INDEX, SPELLING = _build_index()
 
+#: What a string, or a word in one, has to be for `match_text` to find a name:
+#: lower case, with no underscores in front. As bytes, for a caller that has
+#: not decoded it yet.
+STRING_FORMS = frozenset(name.encode() + end for name in STRING_INDEX
+                         for end in (b"", b"a", b"w", b"_a", b"_w"))
+SHORTEST_NAME = min(map(len, STRING_INDEX))
+
 #: Every canonical name, for callers that want the vocabulary itself.
 VOCABULARY = frozenset(IMPORT_INDEX)
 

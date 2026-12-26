@@ -38,6 +38,7 @@ Five properties are deliberate and should survive future changes:
 """
 
 from __future__ import annotations
+import copy
 import logging
 import mmap
 import os
@@ -352,6 +353,14 @@ def _recurse(report: Report, config: dict[str, Any],
         # The member's name is still in `report.data["archive"]["entries"]`
         # for a reader of the local report.
         label = f"archive.member {position}"
+        # The same bytes under the same name, at the same depth: a report on
+        # them would be the same one (v0.7.44).
+        known = budget.analysed.get((child_path.name, str(member.get("sha256")), depth))
+        if known is not None:
+            again = copy.copy(known)
+            again.path = f"{report.filename}!/{member['inside']}"
+            report.children.append(again)
+            continue
         if not child_path.is_file():
             # This used to be a silent `continue`. On Windows the usual cause
             # is an antivirus quarantining what was just written to the temp
@@ -370,6 +379,9 @@ def _recurse(report: Report, config: dict[str, Any],
             continue
         child.path = f"{report.filename}!/{member['inside']}"
         report.children.append(child)
+        digest = (child.data.get("hashes") or {}).get("sha256")
+        if digest and not child.is_unfinished:
+            budget.analysed[child_path.name, digest, depth] = child
 
     # Walked, so the paths have done their job. What stays in the report is
     # the entry list: names, declared sizes and flags, all of which came from

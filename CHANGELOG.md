@@ -1,5 +1,31 @@
 # Changelog
 
+## Version 0.7.44 - large installers, quicker
+
+The slowest installers took most of a minute since their files are opened. Four
+of them, the same computer, before and after:
+
+| Installer | Before | After |
+|---|---|---|
+| 57 MB, OpenSSL and its libraries | 39 s | 21 s |
+| 117 MB, a .NET application, twice | 52 s | 36 s, and 60% more of it read |
+| 24 MB, Visual C++ | 7.3 s | 5.9 s |
+| 3 MB, AutoHotkey | 6.7 s | 5.2 s |
+
+- **A string with nothing in it is passed over in one go.** Most strings in a
+  program are like that, and each was put through every rule. One that was read
+  in the same file already is passed over too, unless there was a secret in it.
+- **The same file twice is analysed once** and reported for both. An installer for
+  two systems has most of its files twice; they no longer use up what may be
+  unpacked, so more of it is reached.
+- `pefile` had Python look through everything in memory after every program.
+  What it was looking for is let go of instead.
+- UTF-16 strings are found in about half the time.
+
+Nothing is found that was not, and nothing is missed that was found: complete
+reports on 12,780 files, 4,604 programs among them, are the same to the letter.
+Memory is the same.
+
 ## Version 0.7.43 - what an MSI leaves behind
 
 ### What starts later
