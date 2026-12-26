@@ -11,6 +11,7 @@ Nothing here knows what a sample is. It counts bytes and computes numbers.
 """
 
 from __future__ import annotations
+import functools
 import math
 from collections import Counter
 
@@ -56,7 +57,19 @@ def entropy_from_counts(counts, total: int) -> float:
     # negates to -0.0, which compares equal to zero and then serialises into
     # the report as "-0.0", so a flat section reads as though something odd
     # happened to it.
+    if total <= _TABLED:
+        # The same terms in the same order, each worked out once: a scan is
+        # mostly this, for windows of one or two sizes (v0.7.44).
+        return -sum(map(_terms(total).__getitem__, filter(None, counts))) + 0.0
     return -sum((c / total) * math.log2(c / total) for c in counts if c) + 0.0
+
+
+_TABLED = 8192
+
+
+@functools.lru_cache(maxsize=16)
+def _terms(total: int) -> list[float]:
+    return [0.0] + [(c / total) * math.log2(c / total) for c in range(1, total + 1)]
 
 
 def shannon(data: bytes) -> float:

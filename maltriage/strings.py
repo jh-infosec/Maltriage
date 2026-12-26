@@ -10,7 +10,7 @@ not choose.
 from __future__ import annotations
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import apis
 from . import secrets as secret_engine
@@ -71,6 +71,39 @@ _IOC_HINTS = {
 #: Something in each of them.
 _ANY_HINT = re.compile(r"[@./\\]|HKEY_")
 
+#: What has to be in a string for any of the patterns above, or any known
+#: format of a secret, to find something in it. Wider than each of them.
+_LOUD = re.compile(
+    rb"@[A-Za-z0-9.-]+\.[A-Za-z]{2}|[0-9]\.[0-9]{1,3}\.[0-9]|tps?://|:\\|HKEY_|(?:HKLM|HKCU|HKCR|HKU|Global|Local)\\"
+    rb"|/(?:usr|etc|tmp|var|opt|home|bin|sbin|lib|dev|proc)/|"
+    + b"|".join(re.escape(hint) for hint in secret_engine.KNOWN_HINTS))
+_LOUD_WORDS = re.compile(b"|".join(secret_engine.CONTEXT_HINTS))
+_WORD = re.compile(rb"[A-Za-z_][A-Za-z0-9_]*")
+_NAMES = re.compile(rb"[a-z_][a-z0-9_]{%d,}" % (apis.SHORTEST_NAME - 1))
+
+
+#: How many strings that were read are remembered, and how long they can be.
+_REMEMBERED, _MOST_REMEMBERED = 8192, 256
+
+
+def _is_quiet(run: bytes, least: int) -> bool:
+    """Whether nothing below can find anything in a string: no API name, no
+    secret, no indicator. Nineteen in twenty are like that in a program, and
+    saying so in one go is what makes a large one quick to read (v0.7.44).
+    When in doubt it is no, and the string is read as it always was."""
+    if _LOUD.search(run):
+        return False
+    lowered = run.lower()
+    if _LOUD_WORDS.search(lowered):
+        return False
+    if b" " in run:
+        return True         # neither a name nor a token has one
+    if lowered.lstrip(b"_") in apis.STRING_FORMS or (
+            len(run) >= least and secret_engine.TOKEN.fullmatch(run)):
+        return False
+    return _WORD.fullmatch(run) is not None or not any(
+        word.lstrip(b"_") in apis.STRING_FORMS for word in _NAMES.findall(lowered))
+
 #: Characters no indicator can contain: every pattern above excludes them
 #: from its value. A long run is cut into tokens at these before it is read,
 #: so a token is never split across two reads. Only printable ASCII reaches
@@ -126,10 +159,12 @@ class StringsExtractor(StreamExtractor):
         # of the ASCII string in front of it. See `_RunScanner` for why it is
         # in the pattern rather than applied to the matches afterwards.
         self._wide_re = re.compile(
-            rb"(?<![" + PRINTABLE + rb"])(?:[" + PRINTABLE + rb"]\x00){%d,}" % self._min)
+            # Looked at after the first pair, because most bytes have none.
+            rb"[" + PRINTABLE + rb"]\x00(?<![" + PRINTABLE + rb"]..)(?:[" + PRINTABLE + rb"]\x00){%d,}"
+            % (self._min - 1), re.DOTALL)
         self._scanners = {
-            "ascii": _RunScanner(self._ascii_re, self._max, step=1),
-            "wide": _RunScanner(self._wide_re, self._max, step=2),
+            "ascii": _RunScanner(self._ascii_re, self._max, 1, self._pass_over_ascii),
+            "wide": _RunScanner(self._wide_re, self._max, 2, self._pass_over_wide),
         }
         # Each entry is the text and whether `strings_max_length` cut it. The
         # flag travels with the string because the indicator pass needs it:
@@ -168,6 +203,8 @@ class StringsExtractor(StreamExtractor):
         # vocabulary, this is not.
         self._secrets: dict[str, list[Any]] = {"ascii": [], "wide": []}
         self._secrets_dropped = 0
+        # Strings read already, of each kind.
+        self._read: dict[str, set[bytes]] = {"ascii": set(), "wide": set()}
         # Bounded by the registry, not by the sample: this can never hold more
         # than the vocabulary, whatever the file does. It is the only
         # accumulator in this extractor that needs no cap, and the reason is
@@ -178,6 +215,24 @@ class StringsExtractor(StreamExtractor):
         for kind, scanner in self._scanners.items():
             for piece, offset, first, last, over_length in scanner.feed(chunk):
                 self._record(kind, piece, offset, first, last, over_length)
+
+    def _pass_over_ascii(self, run: bytes) -> bool:
+        """Counts a whole string that has nothing in it, or nothing that the
+        same string has not given already, and keeps it while strings are
+        kept: what `_record` would come to."""
+        return (run in self._read["ascii"] or _is_quiet(run, self._secret_min)
+                ) and self._count("ascii", run)
+
+    def _pass_over_wide(self, run: bytes) -> bool:
+        run = run[::2]
+        return (run in self._read["wide"] or _is_quiet(run, self._secret_min)
+                ) and self._count("wide", run)
+
+    def _count(self, kind: str, run: bytes) -> bool:
+        self._counts[kind] += 1
+        if len(self._found["ascii"]) + len(self._found["wide"]) < self._keep:
+            self._found[kind].append((run.decode("ascii"), False))
+        return True
 
     def _record(self, kind: str, piece: bytes, offset: int, first: bool,
                 last: bool, over_length: bool) -> None:
@@ -226,7 +281,14 @@ class StringsExtractor(StreamExtractor):
         if last:
             self._spill[kind] = ("", 0)
             if segment:
+                secrets = len(self._secrets[kind]), self._secrets_dropped
                 self._scan(kind, segment, start, cut=False)
+                # The paths of a compiler's own headers are in an object file
+                # thousands of times. A name or an indicator is kept once; a
+                # secret is kept with its place, so that is never passed over.
+                if first and len(segment) <= _MOST_REMEMBERED and len(self._read[kind]) < _REMEMBERED \
+                        and secrets == (len(self._secrets[kind]), self._secrets_dropped):
+                    self._read[kind].add(segment.encode("ascii"))
             return
         at = max(segment.rfind(c) for c in _BREAKS)
         if at > 0:
@@ -581,8 +643,11 @@ class _RunScanner:
     practice, since strings in a string table are terminated.
     """
 
-    def __init__(self, pattern, maximum: int, step: int) -> None:
+    def __init__(self, pattern, maximum: int, step: int,
+                 pass_over: Callable[[bytes], bool] = lambda run: False) -> None:
         self.pattern, self.step = pattern, step
+        # Asked of each whole run, which is not handed over when it says yes.
+        self.pass_over = pass_over
         self.ceiling = maximum * step
         self.carry = b""
         self.skipping = False
@@ -699,6 +764,7 @@ class _RunScanner:
         tail = max(self._continuable_from(buffer), 1)
         self.prior = buffer[tail - 1]
 
+        pass_over = self.pass_over
         for match in self.pattern.finditer(buffer):
             if match.end() > tail:
                 break
@@ -706,7 +772,7 @@ class _RunScanner:
             if len(run) >= self.ceiling:
                 self.long, self.long_offset, self.long_first = run, origin + match.start(), True
                 yield from self._blocks(last=True)
-            else:
+            elif not pass_over(run):
                 yield run, origin + match.start(), True, True, False
 
         pending = buffer[tail:]

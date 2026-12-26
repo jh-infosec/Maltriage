@@ -14,6 +14,7 @@ otherwise score as a hot region.
 
 from __future__ import annotations
 import logging
+import mmap
 import struct
 import zlib
 import time
@@ -430,7 +431,7 @@ class PEExtractor(RandomAccessExtractor):
         try:
             return self._parse(pe, ctx, config)
         finally:
-            pe.close()
+            _closed(pe)
 
     # extraction
 
@@ -1431,6 +1432,21 @@ def _export_count(pe, directory, read: int) -> int:
     table = bytes(pe.__data__[at:at + 4 * min(claimed, 1 << 20)])
     there = sum(1 for (address,) in struct.iter_unpack("<I", table[:len(table) // 4 * 4]) if address)
     return max(read, there)
+
+
+def _closed(pe) -> None:
+    """Closes the file `pe` has mapped, and lets go of everything it made.
+
+    `pefile` closes it too, and then has Python look through every object
+    there is for what nothing uses, because its own refer to one another. In
+    an installer that is every report made so far, after each program. With
+    those references gone there is nothing to look for (v0.7.44)."""
+    mapped = getattr(pe, "__data__", None)
+    if isinstance(mapped, mmap.mmap):
+        mapped.close()
+        vars(pe).clear()
+    else:
+        pe.close()
 
 
 def _overlay_spans(pe, ctx: dict[str, Any], start: int, end: int) -> list[tuple[str, int, int]]:

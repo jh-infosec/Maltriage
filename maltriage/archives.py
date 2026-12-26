@@ -39,6 +39,7 @@ the scan of them finishes, successfully or not.
 
 from __future__ import annotations
 
+import hashlib
 import html
 import io
 import itertools
@@ -170,6 +171,25 @@ class Budget:
     #: reader cannot tell the difference from the findings alone.
     exhausted: list[str] = field(default_factory=list)
 
+    #: Files unpacked so far by (name, bytes, depth): where each is, and its
+    #: hash once that was asked for. And what each came to, by its hash.
+    unpacked: dict[tuple[str, int, int], list[list[str | None]]] = field(default_factory=dict)
+    analysed: dict[tuple[str, str, int], Any] = field(default_factory=dict)
+
+    def seen_before(self, path: Path, size: int, depth: int) -> tuple[str, str] | None:
+        """(where, hash) of a file under the same name with the same bytes
+        that was unpacked at this depth already; if there is none, this one
+        is the first."""
+        known = self.unpacked.setdefault((path.name, size, depth), [])
+        mine = _hash_of(path) if known else None
+        for one in known:
+            if one[1] is None:
+                one[1] = _hash_of(Path(str(one[0])))
+            if one[1] is not None and one[1] == mine:
+                return str(one[0]), one[1]
+        known.append([str(path), mine])
+        return None
+
     def note(self, reason: str) -> None:
         if reason not in self.exhausted:
             self.exhausted.append(reason)
@@ -207,11 +227,22 @@ class Budget:
         self.bytes_used += used
 
 
+def _hash_of(path: Path) -> str | None:
+    try:
+        with path.open("rb") as handle:
+            digest = hashlib.sha256()
+            while block := handle.read(1 << 20):
+                digest.update(block)
+            return digest.hexdigest()
+    except OSError:
+        return None
+
+
 def budget_from(config: dict[str, Any]) -> Budget:
     """A budget built from validated config, with the clock started."""
     seconds = config_int(config, "archive_max_seconds", 60)
     return Budget(
-        max_depth=config_int(config, "archive_max_depth", 3),
+        max_depth=config_int(config, "archive_max_depth", 6),
         max_entries=config_int(config, "archive_max_entries", 1000),
         max_total_bytes=config_int(config, "archive_max_total_bytes", 268435456),
         max_member_bytes=config_int(config, "archive_max_member_bytes", 67108864),
@@ -595,6 +626,7 @@ class ArchiveExtractor(RandomAccessExtractor):
                 f"of this container were not unpacked")
             return data
 
+        data["_depth"] = depth
         if staging is None:
             data["parse_errors"].append(
                 "staging: no directory was provided, so members were listed "
@@ -663,6 +695,7 @@ class ArchiveExtractor(RandomAccessExtractor):
                 data.setdefault("_unwritten", reason(exc))
 
         data.pop("_opened", None)
+        data.pop("_depth", None)
         queues = data.pop("_queues", [])
         data["unopened_files"] = (
             sum(queue.left() for queue in queues) if data["truncated"] else 0)
@@ -1371,11 +1404,20 @@ class ArchiveExtractor(RandomAccessExtractor):
             self._stage(io.BytesIO(body), prefix + name, entry, staging, budget, data)
             if data["truncated"]:
                 return
-        chosen, left = _within(installer.files, budget, lambda f: f.encrypted or f.elsewhere)
+        # The rows have a hash each, so what is there twice is known before
+        # any of it is unpacked, and is given room only once.
+        first: dict[tuple[str, bytes], Any] = {}
+        for file in installer.files:
+            if not (file.encrypted or file.elsewhere):
+                first.setdefault((file.name, file.digest), file)
+        chosen, left = _within(list(first.values()), budget, lambda f: False)
+        again = [file for file in installer.files if not (file.encrypted or file.elsewhere)
+                 and first[file.name, file.digest] is not file]
+        repeats = {id(file) for file in again}
         data.setdefault("_queues", []).append(_Left(left))
         away = 0
         for file in installer.files:
-            if id(file) in chosen:
+            if id(file) in chosen or id(file) in repeats:
                 continue
             if not budget.take_listing():
                 data["truncated"] = True
@@ -1393,6 +1435,7 @@ class ArchiveExtractor(RandomAccessExtractor):
         if data["truncated"]:
             budget.note("more in the installer than may be opened, so what runs came first")
         short, data["truncated"] = data["truncated"], False
+        there: dict[tuple[str, bytes], dict[str, Any]] = {}
         for file, content in installer.contents(lambda f: id(f) in chosen, budget.out_of_time):
             if budget.out_of_time() or not budget.take_listing():
                 data["truncated"] = True
@@ -1401,8 +1444,21 @@ class ArchiveExtractor(RandomAccessExtractor):
             entry = {"name": _display(prefix + file.name), "declared_size": file.size,
                      "compressed_size": None, "encrypted": False}
             self._stage(content, prefix + file.name, entry, staging, budget, data)
+            if entry.get("staged") and not entry.get("truncated") and content.sound:
+                there[file.name, file.digest] = entry
             if data["truncated"]:
                 return
+        for file in again:
+            if not budget.take_listing():
+                data["truncated"] = True
+                return
+            data["member_count"] += 1
+            entry = there.get((file.name, file.digest))
+            if entry is None:       # its first was not unpacked, and is said not to be
+                data["entries"].append({"name": _display(prefix + file.name), "declared_size": file.size,
+                                        "compressed_size": None, "encrypted": False, "staged": False})
+                continue
+            data["entries"].append({**entry, "repeated": True})
         data["truncated"] = short
 
     def _nsis(self, read, start: int, end: int, staging: Path | None, budget: Budget,
@@ -1599,7 +1655,16 @@ class ArchiveExtractor(RandomAccessExtractor):
             # entry the archive itself calls `lib/thing.bin`, so the same
             # container described itself differently depending on who scanned
             # it.
-            data["staged"].append({"path": str(target), "inside": _inside(raw_name)})
+            member = {"path": str(target), "inside": _inside(raw_name)}
+            before = budget.seen_before(target, written, data.get("_depth", 0))
+            if before:
+                # The same file again, as an installer for two systems has
+                # most of its files twice. It is analysed once and reported
+                # for both, and costs nothing of what may be written.
+                budget.spend(-written)
+                target.unlink(missing_ok=True)
+                member = {"path": before[0], "inside": member["inside"], "sha256": before[1]}
+            data["staged"].append(member)
         data["entries"].append(entry)
 
     def findings(self, data: dict[str, Any],

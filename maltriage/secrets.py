@@ -194,6 +194,11 @@ _CONTEXT_HINTS = ("pass", "secret", "api", "access", "auth", "client", "private"
 _ANY_KNOWN = re.compile("|".join(re.escape(h) for hints in _KNOWN_HINTS for h in hints))
 _ANY_CONTEXT = re.compile("|".join(_CONTEXT_HINTS), re.IGNORECASE)
 _SHORT = 64
+#: The same for a caller that has bytes, of which every string `scan` finds
+#: something in has at least one.
+KNOWN_HINTS = tuple(h.encode() for hints in _KNOWN_HINTS for h in hints)
+CONTEXT_HINTS = tuple(h.encode() for h in _CONTEXT_HINTS)
+TOKEN = re.compile(rb"[A-Za-z0-9+/=_\-]{16,}")
 
 
 # Context

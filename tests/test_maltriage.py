@@ -18160,3 +18160,182 @@ def test_a_file_is_waited_for_a_little_at_a_time(monkeypatch):
     monkeypatch.setattr(parallel_module, "wait", watched)
     assert parallel_module._result(parallel_module.Future()) == "done"
     assert len(asked) == 3 and all(timeout and timeout <= 1 for timeout in asked)
+
+
+# v0.7.44: quicker, and the same.
+
+import gc
+
+_SAID = [
+    b"http://a.example/x", b"ftps://b.example/yy", b"someone@mail.example.org", b"10.20.30.40", b"HKLM\\Software\\A",
+    b"HKEY_LOCAL_MACHINE\\SOFTWARE\\B", b"Global\\one_mutex", b"Local\\another", b"C:\\Windows\\a.dll", b"/usr/lib/a.so",
+    b"PATH=/tmp/b", b"CreateRemoteThread", b"__VirtualAllocEx", b"LoadLibraryW", b"DnsQuery_A", b"WINEXEC", b"?WinExec@@YAX",
+    b"kernel32.dll,CreateRemoteThread", b"_CreateRemoteThread@28", b"1WinExec", b"password=hunter2hunter2", b"API_KEY: 'zxcv8765qwer'",
+    b"aB3dE5gH7jK9mN1pQ3sT5vW7", b"AKIA" + b"QWERTYUIOPASDFGH", b"ghp_" + b"a1B2" * 9, b"xoxb-1234567890-abcdefghij",
+    b"-----BEGIN RSA PRIVATE KEY-----", b"the word secret alone", b"client_secret=YOUR_CLIENT_SECRET"]
+_UNSAID = [b"D$(H;L$ u", b"AWAVAUATH", b"just some words here", b"??_7type_info@@6B@", b"operator<=>", b"%s: %d items",
+           b"SomeOrdinaryFunctionName", b"a.b.c", b"1.2 of 3", b"key/value", b"x" * 1500, b"no\\path", b"@@@@@@", b"......"]
+
+
+def _strings_of(data, chunk):
+    extractor, ctx = strings_module.StringsExtractor(), {"size": len(data), "family": "pe", "header": data[:8192]}
+    extractor.begin(None, ctx, DEFAULT_CONFIG)
+    for at in range(0, len(data), chunk):
+        extractor.feed(data[at:at + chunk])
+    found = extractor.finish(None, ctx, DEFAULT_CONFIG)
+    return found, extractor.findings(found, DEFAULT_CONFIG)
+
+
+def test_what_is_passed_over_is_what_had_nothing_in_it(monkeypatch):
+    """The same with the quick check and without: over strings that have
+    something and strings that have not, whole, cut, joined and repeated."""
+    rng = random.Random(90)
+    for number in range(60):
+        parts = []
+        for _ in range(rng.randrange(20, 400)):
+            text = rng.choice(_SAID + _UNSAID)
+            if rng.random() < 0.2:
+                text = text[:rng.randrange(1, len(text) + 1)] + rng.choice(_SAID + _UNSAID)
+            if rng.random() < 0.3:
+                text = text.decode().encode("utf-16-le")
+            parts.append(text + rng.choice((b"\0", b"\0\0", b"\x01", b"\xff\xfe")))
+        data, chunk = b"".join(parts), rng.choice((17, 1000, 1 << 20))
+        quick = _strings_of(data, chunk)
+        with monkeypatch.context() as patched:
+            patched.setattr(strings_module, "_is_quiet", lambda run, least: False)
+            patched.setattr(strings_module, "_REMEMBERED", 0)
+            assert _strings_of(data, chunk) == quick, number
+
+
+def test_every_string_with_something_in_it_is_read():
+    assert not any(strings_module._is_quiet(text, 24) for text in _SAID)
+    assert not any(strings_module._is_quiet(name.encode() + end, 24) for name in apis.STRING_INDEX
+                   for end in (b"", b"A", b"W", b"_A", b"_W"))
+    for name in apis.STRING_INDEX:
+        assert not strings_module._is_quiet(b"?" + apis.display(name).encode() + b"@@YAX", 24)
+    assert sum(strings_module._is_quiet(text, 24) for text in _UNSAID) >= 10
+
+
+def test_a_secret_that_is_there_twice_is_found_twice():
+    secret = b"AKIA" + b"QWERTYUIOPASDFGH"
+    found, _ = _strings_of(b"\0".join([secret, b"C:\\a\\b.h"] * 2 + [b""]), 1000)
+    assert [c["offset"] for c in found["secrets"]["candidates"]] == [0, 30]
+    assert found["windows_paths"] == ["C:\\a\\b.h"] and found["ascii_count"] == 4
+
+
+def test_the_wide_pattern_finds_what_the_plain_one_does():
+    plain = re.compile(rb"(?<![\x20-\x7e])(?:[\x20-\x7e]\x00){4,}")
+    extractor = strings_module.StringsExtractor()
+    extractor.begin(None, {"size": 1, "family": "pe", "header": b""}, {**DEFAULT_CONFIG, "strings_min_length": 4})
+    rng = random.Random(91)
+    for _ in range(400):
+        data = bytes(rng.choice((0, 0, 0, 65, 66, 32, 200, 10)) for _ in range(rng.randrange(400)))
+        assert [m.span() for m in extractor._wide_re.finditer(data)] == [m.span() for m in plain.finditer(data)]
+
+
+def test_the_table_of_terms_gives_the_same_number():
+    rng = random.Random(92)
+    for total in (1, 2, 255, 4096, 8192, 8193, 20_000):
+        for _ in range(20):
+            counts = [0] * 256
+            for _ in range(total if total < 3000 else 3000):
+                counts[int(rng.random() ** 3 * 256)] += 1
+            left = total - sum(counts)
+            counts[rng.randrange(256)] += left
+            assert entropy_from_counts(counts, total) == \
+                -sum((c / total) * math.log2(c / total) for c in counts if c) + 0.0
+
+
+@needs_pefile
+def test_a_program_that_was_read_leaves_nothing_behind(write, monkeypatch):
+    """Its objects refer to one another, so without a word they stay until
+    Python looks for such, and it is not made to look after each one."""
+    import weakref
+    kept, looked = [], []
+
+    class Watched(pe_module._pefile.PE):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            kept.append((weakref.ref(self), self.__data__))
+    monkeypatch.setattr(pe_module._pefile, "PE", Watched)
+    path = write("a.exe", _HELD)
+    gc.disable()
+    try:
+        monkeypatch.setattr(gc, "collect", lambda *a: looked.append(1))
+        analyse(path)
+        assert kept[0][0]() is None and kept[0][1].closed and not looked
+    finally:
+        gc.enable()
+    path.unlink()
+
+
+def _analyses(monkeypatch):
+    done, real = [], pipeline_module.analyse
+
+    def counted(path, *args, **kwargs):
+        done.append(Path(path).name)
+        return real(path, *args, **kwargs)
+    monkeypatch.setattr(pipeline_module, "analyse", counted)
+    return done
+
+
+def test_the_same_file_twice_is_analysed_once_and_reported_for_both(write, monkeypatch):
+    inner = _zip_bytes([("deep.exe", _HELD), ("note.txt", _TEXT)])
+    files = [("x86/a.zip", inner), ("x64/a.zip", inner), ("x64/b.zip", inner), ("x64/a.txt", b"one"), ("x86/a.txt", b"two")]
+    path = write("a.zip", _zip_bytes(files))
+    done = _analyses(monkeypatch)
+    report = pipeline_module.analyse(path)
+    assert [c.path for c in report.children] == ["a.zip!/" + name for name, _ in files]
+    assert done.count("a.zip") == 2         # the outer one, and one of the two
+    assert done.count("b.zip") == 1 and done.count("a.txt") == 2 and done.count("deep.exe") == 2
+    first, second, third = report.children[:3]
+    same = lambda r: [r.severity, r.filename, r.data["hashes"], r.findings, [c.path for c in r.children]]
+    assert same(first) == same(second) and third.filename == "b.zip"
+    assert [c.path for c in third.children] == ["b.zip!/deep.exe", "b.zip!/note.txt"]
+    assert [e["bytes_staged"] for e in report.data["archive"]["entries"][:3]] == [len(inner)] * 3
+    json.dumps(report.to_dict())
+
+
+def test_a_repeated_file_does_not_use_up_the_budget(write):
+    big = random.Random(93).randbytes(50_000)
+    files = [(f"{n}/same.bin", big) for n in range(9)] + [("setup.exe", _HELD)]
+    config = {**DEFAULT_CONFIG, "archive_max_total_bytes": 120_000}
+    report = analyse(write("a.tar", _tar_bytes(files)), config=config)
+    assert len(report.children) == 10 and not report.data["archive"]["truncated"]
+    assert not any(key.startswith("_") for key in report.data["archive"])
+
+
+def test_a_file_seen_at_another_depth_is_looked_at_again(write):
+    """What it came to there can depend on how deep it was, and where it was
+    unpacked there is deleted by now."""
+    files = [("a.zip", _zip_bytes([("1/same.txt", _TEXT), ("2/same.txt", _TEXT)])), ("b.zip", _zip_bytes([("c.zip", _zip_bytes([("same.txt", _TEXT)]))]))]
+    report = analyse(write("a.zip", _zip_bytes(files)))
+    assert not report.is_unfinished
+    assert [r.filename for r in _all_reports(report)].count("same.txt") == 3
+
+
+def test_what_an_installer_has_twice_is_given_room_once(write):
+    big = random.Random(94).randbytes(40_000)
+    files = [("same.bin", big), ("a.txt", _TEXT), ("same.bin", big), ("setup.exe", _HELD), ("same.bin", big),
+             ("other.bin", big[:20_000])]
+    report = analyse(write("a.exe", _inno(files, solid=False)),
+                     config={**DEFAULT_CONFIG, "archive_max_total_bytes": 100_000})
+    archive = report.data["archive"]
+    assert not archive["truncated"] and archive["member_count"] == 8
+    assert [c.filename for c in report.children].count("same.bin") == 1
+    assert _sha256_of(_HELD) in {c.data["hashes"]["sha256"] for c in report.children}
+    assert sum(bool(e.get("repeated")) for e in archive["entries"]) == 2
+
+
+def test_a_repeated_file_that_is_gone_is_said_to_be(write, monkeypatch):
+    """The first of the two is what is left on the disk, until it is not."""
+    real = pipeline_module.analyse
+
+    def taken(path, *args, **kwargs):
+        if Path(path).name == "same.bin":
+            Path(path).unlink()
+            raise PermissionError(13, "an antivirus has it")
+        return real(path, *args, **kwargs)
+    monkeypatch.setattr(pipeline_module, "analyse", taken)
+    report = pipeline_module.analyse(write("a.zip", _zip_bytes([("a/same.bin", _TEXT), ("b/same.bin", _TEXT)])))
+    assert not report.children and len(report.unfinished) == 2
