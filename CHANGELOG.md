@@ -1,5 +1,33 @@
 # Changelog
 
+## Version 0.7.45 - envelopes Shadowfax can read
+
+Shadowfax refused every envelope maltriage wrote: "unsupported envelope version
+'0.2'". maltriage wrote a draft of its own while Shadowfax and ai-recon-agent
+settled on Findings Envelope 1.0. It writes 1.0 now.
+
+**If something of yours reads `--envelope`, its fields have moved:**
+
+| Before | Now |
+|---|---|
+| `emitter.name` | `source.tool` |
+| `observed_at` | `generated`, in UTC with a `Z` |
+| `summary` | `title` |
+| `evidence`, a list | `evidence`, one line; the list is `data.observations` |
+| `source` of a finding | `data.extractor` |
+| `discriminator` | `data.discriminator` |
+| `mitre`, a list | `mitre`, one string; the list is `data.mitre` |
+
+- **Every finding has an `id`**, the same in every scan of the same file, so
+  Shadowfax knows one it was given before.
+- `severity`, `contains`, `contained_in` and `incomplete` are still written.
+  Shadowfax passes over them.
+- Still no path and no filename.
+- The tests give what is written to Shadowfax's own validator, and CI runs them
+  with a checkout of it.
+
+Reports, findings and exit codes are the same.
+
 ## Version 0.7.44 - large installers, quicker
 
 The slowest installers took most of a minute since their files are opened. Four

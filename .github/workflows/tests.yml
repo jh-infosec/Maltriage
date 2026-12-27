@@ -43,6 +43,29 @@ jobs:
       - run: python -m pip install ".[${{ matrix.extras }}]"
       - run: python -m pytest tests -q
 
+  # What maltriage writes, given to the tool that reads it. Without a checkout
+  # of Shadowfax these tests are skipped, which is how the two came apart.
+  shadowfax:
+    name: envelopes, read by Shadowfax
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: jh-infosec/Shadowfax
+          path: shadowfax-checkout
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install ".[all,test]"
+      - run: python -m pytest tests -q -k "shadowfax or envelope"
+        env:
+          SHADOWFAX_REPO: ${{ github.workspace }}/shadowfax-checkout
+
   distributions:
     name: ${{ matrix.image }}
     runs-on: ubuntu-latest

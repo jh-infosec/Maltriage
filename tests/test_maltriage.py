@@ -28,6 +28,7 @@ import re
 import shlex
 import statistics
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -3699,8 +3700,8 @@ def test_the_envelope_carries_no_extraction_data(write):
     report = analyse(write("a.elf", body))
     envelope = to_envelope(report)
     assert "data" not in envelope
-    assert set(envelope) == {"envelope_version", "emitter", "subject",
-                             "observed_at", "severity", "findings", "incomplete"}
+    assert set(envelope) == {"envelope_version", "generated", "source", "subject",
+                             "severity", "findings", "incomplete"}
     assert "libc.so.6" not in json.dumps(envelope["findings"])
 
 
@@ -3828,7 +3829,9 @@ def test_evidence_never_carries_what_was_found(write):
     secret = "https://intranet.example.com/token/AKIAIOSFODNN7EXAMPLE"
     body = b"\x00" + secret.encode() + b"\x00"
     envelope = _envelope(write("a.bin", body))
-    evidence = [e for f in envelope["findings"] for e in f["evidence"]]
+    evidence = [[f["evidence"], f["data"]] for f in envelope["findings"]
+                if f["data"]["observations"]]
+    assert evidence
     assert "AKIAIOSFODNN7EXAMPLE" not in json.dumps(evidence)
     assert secret not in json.dumps(evidence)
 
@@ -3843,8 +3846,8 @@ def test_a_yara_match_carries_offsets_and_not_bytes(write):
     matches = [f for f in envelope["findings"] if f["key"] == "yara_match"]
     assert matches, "expected embedded_pe_header to fire on a PE inside a PDF"
     for match in matches:
-        assert match["discriminator"], "a rule name is what makes the key bounded"
-        names = {e["name"] for e in match["evidence"]}
+        assert match["data"]["discriminator"], "a rule name is what makes the key bounded"
+        names = {e["name"] for e in match["data"]["observations"]}
         assert "first_offset" in names and "string_count" in names
         assert "matched_data" not in names and "bytes" not in names
 
@@ -3857,7 +3860,7 @@ def test_a_bounded_key_set_keeps_its_detail_in_the_discriminator(write):
     envelope = _envelope(write("a.bin", body))
     capabilities = [f for f in envelope["findings"] if f["key"] == apis.FINDING_KEY]
     assert len(capabilities) == 2
-    assert {f["discriminator"] for f in capabilities} == {
+    assert {f["data"]["discriminator"] for f in capabilities} == {
         "process_injection", "anti_analysis"}
     assert all(f["key"] == apis.FINDING_KEY for f in capabilities)
 
@@ -3901,7 +3904,8 @@ def test_the_one_finding_that_earns_a_technique(write):
     `invoice.pdf`."""
     envelope = _envelope(write("invoice.pdf", b"MZ" + b"\x00" * 512))
     mismatch = next(f for f in envelope["findings"] if f["key"] == "extension_mismatch")
-    assert mismatch["mitre"] == [attack.MASQUERADE_FILE_TYPE]
+    assert mismatch["mitre"] == "T1036.008 - Masquerade File Type"
+    assert mismatch["data"]["mitre"] == [attack.MASQUERADE_FILE_TYPE]
     assert attack.describe(attack.MASQUERADE_FILE_TYPE)["name"] == "Masquerade File Type"
 
 
@@ -7520,7 +7524,7 @@ def test_the_cli_writes_an_envelope_for_every_member(write, tmp_path):
     assert code == cli.EXIT_FINDINGS
     assert len(lines) == 3
     assert lines[0]["severity"] == "high"
-    assert all(line["envelope_version"] == "0.2" for line in lines)
+    assert all(line["envelope_version"] == "1.0" for line in lines)
     assert all(line["subject"].get("contained_in") == lines[0]["subject"]["id"]
                for line in lines[1:])
 
@@ -18339,3 +18343,141 @@ def test_a_repeated_file_that_is_gone_is_said_to_be(write, monkeypatch):
     monkeypatch.setattr(pipeline_module, "analyse", taken)
     report = pipeline_module.analyse(write("a.zip", _zip_bytes([("a/same.bin", _TEXT), ("b/same.bin", _TEXT)])))
     assert not report.children and len(report.unfinished) == 2
+
+
+# v0.7.45: Findings Envelope 1.0, the format Shadowfax reads.
+#
+# The emitter had tests of its own while the consumer refused all it wrote:
+# they compared maltriage with maltriage's idea of the format. So the rules
+# are written out here as Shadowfax states them, and where a checkout of
+# Shadowfax is at hand its own validator is asked too.
+
+def _assert_is_1_0(envelope):
+    assert envelope["envelope_version"] == "1.0"
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", envelope["generated"])
+    assert envelope["source"]["tool"] == "maltriage" and envelope["source"]["version"]
+    assert envelope["subject"]["kind"] == "file"
+    assert isinstance(envelope["subject"]["id"], str) and envelope["subject"]["id"]
+    assert "label" not in envelope["subject"], "the label of a file is its name"
+    ids = [f["id"] for f in envelope["findings"]]
+    assert len(ids) == len(set(ids))
+    for finding in envelope["findings"]:
+        assert re.fullmatch(r"[0-9a-f]{16}", finding["id"])
+        assert re.fullmatch(r"[a-z][a-z0-9_]*", finding["key"])
+        assert finding["severity"] in SEVERITIES
+        for field in ("title", "evidence"):
+            assert isinstance(finding[field], str) and finding[field].strip(), field
+        assert isinstance(finding["validated"], bool)
+        assert isinstance(finding["data"], dict)
+        if "mitre" in finding:
+            assert re.match(r"T\d{4}(\.\d{3})? - \w", finding["mitre"])
+
+
+def _envelopes_of_many_kinds(write):
+    bodies = {
+        "invoice.pdf": build_pe(), "header.pdf": b"MZ" + b"\x00" * 512,
+        "a.elf": build_elf(needed=["libc.so.6"], runpath="/tmp/x"),
+        "random.bin": os.urandom(65536), "a.txt": _LETTER,
+        "strings.bin": b"\x00https://example.com/x\x00VirtualAllocEx\x00WriteProcessMemory\x00",
+        "carrier.pdf": b"%PDF-1.4\n" + build_pe() + b"\n%%EOF\n",
+        "outer.zip": _zip_bytes([("inner.zip", _zip_bytes([("invoice.pdf", _PE_BYTES)])),
+                                 ("../../up.exe", _HELD)]),
+    }
+    return envelope_module.to_envelopes([analyse(write(n, b)) for n, b in bodies.items()])
+
+
+def test_what_is_written_is_envelope_1_0(write):
+    envelopes = _envelopes_of_many_kinds(write)
+    assert len(envelopes) > 8 and any(e["findings"] for e in envelopes)
+    for envelope in envelopes:
+        _assert_is_1_0(json.loads(json.dumps(envelope)))
+
+
+def test_an_id_is_made_the_way_the_specification_says(write):
+    envelope = to_envelope(analyse(write("invoice.pdf", b"MZ" + b"\x00" * 512)))
+    finding = next(f for f in envelope["findings"] if f["key"] == "extension_mismatch")
+    raw = f"maltriage|{envelope['subject']['id']}|extension_mismatch|{finding['data']['discriminator']}"
+    assert finding["id"] == hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def test_a_second_scan_gives_every_finding_the_same_id(write):
+    """What lets a consumer skip a file it was given yesterday. The name and
+    the place of the file are no part of it."""
+    first = to_envelope(analyse(write("invoice.pdf", _PE_BYTES)))
+    again = to_envelope(analyse(write("statement.pdf", _PE_BYTES)))
+    assert first["findings"]
+    assert [f["id"] for f in first["findings"]] == [f["id"] for f in again["findings"]]
+
+
+def test_two_findings_of_one_kind_have_two_ids():
+    """One id used twice has the whole envelope refused."""
+    report = Report(path="/x/a.bin", filename="a.bin", size_bytes=1)
+    report.data["hashes"] = {"sha256": "00" * 32}
+    report.findings = [mk_finding("pe", "no_imports", text) for text in ("one", "two", "three")]
+    envelope = to_envelope(report)
+    _assert_is_1_0(envelope)
+    assert [f["title"] for f in envelope["findings"]] == ["one", "two", "three"]
+
+
+def test_a_file_that_could_not_be_hashed_still_has_an_id():
+    def unread(path):
+        return to_envelope(Report(path=path, filename="a.bin", size_bytes=1,
+                                  errors={"hashes": "PermissionError: no"}))
+    one, two = unread("/home/someone/a.bin"), unread("/home/someone/b.bin")
+    _assert_is_1_0(one)
+    assert one["subject"]["id"].startswith("unhashed:")
+    assert one["subject"]["id"] != two["subject"]["id"]
+    assert "someone" not in json.dumps(one) and one["incomplete"]
+
+
+def test_a_rule_with_two_techniques_names_the_first_and_keeps_both():
+    report = Report(path="/x/a.bin", filename="a.bin", size_bytes=1)
+    report.data["hashes"] = {"sha256": "00" * 32}
+    report.findings = [mk_finding("yara", "yara_match", "matched", mitre=["T1055", "T1106"])]
+    finding = to_envelope(report)["findings"][0]
+    assert finding["mitre"] == "T1055 - Process Injection"
+    assert finding["data"]["mitre"] == ["T1055", "T1106"]
+
+
+def _shadowfax() -> Path | None:
+    """A checkout of Shadowfax: named by SHADOWFAX_REPO, or beside this one."""
+    named = os.environ.get("SHADOWFAX_REPO")
+    if named:
+        assert (Path(named) / "envelope.py").is_file(), f"no Shadowfax at SHADOWFAX_REPO={named}"
+        return Path(named).resolve()
+    beside = Path(__file__).resolve().parents[2]
+    return next((beside / name for name in ("Shadowfax", "shadowfax", "SHADOWFAX")
+                 if (beside / name / "envelope.py").is_file()), None)
+
+
+_ASK_SHADOWFAX = """
+import json, sys
+import detectors, envelope
+for line in sys.stdin:
+    envelope.validate(json.loads(line), detectors.NATIVE_CATEGORIES,
+                      reserved_tools=frozenset({detectors.TOOL_NAME}))
+    print("accepted")
+"""
+
+
+@pytest.mark.skipif(_shadowfax() is None, reason="no checkout of Shadowfax beside this one")
+def test_shadowfax_accepts_what_is_written(write):
+    """Shadowfax's own validator, in a process of its own because its modules
+    have bare names and one of them is called `envelope` as well."""
+    envelopes = _envelopes_of_many_kinds(write)
+    asked = subprocess.run([sys.executable, "-c", _ASK_SHADOWFAX], cwd=_shadowfax(),
+                           input="".join(json.dumps(e) + "\n" for e in envelopes),
+                           capture_output=True, text=True, timeout=60)
+    assert asked.returncode == 0, asked.stderr
+    assert asked.stdout.split() == ["accepted"] * len(envelopes)
+
+
+@pytest.mark.skipif(_shadowfax() is None, reason="no checkout of Shadowfax beside this one")
+def test_no_key_belongs_to_a_shadowfax_detector():
+    """Shadowfax refuses a finding that uses the name of one of its own."""
+    asked = subprocess.run(
+        [sys.executable, "-c", "import detectors; print(*detectors.NATIVE_CATEGORIES)"],
+        cwd=_shadowfax(), capture_output=True, text=True, timeout=60)
+    assert asked.returncode == 0, asked.stderr
+    theirs = set(asked.stdout.split())
+    assert theirs and not theirs & _every_finding_key()

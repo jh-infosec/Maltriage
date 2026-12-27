@@ -1,11 +1,12 @@
 """
 Findings envelope emit.
 
-Converts a `Report` into the interchange format described in
-`findings-envelope.md`, which is what maltriage hands to a tool that did not
-produce the findings and does not know what a PE section is.
+Converts a `Report` into Findings Envelope 1.0, which is what maltriage hands
+to a tool that did not produce the findings and does not know what a PE
+section is. The contract is `findings-envelope.md` in the Shadowfax
+repository. The file of that name here says how maltriage fills it in.
 
-Read that document for the shape and for why each field is there. This module
+Read those for the shape and for why each field is there. This module
 is the serialiser, and what it adds is three rules the document states and the
 code has to enforce:
 
@@ -33,24 +34,29 @@ a sample.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import attack
 from .models import Report
 
-#: The version of `findings-envelope.md` this emitter writes to. Moves
-#: independently of `SCHEMA_VERSION`: one tracks what a maltriage report looks
-#: like, the other tracks what three tools have agreed to say to each other,
-#: and they change for different reasons.
+#: The version of the shared format this emitter writes. Moves independently
+#: of `SCHEMA_VERSION`: one tracks what a maltriage report looks like, the
+#: other tracks what three tools have agreed to say to each other, and they
+#: change for different reasons.
 #:
-#: 0.2 changed what `severity` means for a container, and so it is a new
-#: version rather than a quiet fix: the specification tells a consumer to
-#: reject a version it does not recognise, which is exactly right for a
-#: consumer that would otherwise read a container's `info` as "examined,
-#: nothing found" when a member was `high`.
-ENVELOPE_VERSION = "0.2"
+#: Until v0.7.45 this was 0.2, a draft of maltriage's own. Shadowfax and
+#: ai-recon-agent had settled on 1.0 by then, so Shadowfax refused every
+#: envelope this module wrote.
+ENVELOPE_VERSION = "1.0"
+
+#: `source.tool`, and the first part of every finding id. Changing it changes
+#: every id, and a consumer would take each finding for a new one.
+TOOL = "maltriage"
 
 #: Findings whose substance is a string the subject supplied. Nothing was
 #: tested to produce these, so `validated` is false: the emitter transcribed
@@ -114,9 +120,34 @@ def envelopes_for(report: Report):
             yield envelope
 
 
-def _subject_id(report: Report) -> str | None:
+def _subject_id(report: Report) -> str:
+    """The content address, algorithm included in the string so that the id is
+    a single comparable token.
+
+    1.0 requires an id, and a file that could not be hashed has none. It gets
+    one that says so and is never the same twice: `errors` says why there is
+    no hash, and two files nobody could read must not be taken for one.
+    """
     sha256 = (report.data.get("hashes") or {}).get("sha256")
-    return f"sha256:{sha256}" if sha256 else None
+    if sha256:
+        return f"sha256:{sha256}"
+    seed = f"{report.path}|{report.analyzed_at}"
+    return "unhashed:" + hashlib.sha256(seed.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def finding_id(subject_id: str, key: str, discriminator: str = "") -> str:
+    """The id rule of the specification: the same finding in the same file has
+    the same id in every scan, so a consumer knows it when it comes again."""
+    raw = f"{TOOL}|{subject_id}|{key}|{discriminator}"
+    return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _utc(stamp: str) -> str:
+    """The report's time as 1.0 wants it: UTC, with a Z."""
+    when = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def to_envelope(report: Report) -> dict[str, Any]:
@@ -128,17 +159,17 @@ def to_envelope(report: Report) -> dict[str, Any]:
     propagating property, and this asked something else, so the three
     disagreed about the same file. `contains` names the members whose
     envelopes explain a severity that this one's findings do not.
+
+    `severity`, `incomplete`, `contains` and what `subject` has beyond `kind`
+    and `id` are maltriage's own additions. 1.0 does not name them and its
+    consumers pass over what they do not know. `subject.label` is optional
+    there and is left out here, because the label of a file is its name.
     """
-    hashes = report.data.get("hashes") or {}
     filetype = report.data.get("filetype") or {}
-    sha256 = hashes.get("sha256")
+    subject_id = _subject_id(report)
 
     subject: dict[str, Any] = {
-        # A content address, algorithm included in the string so the id is a
-        # single comparable token. Absent only if hashing itself failed, in
-        # which case `incomplete` says so and the subject cannot be correlated
-        # - which is the honest answer rather than a fabricated one.
-        "id": f"sha256:{sha256}" if sha256 else None,
+        "id": subject_id,
         "kind": "file",
         "size_bytes": report.size_bytes,
     }
@@ -149,13 +180,21 @@ def to_envelope(report: Report) -> dict[str, Any]:
         # guess as an identification.
         subject["media_type"] = family
 
-    findings = [_finding(f, report) for f in report.findings]
+    # An id is made of the key and the discriminator, and a file can have two
+    # findings with the same of both. The second is numbered: a consumer
+    # refuses a whole envelope over one id used twice.
+    findings, seen = [], {}
+    for finding in report.findings:
+        which = (finding["key"], finding.get("discriminator") or "")
+        seen[which] = seen.get(which, 0) + 1
+        discriminator = which[1] if seen[which] == 1 else f"{which[1]}#{seen[which]}"
+        findings.append(_finding(finding, report, subject_id, discriminator))
 
     envelope = {
         "envelope_version": ENVELOPE_VERSION,
-        "emitter": {"name": "maltriage", "version": _version()},
+        "generated": _utc(report.analyzed_at),
+        "source": {"tool": TOOL, "version": _version()},
         "subject": subject,
-        "observed_at": report.analyzed_at,
         "severity": report.severity,
         "findings": findings,
         "incomplete": _incomplete(report),
@@ -214,37 +253,48 @@ def _scrub(text: str, report: Report) -> str:
     return text
 
 
-def _finding(finding: dict[str, Any], report: Report) -> dict[str, Any]:
-    summary, evidence = finding["detail"], list(finding.get("evidence") or [])
-    for item in [e for e in evidence if e.get("name") == "entry_name"]:
+def _finding(finding: dict[str, Any], report: Report, subject_id: str,
+             discriminator: str) -> dict[str, Any]:
+    title, observations = finding["detail"], list(finding.get("evidence") or [])
+    for item in [e for e in observations if e.get("name") == "entry_name"]:
         # The name of a file in an archive: a filename all the same, and it
         # went out until v0.7.42 when it tried to leave the archive.
-        evidence.remove(item)
-        summary = summary.replace(repr(item["value"]), "<file>")
-    out: dict[str, Any] = {
-        "key": finding["key"],
-        "source": finding["extractor"],
-        "severity": finding["severity"],
-        "validated": _validated(finding, report),
-        "summary": summary,
+        observations.remove(item)
+        title = title.replace(repr(item["value"]), "<file>")
+    data: dict[str, Any] = {
+        "extractor": finding["extractor"],
         # Empty means this site has not been taught to supply evidence yet,
         # not that there is none. `findings-envelope.md` says so explicitly,
         # because a consumer treating `[]` as a weaker finding would be
         # reading a fact about this codebase as a fact about the sample.
-        "evidence": evidence,
+        "observations": observations,
     }
-    discriminator = finding.get("discriminator")
-    if discriminator:
+    if finding.get("discriminator"):
         # Present only when the key alone does not identify what was found.
         # This is what makes a bounded key set survivable: the detail that
         # would otherwise want its own key goes here.
-        out["discriminator"] = discriminator
+        data["discriminator"] = finding["discriminator"]
+    out: dict[str, Any] = {
+        "id": finding_id(subject_id, finding["key"], discriminator),
+        "key": finding["key"],
+        "severity": finding["severity"],
+        "title": title,
+        # 1.0 wants one string and does not take an empty one. Without
+        # observations it is the title, which an extractor wrote from what it
+        # read and no model had a part in.
+        "evidence": ", ".join(f"{e['name']}={e['value']}" for e in observations) or title,
+        "validated": _validated(finding, report),
+        "data": data,
+    }
     # Carried when the finding earned one, absent when it did not, and absent
     # is the common case: exactly one finding key maps on maltriage's own
     # account. `attack.py` records the rule and the findings it disqualifies,
     # and `mk_finding` has already refused any id the registry does not know.
     if finding.get("mitre"):
-        out["mitre"] = list(finding["mitre"])
+        # 1.0 has room for one. A YARA rule can name more, so all are in `data`.
+        first = finding["mitre"][0]
+        out["mitre"] = f"{first} - {attack.TECHNIQUES[first]['name']}"
+        data["mitre"] = list(finding["mitre"])
     return out
 
 

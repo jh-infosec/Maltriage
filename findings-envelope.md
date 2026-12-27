@@ -1,75 +1,52 @@
-# Findings Envelope 0.2
+# Findings Envelope 1.0, as maltriage writes it
 
-A wire format for one tool's findings about one subject, meant to be read by a
-tool that did not produce them.
+One tool's findings about one subject, meant to be read by a tool that did not
+produce them.
 
-This document is a **draft written from the constraints recorded in
-`ROADMAP.md`**, not a recovered original. The Findings Envelope 1.0 notes that
-this project's roadmap has referred to since v0.4 were pasted into a
-conversation and never written to a file, so the reference pointed at nothing.
-What follows keeps every constraint the roadmap records, settles the questions
-it left open, and adds one field it did not mention. maltriage is the first
-emitter, so this shape is a proposal that claude-recon-agent and Shadowfax
-should argue with rather than a contract they are bound by.
+**The contract is `findings-envelope.md` in the Shadowfax repository.** This
+document says how maltriage fills it in, what it adds, and why. Where the two
+disagree, that one is right.
 
-`envelope_version` is `0.2` and moves independently of maltriage's
-`SCHEMA_VERSION`. Two different things change for two different reasons: the
-schema version tracks what a maltriage report looks like, the envelope version
-tracks what three tools have agreed to say to each other.
+Until v0.7.45 maltriage wrote a draft of its own, 0.2. Shadowfax and
+ai-recon-agent settled on 1.0 in the meantime, and Shadowfax refused every
+envelope maltriage wrote. Nothing noticed, because each side was tested against
+its own idea of the format. The tests now ask Shadowfax's own validator.
 
-**0.2 changed what `severity` means for a container, and added two fields.**
-In 0.1 an archive was one envelope whose `severity` was the worst of its own
-findings, and the emitter wrote nothing for its members. A ZIP carrying a
-disguised executable therefore produced one envelope reading `info` with no
-findings, which this document defines as "examined, nothing found", while the
-scan that produced it failed on exactly that file. An external review caught
-it; the emitter's own exit code and corpus harness had already been corrected
-for the same mistake, and this was the third place it lived. Because a 0.1
-consumer reading a 0.2 container would believe the old meaning, the version
-moved rather than the fix landing quietly, and this document's own rule is
-that a consumer rejects a version it does not recognise.
-
-
-## Why it exists
-
-Three tools produce findings about things - maltriage about files,
-claude-recon-agent about hosts and web applications, Shadowfax about actors and
-sessions. Each has its own report format and should keep it. What they need in
-common is a way to hand a finding to something that did not produce it, so that
-Shadowfax can ingest a maltriage result without knowing what a PE section is.
-
-The envelope is that handoff. It is deliberately smaller than any of the three
-native formats, and converting to it is lossy on purpose.
+`envelope_version` moves independently of maltriage's `SCHEMA_VERSION`: one is
+what the tools have agreed to say to each other, the other is what a maltriage
+report looks like.
 
 
 ## Shape
 
 ```json
 {
-  "envelope_version": "0.2",
-  "emitter": {"name": "maltriage", "version": "0.4.0"},
+  "envelope_version": "1.0",
+  "generated": "2026-12-26T14:04:12Z",
+  "source": {"tool": "maltriage", "version": "0.7.45"},
   "subject": {
     "id": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "kind": "file",
     "size_bytes": 40960,
     "media_type": "pe"
   },
-  "observed_at": "2026-09-04T11:04:12+00:00",
   "severity": "medium",
   "findings": [
     {
+      "id": "4c1f8a02b3d7e619",
       "key": "section_entropy_high",
-      "source": "pe",
       "severity": "medium",
+      "title": "section .text has entropy 7.98, 0.99 of what random data of that length reaches",
+      "evidence": "section=.text, entropy=7.98",
       "validated": true,
-      "discriminator": ".text",
-      "summary": "section .text has entropy 7.98, 0.99 of what random data of that length reaches",
-      "evidence": [
-        {"name": "section", "value": ".text"},
-        {"name": "entropy", "value": 7.98},
-        {"name": "expected_random_entropy", "value": 8.0},
-        {"name": "scored_bytes", "value": 16384}
-      ]
+      "data": {
+        "extractor": "pe",
+        "discriminator": ".text",
+        "observations": [
+          {"name": "section", "value": ".text"},
+          {"name": "entropy", "value": 7.98}
+        ]
+      }
     }
   ],
   "incomplete": [
@@ -79,135 +56,50 @@ native formats, and converting to it is lossy on purpose.
 ```
 
 
-## Fields
+## How maltriage fills in 1.0
 
-### `envelope_version` (required, string)
+- **`generated`** is when the file was looked at, in UTC.
+- **`subject.id`** is the content hash. A file that could not be hashed gets
+  `unhashed:` and a value that is never the same twice, because 1.0 requires an
+  id and two unread files are not one file.
+- **`subject.label`** is optional in 1.0 and is **never written**. The label of a
+  file is its name, and `Q3-payroll-hendricks.xlsx` is a leak. There is no path
+  either. The cost is accepted: a consumer sees hashes, and matching one to a
+  file on disk is the caller's job.
+- **`id`** follows the rule of the specification, so the same file has the same
+  ids in every scan. Where a file has two findings with one key and one
+  discriminator, the second is numbered (`#2`) before it is hashed, because a
+  consumer refuses a whole envelope over an id used twice.
+- **`key`** comes from a bounded set. Every YARA match is `yara_match` and every
+  capability `api_capability`; which one it was is `data.discriminator`.
+- **`severity`** is maltriage's opinion against its own gate. It does not write
+  `critical`.
+- **`evidence`** is the observations as one line, or the title where there are
+  none yet. `data.observations` has them as `{"name", "value"}` pairs.
+- **`mitre`** is one string, `T1036.008 - Masquerade File Type`. A YARA rule can
+  name more than one: the first is here and all are in `data.mitre`.
+- **`data.extractor`** is the part of maltriage that found it.
 
-The version of this document that the emitter wrote to. Consumers reject what
-they do not recognise rather than guessing.
 
-### `emitter` (required, object)
+## What maltriage adds
 
-`name` and `version`. A finding is a claim, and a claim has an author. An
-ingesting tool needs this to apply per-source trust, to reproduce a result and
-to know which emitter to blame.
+1.0 does not name these. Its consumers pass over what they do not know, so a
+reader has to look for them on purpose. **Shadowfax does not keep them.**
 
-### `subject` (required, object)
-
-What the findings are about.
-
-- `id` (required) - a content address, `"<algorithm>:<hex>"`. The algorithm is
-  in the string rather than in a sibling field so that the id is a single
-  comparable token.
-- `kind` (required) - `"file"`, and later `"host"`, `"endpoint"`, `"actor"`.
-  The consumer needs this before it can decide what an id means.
-- `size_bytes`, `media_type` (optional) - descriptive, never authoritative.
-  maltriage's `media_type` is its own family string (`pe`, `elf`, `pdf`),
-  which is a claim from magic bytes and not a MIME type.
-- `contained_in` (optional, 0.2) - the `id` of the subject this one was found
-  inside, present on the envelope of every archive member. Members are
-  subjects of their own, each identified by its own content hash, and emitted
-  after their container.
-
-**There is no path field, and adding one is a change to this document rather
-than a convenience.** maltriage's own `Report.path` is a resolved absolute
-path, and the safety checklist records that as carrying the directory layout
-and the username of the machine that produced it. The envelope is the artefact
-most likely to be handed to somebody else, so it is the one that must not carry
-that. A filename alone is little better: `Q3-payroll-hendricks.xlsx` is a leak.
-
-The cost is real and accepted: a directory scan produces envelopes that only a
-hash distinguishes. Correlating an envelope back to a file on disk is the
-caller's job, and the caller is the party entitled to know the path.
-
-### `observed_at` (required, string)
-
-ISO 8601, timezone-aware. When the emitter looked, not when the subject was
-created or when the envelope was ingested.
-
-### `severity` (required, string)
-
-The highest severity among this subject's `findings` **and among everything
-it contains**, so a consumer can triage a stream by its containers without
-walking every member. One of `info`, `low`, `medium`, `high`.
-
-A container whose own `findings` are empty can therefore carry `high`. The
-envelope says why in its optional **`contains`** field, a list of the member
-`id`s whose envelopes appear in the same stream with `contained_in` pointing
-back. Members are linked by content hash only: the name a member had inside
-the archive is a filename the sample chose, and this format carries none.
-
-An empty `findings` array with `severity: "info"` is still a meaningful
-message - "this was examined, everything inside it was examined, and nothing
-was found" - and is not the same as no envelope at all.
-
-### `findings` (required, array)
-
-May be empty. Each entry:
-
-- **`key`** (required) - a stable, bounded identifier for the kind of finding.
-  Bounded is the load-bearing word: a consumer must be able to enumerate the
-  keys an emitter can produce. This is why maltriage files every YARA match
-  under `yara_match` and every capability under `api_capability` rather than
-  promoting the rule or category into the key - a key set that grows when
-  somebody adds a rules file is not one a dashboard can count on.
-
-- **`source`** (required) - which component of the emitter produced it. In
-  maltriage this is the extractor name. It lets a consumer suppress a noisy
-  source without suppressing a whole tool.
-
-- **`severity`** (required) - `info`, `low`, `medium` or `high`. **Severity is
-  the emitter's opinion and the consumer is entitled to override it.** It is
-  calibrated against the emitter's own gate, not against a shared scale: what
-  maltriage calls medium means "a human should look at this file", which is
-  not what Shadowfax's medium means about an actor.
-
-- **`validated`** (required, boolean) - see below.
-
-- **`discriminator`** (optional, string) - which instance of the key. The YARA
-  rule name, the capability category, the section name. Present when the key
-  alone does not identify what was found, absent when it does. This is what
-  makes a bounded key set survivable: the detail that would otherwise want its
-  own key goes here, where a consumer can group by it without needing to know
-  it in advance.
-
-- **`summary`** (required, string) - one sentence a person can read. Prose, and
-  the only prose in the finding.
-
-- **`evidence`** (required, array) - the observations the finding rests on, as
-  `{"name": ..., "value": ...}`. May be empty.
-
-- **`mitre`** (optional, array of strings) - ATT&CK technique ids.
-
-### `incomplete` (required, array)
-
-What the emitter could not do, as `{"source", "reason"}`. May be empty.
-
-**This field is the one addition to the constraints the roadmap recorded, and
-it is not optional to the design.** maltriage's oldest rule is that a report
-must never look clean while quietly omitting the analysis nobody ran: an
-absent YARA engine, a parser that raised, a file above `max_parse_bytes`. An
-envelope carrying only findings would convert "I could not look" into "I
-looked and found nothing", which is the exact failure the tool spends its
-`report.errors` channel preventing. A consumer that ignores `incomplete` is
-free to; one that does not have it cannot tell the difference.
-
-**It covers analysis that ran and came back short, not only analysis that did
-not run.** Until maltriage 0.5.15 the emitter filled it from `report.errors`
-alone, so a parser that stopped early, which writes to its own
-`parse_errors`, was invisible here. A ZIP refused unopened for an oversized
-central directory went out as `info`, no findings, nothing incomplete: the
-very statement this section exists to prevent. The emitter now carries the
-same list its human report prints. The field's shape did not change and a
-0.2 consumer reads more entries rather than different ones, which is why the
-version did not move.
-
-**A `reason` never carries the scanning machine.** These messages were
-written for a person at that machine, and exception text quotes the file it
-failed on. The emitter removes filesystem paths, the machine's home and
-temporary directories, and the subject's own name before they cross. Only
-this field is scrubbed: a path inside `findings` is something found in the
-subject, an indicator, and removing it would destroy the finding.
+- **`severity`** on the envelope: the highest among this subject's findings **and
+  everything it contains**. A container with no findings of its own can be
+  `high`.
+- **`contains`** and **`subject.contained_in`**: the ids that link a container and
+  its members, each of which has an envelope of its own in the same stream,
+  after its container. Hashes only: the name a member had is a filename the
+  sample chose.
+- **`subject.size_bytes`**, **`subject.media_type`**: descriptive. The second is
+  maltriage's own family string and not a MIME type.
+- **`incomplete`**: what did not run or came back short, as
+  `{"source", "reason"}`. Without it "I could not look" reads as "I looked and
+  found nothing". Paths, the machine's directories and the file's own name are
+  taken out of every `reason`. Findings are not scrubbed, because a path inside
+  a sample is an indicator.
 
 
 ## `validated`
@@ -276,26 +168,12 @@ the same document. **A future emitter that does put certificate data into
 `evidence` must not name that value `validated`.**
 
 
-## `evidence`
+## `evidence` and `data.observations`
 
-Evidence is what was observed. It is not the reasoning, not the conclusion and
-not a second copy of the summary.
-
-```json
-"evidence": [
-  {"name": "entropy", "value": 7.98},
-  {"name": "scored_bytes", "value": 16384}
-]
-```
-
-The rule that decides what belongs: **an observation is something the subject
-would have to change for the value to change.** "entropy 7.98" is an
-observation. "consistent with packing" is an inference and belongs in
-`summary`, if anywhere.
-
-`{name, value}` pairs rather than a free-form object, because a consumer that
-does not know the emitter can still render, group and filter them. Values are
-JSON scalars.
+Evidence is what was observed. It is not the reasoning and not the conclusion.
+**An observation is something the subject would have to change for the value to
+change.** "entropy 7.98" is one. "consistent with packing" is an inference and
+belongs in `title`, if anywhere.
 
 ### Evidence never carries the thing it found
 
@@ -324,7 +202,7 @@ This does not forbid an evidence value that also appears in `report.data` -
 naming an observation is what evidence is. It forbids the shortcut of attaching
 the data wholesale and calling it evidence.
 
-### An empty evidence array
+### No observations
 
 Means the emitter has not been taught to supply evidence for that key yet.
 
@@ -367,35 +245,21 @@ name instead.
 
 ## What a consumer may assume
 
-- `envelope_version` is present and is the first thing to check.
 - `subject.id` is stable for identical content and is the only correlation key.
-- `key` comes from a set the emitter can enumerate on request.
+- A finding's `id` is the same in every scan of the same content.
 - Absence of a finding means the emitter did not produce one, **unless
   `incomplete` names its source**, in which case it means nothing at all.
-- `severity` is the emitter's opinion, calibrated to the emitter's own gate,
-  and it accounts for everything the subject contains.
-- Every `id` in a `contains` list has an envelope of its own in the same
-  stream, unless hashing failed, in which case that entry is `null`.
-- No field carries a secret, a credential, a matched byte or a filesystem path.
+- Every id in a `contains` list has an envelope of its own in the same stream.
+- No field carries a secret, a credential, a matched byte or a path or filename
+  of the machine that did the looking.
 
 
-## Open questions
+## One envelope a line
 
-Recorded rather than decided, because they need a second emitter to answer.
+`--envelope` writes JSON Lines, one envelope for every file and every member of
+an archive. `shadowfax ingest` takes one envelope at a time, so give it the
+lines one by one:
 
-1. **Is `key` namespaced?** `no_imports` is unambiguous within maltriage.
-   Across three tools it may not be. `maltriage/no_imports` is the obvious
-   answer and is not adopted yet, because it should be settled when the second
-   emitter arrives and can say whether it collides.
-
-2. **Should findings be able to reference each other?** `no_imports` and
-   `high_file_entropy` on the same subject are one observation, not two, and
-   an ingesting tool re-derives that relationship today.
-
-3. **Does the envelope need a signature?** It is a claim about a possibly
-   hostile artefact, travelling between tools. Nothing signs it. That is
-   acceptable while all three emitters are the same person's.
-
-4. **Batch envelopes.** One subject per envelope today. A directory scan of
-   four hundred files produces four hundred, which JSON Lines handles and a
-   consumer may not want.
+```bash
+while IFS= read -r line; do printf '%s' "$line" | shadowfax ingest -; done < out.jsonl
+```

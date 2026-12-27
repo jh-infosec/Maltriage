@@ -118,7 +118,7 @@ stays optional and off by default.
 - [x] Package layout, so a shared module has one home
 - [x] Secret engine: patterns, entropy and context (shared)
 - [x] ATT&CK technique mapping from the shared registry (shared)
-- [x] Findings envelope emit, provisional (shared)
+- [x] Findings envelope emit, provisional (shared); 1.0 since v0.7.45
 - [ ] Optional reputation enrichment, cached and rate limited
 - [ ] Offline mode
 
@@ -521,7 +521,8 @@ attacks cost it, harden it, and measure the recovery.
 ## Version 1.0
 
 - [ ] HTML report rendering via the shared renderer
-- [ ] Findings envelope 1.0, stable
+- [x] Findings envelope 1.0, the format Shadowfax reads (v0.7.45)
+- [ ] A promise that its shape has stopped moving
 - [ ] Batch corpus analysis
 - [ ] Packaged distribution
 - [ ] Continuous integration

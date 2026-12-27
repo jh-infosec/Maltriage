@@ -429,7 +429,8 @@ why not.
 
 ### envelope.py
 
-Serialises a `Report` into the interchange format in `findings-envelope.md`.
+Serialises a `Report` into Findings Envelope 1.0, whose contract is in the
+Shadowfax repository; `findings-envelope.md` here says how it is filled in.
 Lossy on purpose: `report.data` does not cross, and neither does
 `report.path`.
 
@@ -449,6 +450,11 @@ releases closing. An envelope without that field would reintroduce it at the
 exact boundary where the reader is least able to notice - a consumer
 ingesting envelopes from three tools has no way to know that one of them
 declined to parse.
+
+Until v0.7.45 it wrote a draft of its own, 0.2, which Shadowfax refused. Both
+sides had tests and none of them met, so the suite now gives what it writes to
+Shadowfax's own validator, where a checkout is beside this one or
+`SHADOWFAX_REPO` names it. CI always has one.
 
 Emitting is not analysis. This module makes no judgements, applies no
 thresholds and adds no findings. A decision that wants to live here belongs in

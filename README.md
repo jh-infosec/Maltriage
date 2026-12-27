@@ -293,7 +293,7 @@ Scan a directory into JSON Lines, one object per file
 maltriage scan ./samples --recursive --json-lines out.jsonl
 ```
 
-Write findings envelopes, the interchange format described in
+Write findings envelopes, the format Shadowfax reads, described in
 `findings-envelope.md`
 
 ```bash
@@ -310,8 +310,8 @@ first. A member is linked to its container by content hash (`contained_in`)
 and a container lists its members the same way (`contains`), so the names
 members had inside the archive never leave the machine. A container's
 `severity` counts what is inside it: a ZIP carrying a disguised executable
-reads `high` even though its own findings list is empty. That is envelope
-`0.2`; `0.1` reported such a ZIP as `info`, which is why the version moved.
+reads `high` even though its own findings list is empty. The format is
+Findings Envelope `1.0`, the one Shadowfax and ai-recon-agent use.
 
 Measure what the findings cost, against files you already know the nature of
 
