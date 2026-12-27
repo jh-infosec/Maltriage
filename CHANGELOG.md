@@ -1,5 +1,35 @@
 # Changelog
 
+## Version 0.7.47 - what self-extracting archives start
+
+A self-extracting archive can start a program the moment it is unpacked, without
+asking. That is how most installers are made, and how malware is given an
+ordinary program to arrive in. v0.7.46 said so for RAR. **`sfx_starts_by_itself`**,
+`low`, says it for the others too: how many programs, whether the window is
+hidden, and whether anything is shown at all.
+
+- **7-Zip**: the settings its module reads, `RunProgram` and `ExecuteFile`, looked
+  for where the module looks, which is anywhere in the first 2 MB. The modified
+  module most installers use can hide a window (`hidcon:`) and delete itself
+  afterwards. With no settings, 7-Zip's module starts `setup.exe`, and that is
+  said as well.
+- **IExpress**, which comes with Windows: the commands in its resources.
+- **ZIP made by WinRAR**: the script in its comment.
+
+What they say is a member, `archive settings.txt` or `package settings.txt`, and
+read like any script: a PowerShell command that downloads something and runs it
+is held as one. That works for an archive with a password too, because the
+settings are not encrypted.
+
+Checked with 7-Zip's own module and with both of the modified one, and against
+the source of the first. No real IExpress package was at hand: that part is
+written from what others have published about the format.
+
+### Small texts
+
+A file under 256 bytes is no longer called random (`high_file_entropy`). In a few
+dozen bytes hardly any letter comes twice, so an ordinary sentence was.
+
 ## Version 0.7.46 - RAR files are opened
 
 RAR is what malware is mailed in when a ZIP would be opened by the mail

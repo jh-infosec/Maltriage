@@ -231,8 +231,8 @@ def build_pe(sections=None, imports=None, overlay=b"", machine=MACHINE_I386,
     writer that packs them back to back. The size the runtime header gives
     ends where the last value does, padding after it not counted.
 
-    `resources` is a list of (type id, data) or (type id, data, name id),
-    numbered from 1 where no name is given, and adds a `.rsrc` section
+    `resources` is a list of (type id, data) or (type id, data, name), the
+    name an id or a string, numbered from 1 where none is given, and adds a `.rsrc` section
     holding a real resource directory, one name and one language per entry,
     with the data directory pointed at it.
 
@@ -531,8 +531,8 @@ def _resource_blob(rva: int, resources) -> bytes:
     per type, one language per resource, the data entries, then the data,
     8-byte aligned. Its size does not depend on `rva`, so it can be laid
     out before it is known."""
-    def directory(count: int) -> bytes:
-        return struct.pack("<IIHHHH", 0, 0, 0, 0, 0, count)
+    def directory(count: int, named: int = 0) -> bytes:
+        return struct.pack("<IIHHHH", 0, 0, 0, 0, named, count - named)
 
     types = sorted({entry[0] for entry in resources})
     members = {kind: [i for i, entry in enumerate(resources) if entry[0] == kind]
@@ -545,13 +545,25 @@ def _resource_blob(rva: int, resources) -> bytes:
         at += 16 + 8 * len(members[kind])
     languages_at = at
     entries_at = languages_at + 24 * count
-    data_at = entries_at + 16 * count
+    strings_at = entries_at + 16 * count
+    strings, string_at = b"", {}
+    for index, entry in enumerate(resources):
+        if len(entry) > 2 and isinstance(entry[2], str):
+            string_at[index] = strings_at + len(strings)
+            strings += struct.pack("<H", len(entry[2])) + entry[2].encode("utf-16-le")
+    strings += b"\x00" * (-len(strings) % 8)
+    data_at = strings_at + len(strings)
     out = directory(len(types))
     for kind in types:
         out += struct.pack("<II", kind, 0x80000000 | names_at[kind])
     for kind in types:
-        out += directory(len(members[kind]))
-        for number, index in enumerate(members[kind], start=1):
+        # Those with names come first, in the order of their names.
+        ordered = sorted([i for i in members[kind] if i in string_at], key=lambda i: resources[i][2])
+        rest = [i for i in members[kind] if i not in string_at]
+        out += directory(len(members[kind]), len(ordered))
+        for index in ordered:
+            out += struct.pack("<II", 0x80000000 | string_at[index], 0x80000000 | (languages_at + 24 * index))
+        for number, index in enumerate(rest, start=1):
             if len(resources[index]) > 2:
                 number = resources[index][2]
             out += struct.pack("<II", number, 0x80000000 | (languages_at + 24 * index))
@@ -561,7 +573,7 @@ def _resource_blob(rva: int, resources) -> bytes:
     for _, blob, *_ in resources:
         out += struct.pack("<IIII", rva + data_at + len(body), len(blob), 0, 0)
         body += blob + b"\x00" * (-len(blob) % 8)
-    return out + body
+    return out + strings + body
 
 
 # Synthetic ELF construction

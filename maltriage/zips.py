@@ -326,6 +326,7 @@ class Archive:
         self.problems: list[str] = []
         self.listed: list[Member] = []
         self.has_directory = False
+        self.comment = b""
         if read_directory:
             try:
                 with zipfile.ZipFile(handle) as archive:  # binary API
@@ -333,6 +334,7 @@ class Archive:
                                           i.file_size, i.compress_type,
                                           bool(i.flag_bits & 1), i.CRC)
                                    for i in archive.infolist()]
+                    self.comment = archive.comment
                 self.has_directory = True
             except (zipfile.BadZipFile, NotImplementedError, struct.error, ValueError,
                     IndexError, OverflowError) as exc:

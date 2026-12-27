@@ -57,7 +57,7 @@ from typing import Any
 from .base import RandomAccessExtractor
 from .config import config_bool, config_int, config_list
 from .models import machine_fault, mk_finding, reason
-from . import cab, chm, disk, inno, installers, msi, nsis, onenote, pyinstaller, rar, rtf, sevenzip, xlm, zips
+from . import cab, chm, disk, inno, installers, msi, nsis, onenote, pyinstaller, rar, resources, rtf, sevenzip, sfx, xlm, zips
 from .embedded import Decoded
 
 #: Families this extractor will open. 7z and RAR were thought to need a
@@ -814,6 +814,8 @@ class ArchiveExtractor(RandomAccessExtractor):
         if archive.has_directory and hidden:
             data["unlisted_members"] = data.get("unlisted_members", 0) + len(hidden)
         data["parse_errors"].extend(archive.problems)
+        if prefix.startswith("appended") and rar.script(archive.comment):
+            self._comment(archive.comment, staging, budget, data, prefix)
         for member in _Queue(archive.listed + hidden, budget, data,
                              unreadable=lambda m: m.encrypted):
             if budget.out_of_time() or not budget.take_listing():
@@ -1025,17 +1027,33 @@ class ArchiveExtractor(RandomAccessExtractor):
                  data: dict[str, Any], prefix: str) -> None:
         script = rar.script(comment) if prefix else {}
         if script:
-            starts = [v for k in ("setup", "presetup", "setupcode") for v in script.get(k, []) if v]
-            data["rar_script"] = {"starts": len(starts), "deletes": len(script.get("delete", [])),
-                                  "silent": script.get("silent", ["0"])[-1] not in ("", "0")}
+            data["rar_script"] = sfx.from_script(script)
+        self._text(prefix + ("archive script.txt" if script else "archive comment.txt"), comment,
+                   staging, budget, data)
+
+    def _text(self, name: str, text: bytes, staging: Path | None, budget: Budget,
+              data: dict[str, Any]) -> None:
         if budget.out_of_time() or not budget.take_listing():
             data["truncated"] = True
             return
         data["member_count"] += 1
-        name = prefix + ("archive script.txt" if script else "archive comment.txt")
-        self._stage(io.BytesIO(comment), name,
-                    {"name": name, "declared_size": len(comment), "compressed_size": None,
+        self._stage(io.BytesIO(text), name,
+                    {"name": name, "declared_size": len(text), "compressed_size": None,
                      "encrypted": False}, staging, budget, data)
+
+    def _settings(self, read, archive: int, staging: Path | None, budget: Budget,
+                  data: dict[str, Any], prefix: str) -> None:
+        """What the 7z behind a program starts, from the settings 7-Zip's
+        module reads. Read first: they are small, and say what the rest is for."""
+        found, text, is_module = sfx.seven_zip(read, archive)
+        if text or is_module:
+            # Of two in one program, the one that starts more.
+            data["sfx_settings"] = max(data.get("sfx_settings") or found, found,
+                                       key=lambda said: said["starts"])
+        if is_module and not found["starts"]:
+            data["_unsaid"] = prefix + "setup.exe"
+        if text:
+            self._text(prefix + "archive settings.txt", text, staging, budget, data)
 
     def _disk(self, path: Path, family: str, staging: Path | None, budget: Budget,
               data: dict[str, Any]) -> None:
@@ -1314,6 +1332,13 @@ class ArchiveExtractor(RandomAccessExtractor):
         found = ctx.get("resource_archives") or []
         described = []
         with path.open("rb") as handle:
+            if any(kind == "cab" for _, _, kind in found):
+                read = _reader(handle)
+                starts, text = sfx.iexpress(resources.named(read, path.stat().st_size, sfx.IEXPRESS))
+                if starts:
+                    data["sfx_settings"] = starts
+                if text:
+                    self._text("package settings.txt", text, staging, budget, data)
             for number, (offset, length, kind) in enumerate(found, start=1):
                 if data["truncated"]:
                     break
@@ -1339,7 +1364,8 @@ class ArchiveExtractor(RandomAccessExtractor):
         compressed programs. Each file is a member, named under "appended
         N.7z/", or "inside N.7z/" for one that is not behind the program."""
         described = []
-        opened = data["_opened"] = []
+        opened, looked = [], False
+        data["_opened"] = opened
         # One in a program carried whole is that program's.
         programs = [(p["offset"], p["offset"] + p["length"]) for p in ctx.get("embedded_programs") or []
                     if p["length"] and not p["key_bytes"]]
@@ -1356,7 +1382,11 @@ class ArchiveExtractor(RandomAccessExtractor):
                 short = {"7-Zip": "7z", "cabinet": "cab", "Inno Setup": "inno", "gzip": "gz",
                          "bzip2": "bz2"}.get(kind, kind.lower())
                 where = "appended" if found.first >= behind > 0 else "inside"
-                before, prefix = data["member_count"], f"{where} {number}.{short}/"
+                prefix = f"{where} {number}.{short}/"
+                if short == "7z" and not looked:
+                    looked = True
+                    self._settings(read, start, staging, budget, data, prefix)
+                before = data["member_count"]
                 try:
                     if short == "7z":
                         self._sevenzip(_Slice(handle, start, end - start), staging, budget, data,
@@ -1390,6 +1420,10 @@ class ArchiveExtractor(RandomAccessExtractor):
                                   "opened": bool(files)})
                 if files:
                     opened.append((found.first, end))
+        # What 7-Zip's module starts when nothing says what.
+        unsaid = data.pop("_unsaid", None)
+        if unsaid and any(e["name"].lower() == unsaid for e in data["entries"]):
+            data["sfx_settings"] = {**data["sfx_settings"], "starts": max(1, data["sfx_settings"]["starts"])}
         data["appended_archives"] = described
 
     def _one(self, handle, kind: str, name: str, staging: Path | None, budget: Budget,
@@ -2169,18 +2203,19 @@ def _msi_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _script_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, Any]]:
-    """What a self-extracting RAR does by itself. `low`: it is how installers
-    are made with WinRAR, and also how a program is given one to carry in
-    front of it. The script is a member, and says which."""
-    found = data.get("rar_script") or {}
+    """What a self-extracting archive does by itself. `low`: it is how a great
+    many installers are made, and also how a program is given one to carry in
+    front of it. What it says is a member, and says which."""
+    found = max((data.get("rar_script") or {}, data.get("sfx_settings") or {}),
+                key=lambda said: said.get("starts", 0))
     if not found.get("starts"):
         return []
     return [mk_finding(
         extractor, "sfx_starts_by_itself",
-        f"once unpacked the archive starts {found['starts']} program(s) or command(s) by itself"
-        + (", and shows nothing while it does" if found["silent"] else ""), "low",
+        sfx.describe(found), "low",
         evidence=[{"name": "starts", "value": found["starts"]},
-                  {"name": "silent", "value": int(found["silent"])}])]
+                  {"name": "silent", "value": int(found["silent"])}]
+        + ([{"name": "hidden", "value": 1}] if found.get("hidden") else []))]
 
 
 def _appended_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, Any]]:

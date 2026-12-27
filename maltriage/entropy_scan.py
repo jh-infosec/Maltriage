@@ -16,6 +16,11 @@ from .entropy import BYTE_VALUES, byte_counts, entropy_from_counts, ratio as _ra
 from .models import mk_finding
 from .scripts import decode
 
+#: Below this, a file is not judged as a whole: in a few dozen bytes no letter
+#: comes often, and any sentence is as random as random data. English is told
+#: from it at about 90 bytes, a line of code at about 200.
+_LEAST_FILE = 256
+
 
 # entropy
 
@@ -254,7 +259,8 @@ class EntropyExtractor(StreamExtractor):
             #: Whether the whole-file finding was withheld, and why. Withheld
             #: and silent are different things: the numbers are still here.
             "whole_file_finding_withheld": (
-                "compressed format" if self._compressed_container else None),
+                "compressed format" if self._compressed_container else
+                "too small to tell" if self._size < _LEAST_FILE else None),
             "members_analysed": self._members_analysed,
             #: Hot windows outside every region the format declares, or
             #: `None` when it declares none.

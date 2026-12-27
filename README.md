@@ -86,6 +86,8 @@ It never claims a file is malicious. It ranks a queue.
   MSI packages too, with the programs, scripts and command lines one runs while
   it installs, and what it sets to start later: services, programs at sign-in,
   and settings that have Windows start something else or Defender look away
+- What a self-extracting archive starts by itself, and whether it hides it: the
+  scripts and settings of WinRAR, 7-Zip and IExpress, read as members
 - Files written as text inside scripts, web pages and document parts (base64,
   hexadecimal, lists of numbers), read back and analysed as members, and pages
   that build a download from their own text (HTML smuggling)

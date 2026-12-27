@@ -72,6 +72,35 @@ def walk(read: Read, root: int, end: int) -> list[tuple[int, int]]:
     return leaves
 
 
+def named(read: Read, size: int, wanted: tuple[str, ...], kind: int = 10,
+          most: int = 65_536) -> dict[str, bytes]:
+    """What a PE's resources of type `kind` (10 is data of its own) with these
+    names hold, as far as `most` bytes, in the first language of each."""
+    root, end = _directory(read, size)
+    out: dict[str, bytes] = {}
+
+    def table(relative: int) -> list[tuple[int, int]]:
+        head = read(root + relative, 16)
+        if len(head) < 16 or root + relative + 16 > end:
+            return []
+        data = read(root + relative + 16, 8 * min(sum(struct.unpack_from("<HH", head, 12)), 4096))
+        return [struct.unpack_from("<II", data, 8 * i) for i in range(len(data) // 8)]
+    below = next((at for key, at in table(0) if key == kind and at >> 31), 0) if root else 0
+    for key, at in table(below & 0x7FFFFFFF) if below else []:
+        if not key >> 31 or not at >> 31:
+            continue
+        where = root + (key & 0x7FFFFFFF)
+        length = int.from_bytes(read(where, 2), "little")
+        name = read(where + 2, 2 * min(length, 64)).decode("utf-16-le", "replace").upper()
+        leaf = next((to for _, to in table(at & 0x7FFFFFFF) if not to >> 31), None)
+        record = read(root + leaf, 8) if leaf and name in wanted and name not in out else b""
+        if len(record) == 8:
+            rva, length = struct.unpack("<II", record)
+            place = _place(read, rva, length)
+            out[name] = read(place, min(length, most)) if place is not None else b""
+    return out
+
+
 def zip_length(read: Read, start: int, size: int) -> int | None:
     """How much of `size` bytes at `start` is one ZIP, judged by its own end
     record: the record must be inside, and the central directory it names
@@ -307,24 +336,29 @@ def locate(read: Read, size: int) -> list[tuple[int, int, str]]:
 
 def declared(read: Read, size: int) -> list[tuple[int, int]]:
     """(file offset, length) of everything a PE's resource directory lists."""
-    found = _sections(read)
-    if found is None:
+    root, end = _directory(read, size)
+    if not root:
         return []
-    sections, rva = found
-    candidates: list[tuple[int, int]] = []
-    home = next(((va, max(vsize, raw_size), raw, raw_size)
-                 for va, vsize, raw, raw_size in sections
-                 if va <= rva < va + max(vsize, raw_size) and raw_size), None) if rva else None
-    if home is not None:
-        va, _, raw, raw_size = home
-        root = raw + rva - va
-        end = min(size, raw + raw_size)
-        for data_rva, length in walk(read, root, end):
-            for sva, svsize, sraw, sraw_size in sections:
-                if sva <= data_rva and data_rva + length <= sva + sraw_size:
-                    candidates.append((sraw + data_rva - sva, length))
-                    break
-    return candidates
+    sections = (_sections(read) or ([], 0))[0]
+    placed = ((_place(read, rva, length, sections), length) for rva, length in walk(read, root, end))
+    return [(at, length) for at, length in placed if at is not None]
+
+
+def _directory(read: Read, size: int) -> tuple[int, int]:
+    """Where in the file the resource directory is and its section ends, or 0."""
+    sections, rva = _sections(read) or ([], 0)
+    for va, vsize, raw, raw_size in sections if rva else []:
+        if va <= rva < va + max(vsize, raw_size) and raw_size:
+            return raw + rva - va, min(size, raw + raw_size)
+    return 0, 0
+
+
+def _place(read: Read, rva: int, length: int,
+           sections: list[tuple[int, int, int, int]] | None = None) -> int | None:
+    for va, _, raw, raw_size in (_sections(read) or ([], 0))[0] if sections is None else sections:
+        if va <= rva and rva + length <= va + raw_size:
+            return raw + rva - va
+    return None
 
 
 def handle_reader(handle) -> Read:

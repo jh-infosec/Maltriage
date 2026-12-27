@@ -95,7 +95,7 @@ def render_human(report: Report) -> str:
                 # screens away in the JSON.
                 + (f", skipping a {excluded['size']:,}B signature" if excluded else "")
                 + (", measuring the compression rather than the contents"
-                   if entropy.get("whole_file_finding_withheld") else "")
+                   if entropy.get("whole_file_finding_withheld") == "compressed format" else "")
             )
 
     # Read with `.get` throughout. A renderer that raises on a thin report
