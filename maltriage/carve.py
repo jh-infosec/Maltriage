@@ -38,7 +38,7 @@ _MOST_INFLATED = 64 << 20
 _LOOK = 4096
 
 _OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
-_MARKS = (("7-Zip", b"7z\xbc\xaf\x27\x1c"), ("NSIS", b"\xef\xbe\xad\xdeNullsoftInst"),
+_MARKS = (("7-Zip", b"7z\xbc\xaf\x27\x1c"), ("RAR", b"Rar!\x1a\x07"), ("NSIS", b"\xef\xbe\xad\xdeNullsoftInst"),
           ("cabinet", b"MSCF\x00\x00\x00\x00"), ("ZIP", b"PK\x05\x06"), ("MSI", _OLE),
           ("gzip", b"\x1f\x8b\x08"), ("xz", b"\xfd7zXZ\x00"), ("bzip2", b"1AY&SY"))
 _ZLIB = re.compile(rb"\x78[\x01\x5e\x9c\xda]")
@@ -139,6 +139,11 @@ def _holds(kind: str, read: Read, at: int, end: int) -> Iterator[tuple[Any, ...]
             offset, size = struct.unpack_from("<QQ", head, 12)
             if size and at + 32 + offset + size <= end:
                 yield kind, at, at + 32 + offset + size
+    elif kind == "RAR":
+        # Its blocks have to follow each other, by their checksums, to its end.
+        span = installers.rar(read, at, end)
+        if span and span[0] == at:
+            yield kind, *span
     elif kind == "NSIS":
         last = installers.nsis(read, at - 4, end) if at >= 4 else None
         if last:

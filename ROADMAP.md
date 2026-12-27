@@ -284,7 +284,7 @@ handled before the feature is safe to run.
 - [x] Path locking that refuses any member escaping the extraction root (shared)
 - [x] Password-protected archive detection
 - [x] Nested reports linked to their parent
-- [ ] RAR and 7z, which need a third-party decompressor
+- [x] RAR and 7z, without a third-party decompressor *(v0.7.39, v0.7.46)*
 - [x] Known-good hash filtering, which reports what it suppressed *(v0.5.11)*
 - [~] Bounded parse time: the nesting half is closed, the hung parser is not
 
@@ -304,14 +304,14 @@ certificate blob can be copied into any file. An unvalidated signer name
 would let a sample nominate itself. Hashes the caller supplies, and a file
 cannot nominate its own hash.
 
-**RAR and 7z are recognised and not opened**, and that is a decision rather
-than an omission. Both need a third-party decompressor, and this project's
-rule for optional dependencies is that absence costs findings and is reported.
-A dependency that *parses* hostile input is one thing; a dependency that
-*unpacks* it is a larger decision, because the unpacker is then the thing
-handling attacker-controlled structure and the caps in `archives.py` do not
-reach inside it. The report says the container was recognised and not opened,
-so the absence of member analysis has a reason attached.
+**RAR and 7z were recognised and not opened** until v0.7.39 and v0.7.46, and
+that was a decision rather than an omission. Both were thought to need a
+third-party decompressor, and a dependency that *unpacks* hostile input is a
+larger decision than one that *parses* it: the unpacker is then the thing
+handling attacker-controlled structure, and the caps in `archives.py` do not
+reach inside it. What changed is that no dependency was needed. Python has
+what 7z uses, and RAR's methods are written out here, under the same caps as
+everything else.
 
 **Bounded parse time is half closed, and the half that remains is named.** The
 recursion checks a deadline between members, so a nesting bomb now ends with a

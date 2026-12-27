@@ -37,7 +37,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator
 
-from . import resources, sevenzip
+from . import resources, sevenzip, zips
 
 Read = Callable[[int, int], bytes]
 
@@ -367,7 +367,7 @@ class Content(io.RawIOBase):
 
     def _next(self) -> bytes:
         if self._failed is not None:
-            raise self._failed
+            raise zips.kept(self._failed)
         try:
             while self._before > 0:
                 if self._stop():
@@ -375,7 +375,7 @@ class Content(io.RawIOBase):
                 self._before -= len(self._exactly(min(_BLOCK, self._before)))
             block = self._exactly(min(_BLOCK, self._left))
         except Exception as exc:
-            self._failed = exc
+            self._failed = zips.kept(exc)
             raise
         if self._file.calls:
             block = _calls_put_back(block, self._at, self._flips)

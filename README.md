@@ -71,16 +71,17 @@ It never claims a file is malicious. It ranks a queue.
 - Secret detection over extracted strings: known vendor formats, assignment
   context, and entropy for the formats no rule exists for. Findings carry the
   offset, the length and the rule name, and never the value
-- Archive recursion into ZIP, 7z, TAR, GZIP, XZ, BZIP2, cabinets and disk
+- Archive recursion into ZIP, RAR, 7z, TAR, GZIP, XZ, BZIP2, cabinets and disk
   images, with members analysed as child reports and severity propagating out
-  of the container. RAR is recognised and not opened. Every limit is shared by
-  the whole tree: depth,
+  of the container. RAR is read from version 3 on, in plain Python, hidden
+  data streams and the script of a self-extracting one included. Every limit is
+  shared by the whole tree: depth,
   entry count, bytes written, wall-clock time and the expansion ratio, which
   is measured from bytes actually written rather than from the sizes the
   archive declares
 - Archives and compressed programs found anywhere in a program, not only where
   an installer puts them
-- Self-extracting programs opened: a ZIP, 7z or cabinet behind a program, WiX
+- Self-extracting programs opened: a ZIP, RAR, 7z or cabinet behind a program, WiX
   bundles, and NSIS and Inno Setup installers with the text of their script.
   MSI packages too, with the programs, scripts and command lines one runs while
   it installs, and what it sets to start later: services, programs at sign-in,

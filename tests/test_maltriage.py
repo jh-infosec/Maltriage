@@ -17,6 +17,7 @@ alongside the CHANGELOG entry that describes it.
 import ast
 import base64
 import collections
+import contextlib
 import gzip
 import hashlib
 import io
@@ -53,6 +54,8 @@ from maltriage import corpus as corpus_module
 from maltriage import parallel as parallel_module
 from maltriage import extractors as extractors_module
 from maltriage import archives as archives_module
+from maltriage import ppmd, rar, rarlz
+from maltriage import sevenzip as sevenzip_module
 from maltriage import ole as ole_module
 from maltriage import vba as vba_module
 from maltriage import msdoc as msdoc_module
@@ -6606,10 +6609,10 @@ def test_a_gzip_stream_is_one_member(write):
     assert report.children[0].data["filetype"]["family"] == "pe"
 
 
-def test_a_format_that_needs_a_third_party_unpacker_says_so(write):
+def test_a_format_that_is_not_opened_says_so(write):
     """Recognised and not opened. The absence of member analysis gets a reason
     rather than looking like an archive with nothing in it."""
-    report = analyse(write("bundle.rar", b"Rar!\x1a\x07\x00" + b"\x00" * 256))
+    report = analyse(write("disk.vhdx", b"vhdxfile" + b"\x00" * 256))
     notes = " ".join(_archive_data(report)["parse_errors"])
     assert "not opened" in notes
     assert report.children == []
@@ -15120,29 +15123,61 @@ def _seven_zip_data(data, spoil=0):
             + rest + data)
 
 
-def _rar5_data(data, end=True, encrypted=False):
-    def vint(value):
-        out = bytearray()
-        while value > 0x7F:
-            out.append(value & 0x7F | 0x80)
-            value >>= 7
-        return bytes(out) + bytes([value])
+def _vint5(value):
+    out = bytearray()
+    while value > 0x7F:
+        out.append(value & 0x7F | 0x80)
+        value >>= 7
+    return bytes(out) + bytes([value])
 
-    def block(body):
-        body = vint(len(body)) + body
-        return struct.pack("<I", zlib.crc32(body)) + body
-    return (b"Rar!\x1a\x07\x01\x00" + (block(b"\x04\x00\x00") if encrypted else b"")
-            + block(b"\x01\x00\x00") + block(b"\x02\x02" + vint(len(data)) + b"\x00") + data
-            + (block(b"\x05\x00\x00") if end else b""))
+
+def _rar5_block(body):
+    body = _vint5(len(body)) + body
+    return struct.pack("<I", zlib.crc32(body)) + body
+
+
+def _rar5_file(name, data, kind=2, extra=(), file_flags=4, flags=0, size=None, crc=None, packing=0):
+    """A file kept as it is. `extra` is (type, content) for each record."""
+    records = b"".join(_vint5(len(_vint5(t) + c)) + _vint5(t) + c for t, c in extra)
+    raw = name.encode("utf-8")
+    head = (_vint5(kind) + _vint5(2 | flags | bool(records)) + (_vint5(len(records)) if records else b"")
+            + _vint5(len(data)) + _vint5(file_flags) + _vint5(len(data) if size is None else size)
+            + _vint5(0) + (struct.pack("<I", zlib.crc32(data) if crc is None else crc) if file_flags & 4 else b"")
+            + _vint5(packing) + _vint5(0) + _vint5(len(raw)) + raw + records)
+    return _rar5_block(head) + data
+
+
+def _rar5(blocks, end=True, volume=0):
+    return (b"Rar!\x1a\x07\x01\x00" + _rar5_block(b"\x01\x00" + bytes([volume])) + b"".join(blocks)
+            + (_rar5_block(b"\x05\x00\x00") if end else b""))
+
+
+def _rar5_data(data, end=True, encrypted=False):
+    if encrypted:
+        return b"Rar!\x1a\x07\x01\x00" + _rar5_block(b"\x04\x00\x00") + data
+    return _rar5([_rar5_file("a.bin", data)], end)
+
+
+def _rar4_block(kind, flags, rest=b""):
+    body = struct.pack("<BHH", kind, flags, 7 + len(rest)) + rest
+    return struct.pack("<H", zlib.crc32(body) & 0xFFFF) + body
+
+
+def _rar4_file(name, data, kind=0x74, flags=0x8000, method=0x30, version=29, size=None, attributes=0x20,
+               tail=b"", system=2, crc=None):
+    raw = name if isinstance(name, bytes) else name.encode("ascii")
+    return _rar4_block(kind, flags, struct.pack(
+        "<IIBIIBBHI", len(data), len(data) if size is None else size, system,
+        zlib.crc32(data) if crc is None else crc, 0, version, method, len(raw), attributes) + raw + tail) + data
+
+
+def _rar4(blocks, end=True, flags=0):
+    return (b"Rar!\x1a\x07\x00" + _rar4_block(0x73, flags, bytes(6)) + b"".join(blocks)
+            + (_rar4_block(0x7B, 0x4000) if end else b""))
 
 
 def _rar4_data(data, end=True):
-    def block(kind, flags, rest=b""):
-        body = struct.pack("<BHH", kind, flags, 7 + len(rest)) + rest
-        return struct.pack("<H", zlib.crc32(body) & 0xFFFF) + body
-    return (b"Rar!\x1a\x07\x00" + block(0x73, 0, bytes(6))
-            + block(0x74, 0x8000, struct.pack("<I", len(data)) + bytes(21) + b"a") + data
-            + (block(0x7B, 0x4000) if end else b""))
+    return _rar4([_rar4_file("a.bin", data, version=29 if end else 20)], end)
 
 
 def _shifted_zip(prefix):
@@ -17092,6 +17127,9 @@ _BESIDE = {
     "before a 7z": lambda noise: noise + _build_7z([("a.txt", _TEXT)]),
     "in a 7z, in no stream of it": _7z_with_a_gap,
     "in an encrypted 7z": lambda noise: _build_7z([("a.bin", noise)], encrypted=True),
+    "encrypted in a rar 5": lambda noise: _rar5([_rar5_file("a.bin", noise, extra=[(1, bytes(40))])]),
+    "encrypted in a rar 4": lambda noise: _rar4([_rar4_file("a.bin", noise, flags=0x8004)]),
+    "in a rar, in no file of it": lambda noise: _rar4([_rar4_block(0x78, 0x8000, struct.pack("<I", len(noise))) + noise]),
     "after an installer's data": lambda noise: _nsis([("a.txt", _TEXT)]) + noise,
 }
 
@@ -17106,9 +17144,6 @@ def test_an_archive_accounts_for_its_files_and_nothing_beside_them(write, place)
 
 
 def test_what_is_behind_a_program_and_not_opened_is_said(write):
-    report = analyse(write("a.exe", _STUB + _rar5_data(_BLOB)))
-    assert "RAR data behind the program is recognised and not opened" in " ".join(report.thin().values())
-    assert not any(f["key"] == "self_extracting" for f in report.findings)
     # A table that holds around a description that does not.
     report = analyse(write("a.exe", _inno_setup(_BLOB)))
     assert any("Inno Setup" in note for note in report.thin().values())
@@ -17987,15 +18022,20 @@ def test_a_scan_that_is_asked_to_end_leaves_nothing(tmp_path, jobs):
     running = subprocess.Popen([sys.executable, "-m", "maltriage.cli", "scan", str(samples), "-q", "-j", jobs],
                                env={**os.environ, "TMPDIR": str(root), "PYTHONPATH": str(Path(cli.__file__).parents[1])},
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def left():
+        # Not beside the folders: Python tries out a place for temporary files
+        # by writing one there, and can be ended while it does.
+        return [p for p in root.rglob("*/*") if p.is_file()]
     end = time.time() + 60
-    while time.time() < end and not any(p.is_file() for p in root.rglob("*")):
+    while time.time() < end and not left():
         time.sleep(0.05)
     running.terminate()
     assert running.wait(30) != 0
     end = time.time() + 20
-    while time.time() < end and any(p.is_file() for p in root.rglob("*")):
+    while time.time() < end and left():
         time.sleep(0.1)
-    assert not [p for p in root.rglob("*") if p.is_file()]
+    assert not left()
 
 
 def test_ctrl_c_ends_a_scan_with_a_word_and_not_a_traceback(tmp_path, monkeypatch, capsys):
@@ -18481,3 +18521,890 @@ def test_no_key_belongs_to_a_shadowfax_detector():
     assert asked.returncode == 0, asked.stderr
     theirs = set(asked.stdout.split())
     assert theirs and not theirs & _every_finding_key()
+
+
+# --------------------------------------------------------------------------- RAR (v0.7.46)
+
+
+def _rar_files():
+    """What the archives below hold: made here, so that it need not be kept."""
+    calls = bytearray(b"MZ" + bytes(58) + b"\x40\0\0\0PE\0\0\x4c\x01" + bytes(58))
+    for i in range(420):    # calls to a few places, as a program has
+        calls += bytes((0x55, 0x8B, 0xEC, 0x83, 0xEC, i * 7 & 0x3C, 0x90)[:4 + i % 4])
+        calls += b"\xe8" if i % 3 else b"\xe9"
+        calls += ((i * i % 13) * 4096 - len(calls) & 0xFFFFFFFF).to_bytes(4, "little")
+    sound, level = bytearray(), 0
+    for i in range(1500):
+        level += (i * 37 % 101 - 50) // 3 - level // 8
+        sound += (level * 9 & 0xFFFF).to_bytes(2, "little") + (level * 5 & 0xFFFF).to_bytes(2, "little")
+    picture = bytes((x * 3 + y * 2 + c * 40 + (x * y % 5)) & 255
+                    for y in range(32) for x in range(40) for c in range(3))
+    itanium = bytearray()
+    for i in range(300):
+        slots = (5 << 37 | (0x4000 - i & 0xFFFFF) << 13 | i % 7) << 87 | (i % 5) << 46 | 0x11
+        itanium += slots.to_bytes(16, "little")
+    arm = b"\x7fELF\x01\x01\x01" + bytes(9) + b"\x02\0\x28\0\x01" + bytes(31) + b"".join((0xE1A00000 + i % 9).to_bytes(4, "little")
+                   + (0xEB000000 | (i * i % 11) * 512 - i * 2 - 14 & 0xFFFFFF).to_bytes(4, "little")
+                   for i in range(700))
+    text = "".join(f"{i}: the {('quick', 'slow', 'late')[i % 3]} {('fox', 'dog')[i % 2]} "
+                   f"said {i * i % 97} things\n" for i in range(260)).encode()
+    # Repeats from far back, and rows of one length that differ here and there.
+    rows = b"".join((i * i % 251).to_bytes(4, "little") + bytes(range(i % 7, i % 7 + 28)) + (i // 3 % 199).to_bytes(16, "big")
+                    for i in range(500))
+    far = text[:3000] + rows + bytes(290_000) + text[1000:2800] + rows[5000:9000] + text[:2500]
+    return {"far.bin": far, "calls.exe": bytes(calls), "sound.wav": bytes(sound), "picture.bmp": picture,
+            "itanium.exe": bytes(itanium), "arm.elf": arm, "words.txt": text,
+            "folder/\u00fcber \u0416.txt": text[:900], "empty.txt": b"", "zeros.bin": bytes(9000)}
+
+
+#: Made with RAR 4.2 and 6.23 from the files above, one for each way they pack.
+_RARS = {
+    "rar 4, far back":
+        "UmFyIRoHAM+QcwAADQAAAAAAAABdk3RgkCkA5ggAALT2BAADh4VEOJOJml0dNQcApIEAAGZhci5iaW4AwA4d1RVQ"
+        "iV/FAWFMSCYlMCY7UEEVFvl3zDYimNUBUBMCCYFELLLC0CyyzI4RUcAiKIphcAo9kfDq+Cvp1jOuCRkWPWMjIdYs"
+        "jHxXwZEjHwfP9P6qD1/dWfubYzn7slexXpzVVqtarlfa1qqrVa9N/4z591vdVqsWvtXucub1uc381uT+8+cu63H1"
+        "mz1ljWWtvZ6nXVmr2G2rLbUWeqrK3/39LPX2Vtd538Fra02G1rNVsLL+Cs6HNdD9tNRs7Ga258Oa/+Z9VLcsIcz4"
+        "9Y5Oo//FqH8j75mV1Dmc0asnNfUtVKqp4n1L+U6qnmjUT1YQunUXxOraqnyvqFp0bqHqdXVZPs+lUqV9VTqlXVC8"
+        "+qpuYtQjdfDpRhVGYxSqqhYUIZThdfNgKwjdTKzXVsanV1QvOqyioVLiuro1YUY5XxqfPjk+N2E2d3QjU+ZAoxqw"
+        "5vSlHSbAinGqdQtYVVQo1P4ivq4vNdSqVKsL3TqXFfVhfaEwuquLddXc3J9WULCOUKsop0M//Bn0y0VYZ/OmMVYZ"
+        "anRqF6uMvRqVJ8bn0+ZlWGTX10cjpOmMRua91YZewr45zNKdDm5G6U2rfRulNZx0pTIKOlQvQjc1xQjpMkqEbmWV"
+        "CNzYUUI6TMS9WGXm/pUI3N/0UI6T5jEbozIFWGTNmv6MdJs9ajG5gVqMbozWcdJhU0Y3MOmjG5tCxRjpNo2aMbm0"
+        "rNGN0ZllHSod0qsMvNq2aUbm1rVKOk2vbpRuZhbpVYZM+a4jpMyu0o3QmQI3M0qpR1mwIjczadONzN8px0mcNU43"
+        "M46pxua1T6uoTVObczpqnG5nXinHSbAKu2OzJurDL/yeNR0medWEdKNQvG5nvLCPtz3/Kc/cLjcrndLr0F2u/Q3i"
+        "83q93y+9F0d+v+AwPSYLB4Tm+o9ef/71rC/1q7lDiPjho9rtDiPjh/6oVfP+XfczwxHN7YKHEfGsj2xUOI+PSx97"
+        "hOk8R3DJLhnVx1S47dceAuXsLl8K5fcudzXPFrnmF0166cJdPeXX8V1wi65l0G5dB7LoPvXbELtol24K7/6Xe/Lv"
+        "oHQ8N0P2Ohxq8bJeP8Lxe15068+0vN1XrSr17a9X1e7Re/kXvHL5v185a+aRff8r7Wr7xnRXl0W6dF+To7F0f+3R"
+        "6FfvnX7Nr98q/5xf/oX/RsB9rAa1gP0YHeMDf2B5LpMe6T5nSWTBXFguOwWQYPlMHu2DxLCfGwmxfxgEQwvxQTC2"
+        "7C4xhvqYbfMNlmH/Zh/dYe2YivYj82I9xWbhWZRWXh0v0ul5DpbV02VdNgXTfgxPvsTxWJ2jFZ9ip7FYB0/6un+t"
+        "0/wMX/di+Ixe9YzasZZsZpnUZ51GadRl2NybG5FzPUR6nJwTqcu6mC9VnoJ1WmdVZur2rq966viMdKDnjvggmO+t"
+        "1n6uswDrJ7rc+62UZHut4sErffVv4K3Ap2VTrVOlHSrvpgldeFdlFfuFf7iv/NPlH8n20En+6ofsoZZQ3yj9SjKb"
+        "mo28EpfEpYVS2Kn8aniVOU4QsOVBLDILDjsfcWPsmP+Z10px113JgnXX9kN4yH6MhrXX/a6+U5k6/6IJ2Gcdh8rs"
+        "M2yPzsjoWRlOjslYwTJfkyW6ZO8snxmTrWUlOuMppIJlOWyu/ZXHMr8jLWjLSncWW9uCZfSsvdWX9p2Ondje3Yyc"
+        "BnZbKCdljXZfY7Phuz0Ds78zEnBtmODBMxomZxDM/ezPss1uWak4YM1hIJ2n4u0952nCdrr3a5h2snEV21zgnbfc"
+        "7b4Wb9hm+Aze3ZyTi0zmdgmcyTOzmdxTO4J298dvJxvdvcoJnufZ7npPEf7n9Ec/coJn7sz98aDBNBimglMzoclB"
+        "NDnWh1TuNu7jgO49hopTU9F90E0VzaPFtHmGj17ueE7mUbvc/jBNJhGkzLSblpfZaX72llHn02igmm4LTf6ae/NP"
+        "oGn4bupTaPdY2Cd1snd/4d3e3d6dqPaaiU33qNLBO89t3l9d5aNT8jU45qZTiXVcuCarSNV/lY1qx4yxvLVynJ+r"
+        "/KCauxWX+1loVl87WZtrJTnnWZyCWf0LPRrP7Wt1rW/o1sp1Hrr/BNdyWux60+ZaWS0uLvZTs3vchBO95TX7tr8S"
+        "1/xthsWwlO99h8UE2Nu2OMbH6lrvlrllrJwQ7L3YJsrZsq9bfmtvcW24bOThL2d4gmz+lb8hb2q3yraYFtJOHXae"
+        "/BNrxW12ja59tp7bYBtpOJ97f64Jt/gbf+7ccRuN63G1bmTjJ9udNBNznm6zTdZdusm3eRfvWI7vJwTvsu76UxO+"
+        "z0E7/TO/s3fyfh3wN7BPA4jwJQd4PwQTwfreD+rwpPyP4U+CeFn28lGRvOLBN577w/weHJ+cfDysE8S1eJKOl4n0"
+        "wTxbw8XKPFk/Te99yCb3829lH88a2gnje68b9njyfsXx99BPH+p5EpubyLeCeR8TycK8mT93+T8cE32Jb6U4Q33K"
+        "gnlZB5XHeVJyGd/ZQTf/M38px0/L5ME8u/vL3jgSckP3A1sE4H2vMlOZPM+iCeZnHm/K82Tk2+b88E4OhcGU6O4N"
+        "jBPO/J526edJyl+FxoJwq1wpTrjz9JBPP5bz9+9CTlg+h8kE9C0cOU7i4ftwTh6VxLq4knLr4mngnFvbiycBnF2U"
+        "E42Ncb7HGk5ivH0EE49+ceTg29HgwT0dE9HEPSk5n/pezBPS3L05OGD08JBPT/F6nvPUk5tPqa+CcjMORJxFci5w"
+        "T1fuer8L1ZOcm/W4EE9bbvWk4tHyc7BOTknJnPXk53r9fBQT174/tJxvP+3Pc71AAAAAAAAAAAAAAAAAAAAAAAAA"
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEP+PO9QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEPzneoAAAAAAAAAAAAAAAAAAAAh/e53qAAAAAAAAAAA"
+        "AAAAh8lzufaSsCs53Pr4GAAQ+P53PuzmAQ+5/8TEPXsAQAcA",
+    "rar 5, far back":
+        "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",
+    "rar 4, calls":
+        "UmFyIRoHAM+QcwAADQAAAAAAAAC4inQgkCsAYQQAALoRAAADs62X7ZOJml0dNQkApIEAAGNhbGxzLmV4ZQDACCFR"
+        "ERDLzcGi+ZsjsZshiGochsJvM7pN5m9HOZvQ3mb0MQYChIEQYCwVFREREREREVHo9Izl6RnW8xnLFZ2BPhPhAn4H"
+        "E/E4kmigoKCgoKCoqIiSk4fwhH8YSRUr1YE44JDuu7xb5+M+2hoWXmX73q9VXV5f+Zy6rLKqsrPe/i6w73q/tlen"
+        "v8F/lMZgAQjdJrLjYCUA4NMBAAAAGidCArJdihlzJBckvgUjIqpgYlXKIgarJWwAgq2oDNVgRokghsBKR9LgGq1q"
+        "ulv0XQ/6vUH7U2HS4TrNli68vL/pPdHBi8hUGRlYs7nqI1PWWtv8jHjJCa55rmqRVsIKFeM0cn87zlneuycMzGRb"
+        "Ba2iFzc40ZUaouRdLH9+nTm1nrEVWLjcZgtPyM3hM81i7XtFbQ+K708msOKjkXWT3d5w3EesRUBRaNgtbY4kNluD"
+        "VNzPlRbUYVhtE1gqa5FwJ77ObkSfnZjvcsy9v0mC3DMp/Nz7RpTkxNcqi19s9DyhKF4/vfZtGp5rtUuyupG5wc96"
+        "VpxQp7jVB0qSy/FemKFyLqye+6sbYcuRU4vdnNqRq5dpluqakTYgfhXvsvVmDIT0vA2b8+oFBF2fMydnFJbc4ArX"
+        "ZqRAD5j+ZlxqNBXPS5Gifr5iUEXv5o9azDkot3pkbtMfMp+7LEeNJkZ6XhYj++FqCLU6Y9lR6o3bZpQTlwPmbfmb"
+        "0Tz+J+li7f/tZjkVQL4b5NaJKj3e8vJk3VdmKlWZX988Mz3FdBPeI01G8qoS1fWtqRsPJU+rfqHXMVIYEXU9g84J"
+        "kJ6X58R81GGXx8RguXvhtfOHc5TcxqML1My9SbWdpzMf3xrV9/A7Eu29dguXbtbvi49F1zJNlR71X8vcN3oVJEel"
+        "yvQFKZfL60jE+FSdcxchR4M0+jID0vIqiii7fhoRC54YEKFH1dVIADxfx04pPL59CCIYmCBXQo/YvT6MgPS8r9xS"
+        "kXc3qEQusECNCnsg1ndC9DyjKFp7mZj//hu1i+rSoxPj8F1zA+jUkYWFwT6MWel5ulFIC7zMIRDsdBlfOgdltj6M"
+        "hMK2IpZl9v6mh8Ie554EJx3PqjoyuYvLQUql3+XBENRcALMh2nAPoyMxM4ApOL76iQB96YBEhR7qzEpAWx2qUol4"
+        "OwkIh2nKNDIEKO12B9k/ybtRSoX4Z8EQ+DLAKMh7vSH0ZCYvsMUml4eGCIarSSSAtssfUxZidnxSgX44AIh8V4gi"
+        "Qo97yT6MiMbS8FIS8XABEO16wBb/04Vv0ydpGEyDrxSYXJ34Ih8m/AhMh4dvJABMwLAUsS8eyEhus9MCuZDuPOPs"
+        "BgZP/QUpl+2uf6iA/MsCNDXNcKinf9fThbZQoovJl3MEO43wEaGNFc74+1TEmWMIpPLls7x4nyQ+jPD/geJfn2cY"
+        "Gbe7FKReZ+RqE591d5T1EAur8+0TCZQzwpWLnc7JNTBP69GgWZD4+8PtQwM3G8FIC1zRYn3rE/0wKh/39oDEPXsA"
+        "QAcA",
+    "rar 4, sound":
+        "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"
+        "BkMCGTlP5PzIc/tXf7XEPXsAQAcA",
+    "rar 4, picture":
+        "UmFyIRoHAM+QcwAADQAAAAAAAADheXQgkC0AswEAAAAPAAADx7pwFZOJml0dNQsApIEAAHBpY3R1cmUuYm1wAMAA"
+        "v4hf2un/u2lwAIPAAcG+oDK4oDNIMrk0ybdJYoFek3AJgAK01QDkxVk4kXDMRkHwzISAzM4jMxmIZmYzIAzRBmYZ"
+        "miHTAWZmiAGaKMzDM0UZiTAWZmigGaMMzDM0YZkTAWZmjAmaIM0UpAxM0QZoxQCh5kGJmijNGKAIPJH5EKvAT5kk"
+        "0DB2E7hb048Vms0Wgc47dkknDcBFRYglYhMQSSBinpwy4AQAjP9GHO/oXHtS5l5eXl4AAAAAAAAAAAAAAAAAAAAA"
+        "AAAAAAAAAAAAAAAAAAAAHhEUwRVNPRQMlhfcb+NKrCvUuYloQdU4nD6wHYhuOw199/W9wDgBwA4AcAOAHADgB/pF"
+        "FIopFFIopFFIopFFIp9PPZ57PPZ57PPZ57PPZ5758tt8tt8tt8tt8tt8tt8tt8tvx39b16YopFFIopFFIp9PPZ57"
+        "PPZ57PPZ57PPZ5716fwevTFFIopFFIopFP659u973ve977gHADgBwA4AcAPYA4Af+ACM/0Z/QuOce1LmXl5eXgAA"
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAeAL+IZ/ap/9TEPXsAQAcA",
+    "rar 4, itanium":
+        "UmFyIRoHAM+QcwAADQAAAAAAAABwNXQgkC0AAAEAAMASAAADcUCyR5OJml0dNQsApIEAAGl0YW5pdW0uZXhlAMAN"
+        "VMzM/hDdsuAzI3gjyR5o8huDyFfL7V3iwsFi5kkAofQWPewPwoi+BPAidbz7pnYACEsBeEaeCAgMDAAADg4ICAAA"
+        "CAgAAGwRWgSsDMTMXAgYRiQI+aBEJRISRYWZDBQAJiVYmZADOBoI3AIwDE7RHYmh4tBVETNgjFojBt4GGAB///xN"
+        "zBkXswbERLIyWkTEpgH0JIiDOMzEEQmHpuBGArIkA+KgMlSDUsWxcOab58tpdY8vBfUno9xpwP0Wf3tmpwrpjiVa"
+        "JhbXlq4DhOEmvXAUitfDSNKXO1z2+dy1kPMGHv+uy3rpFbiNOGkb57ypJJR9ee8qSSSUfxt94t0gxD17AEAHAA==",
+    "rar 4, differences":
+        "UmFyIRoHAM+QcwAADQAAAAAAAADrdXQgkCsADQEAAHAXAAADtUyOAJOJml0dNQkApIEAAHNvdW5kLndhdgDADBUR"
+        "DM/clvAgLQtKFhKFhoYZpRMbJKDgv4ZggWCFhWFlYIGAhbQ0LCzVgoWWiYWGKEkBAOTN3nG0wu9LVUrfg+0PJe9u"
+        "LCdvzXsS8lmJYL2asxLQ4TtBy6Ww6ABC7gBER0vAZpBgOwnSC8Jdm3T6kFbWUToF1zhbJFMTj93ABJj1w79Xn86M"
+        "08dygK9EmT0h46n1i2wGGHMG7MilEaenkXCzI+8nIov3Fb6XqGepAALlR3LytFaFPrGIKK2sX6ajs/69/k/Yv2Je"
+        "V/5uZ6kAAvInw93eEvlu9fGnPcnCvUlqh3lLlWL4cMMOYNfaUpjTdKVwszPiJpUX7mt/ZupnqQAC5fz44z3d0AAv"
+        "s5rEPXsAQAcA",
+    "rar 4, text":
+        "UmFyIRoHADvQcwgADQAAAAAAAADvfXSAkCsAQAMAAEYhAAADPWuj/5OJml0dNQkApIEAAHdvcmRzLnR4dADA5wD/"
+        "MAzhuzqMGfytg90C0Al9NhUdsygtRXrzCcaMeFphOWjy9djfNSLbj8sdTNw+RJmi9dOkr2+wc1nPBLEVXBoyoznY"
+        "R/KcN+C1u677GNMUaPktLAqKEy8bUu7FWxgroYLHU8LbKmgEaQB5mw2aC9k5/zZW4/J6kiqZ9UHwkmcKjmOO2sby"
+        "9YqngwZRNJdxRMJcmLejIJGN4G/5EQS/1tK1yaxmxnw2HF+fsf8H2fbcpRHsIL0HVpVNIHzGHT8tF4sTBa86tHZW"
+        "F/DweAc/2+02bTQPaYt8tNDOvAPsJzZB0tXaZUqqRXGh+GHt3txKqYqlGmuP8PlzTAB7pM3/6jPQHVxpcWuWsLoQ"
+        "R0iFlgbj/UDCLuwbu3vPc/0GltvPe1H6Q+V+hDimVDAhkCCuSTYbs3wnpSC5dpn/WaREReDDSfj69tTLEFwqlGlw"
+        "77YhDToeRwDNLCY56ccxObfasLr8rPIkZsnj28T00et++a//N6Zu0peMfVD+RFo5nE7C8C8sbxpgcIgvr/urh7M4"
+        "PBuizPrQEHphqe/48SH5ErFnXsawJwsrCV0ql7FxBv0/8g3SN7fE9euvjXbMDGrnw7vnCSZzNpK6Iw789a+MxWkz"
+        "ZkG+c+LEOe9Xeg6CPJiz3BfX85OJdCiZm62UV8+V82mkWATY5Gc9QiVFFVhtEe5QEaZX316ijK9RCBVhH3o6kO6e"
+        "C0gx16xuFFr0i1BwWmRhoLpJpLcbIqq499M6PYhi20K5pPlp2ArUl9bgM6o/xfAY6AlqKwqPM76atYqvwwR6LUoi"
+        "xg5o+4Ik6+wgZwxNP0ju+kLdOIJT/LHDV7G2KfPkVgrYPtoFtpFB/kmPideVQ2A1VkyGr4MdLKZBXO18j3Lv6tEK"
+        "+YRIKxloSU2gGk8SCQ6okgaNHO36MYRrcvC5UUGFg2oYP0wqLEPBx7wrYY6yISL8Pkf7tP7i1PuN20qMWifruDjZ"
+        "pKYFfX3h50yacDn3dAHZEQnv8uIXdf/6zrlRu2UjoD1q84EA+/WW7sdUxeq1EKW0akyoj0aUEA9EYzDUnNrWbvO0"
+        "iOnK6waJM27LcDabToLqOw/u2sIEk87sl3jWSAAAv4hn9qn/1CEIdJCQKwAYAAAAKCMAAAPQdA2nk4maXR01CQCk"
+        "gQAAemVyb3MuYmluAMCnAAD9Fiox2wwgyU8Ogf4AAL+IZ/ap/9TEPXsAQAcA",
+    "rar 4, solid":
+        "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",
+    "rar 5, solid":
+        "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",
+    "rar 5, differences":
+        "UmFyIRoHAQDz4YLrCwEFBwAGAQGAgIAAppps20YCAy7YAQDwLqSDAoAFAQlzb3VuZC53YXYiAgB+ro8iJ7wG+Eei"
+        "QSXaoZJvqJwGHGiG+Ug/fMWZKGpHiQoDE4f1L2tw4DAUxEvVMERUI/glvIqKJJBoypE1NcSWCxhUck+GEVIitGiR"
+        "vIE1FbampEjgRUjaoSJsrLUVBYe46F8EslD4zl+nSb6bvZNZ3fPbsmSbsmJzNm7JvzHwAFwFwMy0b/iDb23bJ4lo"
+        "3svagy/J/1A6LXF4AANdLwXOwgtzmElsi0WUxxAwoXe3QlqoJmHKyVkPUcAJZj+LX7KS+f6v+N7uDQ5Xi96Vmgqk"
+        "zXmTV356aXFJmcvaoqtDXuTWLXVkAANdK6qdlBYpKJLY5nspTiBlQvRipLVRh4dTof7wHXdWUQMFBAA=",
+    "rar 5, calls":
+        "UmFyIRoHAQDz4YLrCwEFBwAGAQGAgIAAL4NyZycCAwupCAS6I6SDArOtl+2ABQEJY2FsbHMuZXhlCgMTh/Uva1UX"
+        "LxTPtCUEIGVFREMvNgZu6zJHIzJC0MQ1DITNZuszWZsb1mbDNZmwtBgKEgRBgLBUVERERERERUdjsjNXZGb11jNW"
+        "KzbCfCfCBPQaT0mkkwUFBQUFBQVFRESUmj6IR9MJIpXKu4uZ3vWd2fGT8bgYHSrvvOcr1dvv52+1V9Kqrq+c8urM"
+        "5yvL2ubz8l/gAN0InU6xXR/6Lnf9Vp1K1Fp0gE6vY5OuLzP7Tz/dGTx1QWGWTOl1RGp6y1mHY1ytITUumuapFWxg"
+        "oVyto5PznnLO9fZ0zJWi2C1tELmZxoyo1RcRdKU19WmNrPWIqsXF4rBafIzeMzzWrm/aK2h8V/ppNYcVHEXWTzvM"
+        "4biPWIqAotEwWtr8SG225qm2D5UW1GFabNNYKmuIuBPPt5n/SfnGjnuW5e56bBbgy5Hzce2aU4mJriqLXXT7vKDo"
+        "uU13+bRqehdql2d9I2xBsb0rjiBT3DVBsqSy/EemKFxF1ZPPvrG2HLiKnF705lSNXLm2W5pqRNeB8LB9p6swZCel"
+        "4Oyfn1AoIu05diziktrYArnZKRAD2zHzMuGo0Fc9Lj6F+vmJQRfBmj1kGHEot1pUbm2PbNP3Y5D5pMjPS8PIfvha"
+        "gi1GlPXX9Ubus0oJxcD2zb8zehej4n0snbc/WY4iqBfFhJrRHX93nKsSbquNFOYZYeE+Mz3CugnnitNRvqqEtV1z"
+        "Kka7xyfV31DcmKkMCLqexeiCZCel+nDyg1GGXycNgt2+GV8497lOTGowvVzL1JtZzbmSmvHuX4+B2pdv7DBbuO1l"
+        "8XnpNyZJrr+9V/T3DdlqSI9Lk+iKUy+b15GJ8Gk3Ji5CjxZp9GQHpeTVFFF3HCQiF7wgIUKPq6qQAHhfz04pPL6N"
+        "ACIZGKBXQo/ZwT6MgPS8v+BSkXdYKEQvsUCNCnlg1ndA+7yi6LWXLzHQ+G7WL69IGJ8bgNyYHzqkjCxuAfRiz0vO"
+        "0gpAXe5hCIdl1uV86B221PoyEwrYCluX3fsaHoh7voAQnHcesOjK5jAuBSqXgZcEQ094AsyHcb8+jIzEzfik4vwq"
+        "JAH35gESFHubcSkBbDaJSiXha+QiHa8k0MgQo7nXn2T+TdoKVC/HPgiHw5YBRkPdaM+jITGFjik0vExwRDU6OSQF"
+        "1lj6mLMTs+KUC/LEBEPjwEESFHvOQfRkRjZ4ApCXjYgIh23WALf+nCu+mTtIwmQdgKTC5G+BEPl3wEJkPHu5IAJm"
+        "JaClqXkWwkN1fqAVzId5559gMDJ/6ilMv31r/UQH51gRoa5rg0U7/76cLaqFFF5TuTBDud6BGhjRXu9PtUxJlrCK"
+        "Ty5VnvHiepD6c8P8DyMM+zjAzbX4pSLzfzNQnPu7/KeogF9hn2iYTKGeFKxc3m2TUwT+zRIFmQ+Nuz7UMDNvuxSA"
+        "ta0WJ98xP9MCof4dd1ZRAwUEAA==",
+}
+
+
+def _finding_of(report, key):
+    return next(f for f in report.findings if f["key"] == key)
+
+
+def _rar_contents(data):
+    archive = rar.Archive(io.BytesIO(data))
+    out = {}
+    for member, content in archive.contents(archive.readable, lambda: False):
+        data = content.readall()
+        out[member.name] = (data, content.sound)
+    return out
+
+
+@pytest.mark.parametrize("name", list(_RARS))
+def test_every_way_rar_packs_a_file_is_unpacked(name):
+    files, found = _rar_files(), _rar_contents(base64.b64decode(_RARS[name]))
+    assert found and all(sound for _, sound in found.values())
+    assert {n: hashlib.sha256(d).hexdigest() for n, (d, _) in found.items()} == \
+        {n: hashlib.sha256(files[n]).hexdigest() for n in found}
+
+
+def test_the_archives_above_use_what_they_are_named_for(monkeypatch):
+    """So that a filter nothing uses any more is not one nobody tests."""
+    used, three, five, start = set(), rarlz._filter_3, rarlz._filter_5, ppmd.Model.start
+    monkeypatch.setattr(rarlz, "_filter_3", lambda n, r: (used.add(n), three(n, r))[1])
+    monkeypatch.setattr(rarlz, "_filter_5", lambda k, c: (used.add(k), five(k, c))[1])
+    monkeypatch.setattr(ppmd.Model, "start", lambda s, *a: (used.add("text"), start(s, *a))[1])
+    for data in _RARS.values():
+        _rar_contents(base64.b64decode(data))
+    assert used == {*rarlz._PROGRAMS.values(), "text", 0, 1, 2}
+
+
+def test_what_each_filter_makes_of_noise_is_what_it_did():
+    """As it was when 3,342 files packed by RAR itself all came out right."""
+    noise = random.Random(4545).randbytes(6000)
+    made = {
+        "calls": rarlz._calls(bytearray(noise + b"\xe8\xf0\xff\xff\xff" * 40), 0xFFFF00, False, False),
+        "jumps": rarlz._calls(bytearray(noise + b"\xe9\x10\x00\x00\x00" * 40), 0xFFFF00, True, True),
+        "itanium": rarlz._itanium(bytearray(noise), 4096),
+        "differences": rarlz._differences(bytearray(noise), 7),
+        "picture": rarlz._picture(bytearray(noise), 93, 1),
+        "sound": rarlz._sound(bytearray(b >> 3 | (b & 1) * 0xE0 for b in noise), 3)}
+    assert {k: hashlib.sha256(v).hexdigest()[:16] for k, v in made.items()} == {
+        "calls": "5a39c66308af830c",
+        "jumps": "c104583b4a5b53d8",
+        "itanium": "1c898e5bdff69ed6",
+        "differences": "97969192014c0c04",
+        "picture": "11aaf33b007d7e6e",
+        "sound": "954c38ed8eac311e"}
+
+
+def test_a_filter_that_is_not_rars_own_is_not_run(monkeypatch):
+    """Which one it is, for what of the output, and with what settings, all
+    packed by the bit; `program` is a stand-in for one of RAR's."""
+    program = b"abcd"
+
+    def asked(known):
+        monkeypatch.setattr(rarlz, "_PROGRAMS", known)
+        bits = "000000" + "000101" + "10" + f"{600:016b}" + "0000001" + "000011" + "000100"
+        bits += "".join(f"{b:08b}" for b in program)
+        bits += "0" * (-len(bits) % 8)
+        code = bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
+        rest = iter((bytes((0x80 | 0x40 | 0x20 | 0x10 | 6, len(code) - 7)) + code, b""))
+        packed, unpacker = rarlz._Bits(lambda: next(rest, b"")), rarlz.Rar3()
+        unpacker._program_of(packed, packed.get)
+        return unpacker._out.filters
+    (start, size, work), = asked({(4, zlib.crc32(program)): "differences"})
+    assert (start, size) == (258 + 5, 600)
+    assert work(bytearray(b"\xff\xff\xfe\xfe\x01\x01"), 0) == bytearray((1, 2, 255, 2, 4, 254))
+    with pytest.raises(rarlz.Unknown):
+        asked({})
+
+
+def test_the_window_is_let_go_of_and_the_place_in_the_file_is_not():
+    out = rarlz._Output()
+    out.file(1 << 17, False)
+    for i in range(40):
+        out.window += bytes([i]) * 200_000
+        assert out.ready() == bytes([i]) * 200_000
+        assert len(out.window) < 2 << 20
+    seen = []
+    out.add(0, 10, lambda data, at: (seen.append(at), data)[1])
+    out.window += bytes(10)
+    out.ready()
+    out.file(1 << 17, True)         # the next file of a solid archive
+    out.add(3, 10, lambda data, at: (seen.append(at), data)[1])
+    out.window += bytes(20)
+    out.ready()
+    assert seen == [8_000_000, 3]
+    with pytest.raises(rarlz.Broken):
+        out.copy(7_000_000, 5)
+    out.file(1 << 17, False)
+    out.window += b"ab"
+    out.copy(5, 6)                  # RAR has zeros before the first byte
+    assert out.window == b"ab\0\0\0ab\0"
+    out.add(0, 10, lambda data, at: data)
+    with pytest.raises(rarlz.Broken):
+        out.ready(final=True)
+    with pytest.raises(rarlz.Broken):
+        rarlz._table([1, 1, 1])
+
+
+def test_calls_in_an_arm_program_are_put_back():
+    code = _rar_files()["arm.elf"][52:]
+    packed = bytearray(code)
+    for i in range(0, len(code) - 3, 4):
+        if code[i + 3] == 0xEB:
+            value = int.from_bytes(code[i:i + 3], "little") + (1000 + i) // 4
+            packed[i:i + 3] = (value & 0xFFFFFF).to_bytes(3, "little")
+    assert packed != code and rarlz._arm(packed, 1000) == code
+
+
+@pytest.mark.parametrize("name", ["rar 5, solid", "rar 4, solid", "rar 4, text"])
+def test_a_rar_is_opened_and_each_file_in_it_analysed(write, name):
+    report = analyse(write("order.rar", base64.b64decode(_RARS[name])))
+    files = _rar_files()
+    archive = report.data["archive"]
+    assert report.data["filetype"]["family"] == "rar" and not archive["parse_errors"]
+    found = {c.data["hashes"]["sha256"] for c in report.children}
+    assert found == {_sha256_of(files[e["name"]]) for e in archive["entries"] if e["staged"]}
+    assert len(found) >= 2 and not report.is_unfinished
+
+
+@pytest.mark.parametrize("make", [
+    lambda files: _rar5([_rar5_file(n, d) for n, d in files]),
+    lambda files: _rar4([_rar4_file(n, d) for n, d in files])], ids=["5", "4"])
+def test_a_program_in_a_rar_is_analysed_in_the_mail_behind_a_program_and_inside_one(write, make):
+    archive = make([("a.txt", _TEXT), ("invoice.exe", _HELD)])
+    for name, data in (("a.rar", archive), ("a.exe", _STUB + archive),
+                       ("b.exe", _STUB + bytes(5000) + archive + bytes(900)),
+                       ("c.exe", build_pe(imports=DEMO_IMPORTS, sections=[
+                           (".text", SECTION_CODE, _quiet(0x2000)), (".data", SECTION_DATA, bytes(600) + archive + bytes(900))]))):
+        report = analyse(write(name, data))
+        assert _sha256_of(_HELD) in {c.data["hashes"]["sha256"] for c in report.children}, name
+        assert any(f["key"] == "self_extracting" for f in report.findings) == name.endswith(".exe")
+
+
+def test_a_solid_rar_is_unpacked_up_to_what_is_wanted():
+    """Each file goes on from the one before, wanted or not, and none after
+    the last wanted one is unpacked."""
+    archive = rar.Archive(io.BytesIO(base64.b64decode(_RARS["rar 5, solid"])))
+    names = [m.name for m in archive.members if m.packed]
+    began, real = [], rarlz.Rar5.file
+
+    def file(self, take, keep, goes_on, wide=False):
+        began.append(goes_on)
+        return real(self, take, keep, goes_on, wide)
+    rarlz.Rar5.file = file
+    try:
+        got = {m.name: c.readall() for m, c in archive.contents(lambda m: m.name == names[2], lambda: False)}
+    finally:
+        rarlz.Rar5.file = real
+    assert got == {names[2]: _rar_files()[names[2]]} and began == [False, True, True]
+
+
+def test_a_rar_that_is_cut_gives_what_there_is_and_nothing_made_up():
+    files = _rar_files()
+    for name, data in _RARS.items():
+        data = base64.b64decode(data)
+        for cut in range(len(data) // 5, len(data) - 8, 97):
+            try:
+                archive = rar.Archive(io.BytesIO(data[:cut]))
+            except ValueError:      # in the first header
+                continue
+            for member, content in archive.contents(archive.readable, lambda: False):
+                out = bytearray()
+                with contextlib.suppress(ValueError, EOFError):
+                    while piece := content.read(4096):
+                        out += piece
+                assert files[member.name].startswith(out), (name, cut)
+                assert content.sound or len(out) < member.size or not member.size
+
+
+def test_a_file_that_is_not_what_the_rar_says_is_analysed_and_said(write):
+    for data in (_rar5([_rar5_file("a.exe", _HELD, crc=1)]), _rar4([_rar4_file("a.exe", _HELD, crc=1)]),
+                 _rar5([_rar5_file("a.exe", _HELD, extra=[(2, bytes(33))])])):
+        report = analyse(write("a.rar", data))
+        assert _sha256_of(_HELD) in {c.data["hashes"]["sha256"] for c in report.children}
+        assert "do not have the checksum" in " ".join(report.thin().values())
+
+
+def test_what_is_opened_is_not_called_hot_as_well():
+    """What is random in one of these is a member, and judged as that."""
+    for family in ("zip", "7z", "rar", "cab", "xz"):
+        assert family in DEFAULT_CONFIG["compressed_families"]
+        assert family in DEFAULT_CONFIG["member_analysed_families"]
+
+
+def test_a_rar_with_a_password_is_counted_and_said(write):
+    whole = analyse(write("a.rar", _rar5_data(b"", encrypted=True)))
+    assert "not even names" in " ".join(whole.thin().values())
+    names = analyse(write("b.rar", _rar4([], flags=0x80)))
+    assert "not even names" in " ".join(names.thin().values())
+    one = analyse(write("c.rar", _rar5([_rar5_file("a.exe", _HELD, extra=[(1, bytes(40))]),
+                                        _rar5_file("b.txt", _TEXT)])))
+    four = analyse(write("d.rar", _rar4([_rar4_file("a.exe", _HELD, flags=0x8004), _rar4_file("b.txt", _TEXT)])))
+    for report in (whole, names, one, four):
+        assert _finding_of(report, "archive_encrypted")["severity"] == "low"
+    for report in (one, four):
+        assert [c.filename for c in report.children] == ["b.txt"]
+        assert report.data["archive"]["encrypted_members"] == 1
+
+
+def test_a_stream_whose_name_leads_out_of_its_file_is_at_the_gate(write):
+    """CVE-2025-8088: WinRAR wrote it where the name says."""
+    def packed(stream):
+        return _rar5([_rar5_file("cv.pdf", _TEXT),
+                      _rar5_file("STM", _HELD, kind=3, extra=[(7, stream.encode())], flags=0x20)])
+    for stream in (":..\\..\\Startup\\up.exe", ":..\\up.exe", ":x/../../up.exe"):
+        report = analyse(write("a.rar", packed(stream)))
+        assert _finding_of(report, "archive_path_traversal")["severity"] == "high", stream
+        assert _sha256_of(_HELD) in {c.data["hashes"]["sha256"] for c in report.children}
+    report = analyse(write("b.rar", packed(":Zone.Identifier")))
+    assert "archive_path_traversal" not in {f["key"] for f in report.findings}
+    assert [e["name"] for e in report.data["archive"]["entries"]] == ["cv.pdf", "cv.pdf:Zone.Identifier"]
+    old = _rar4([_rar4_file("cv.pdf", _TEXT), _rar4_file("STM", _HELD, kind=0x7A, tail=":..\\up.exe".encode("utf-16-le"))])
+    assert _finding_of(analyse(write("c.rar", old)), "archive_path_traversal")
+
+
+@pytest.mark.parametrize("make", [
+    lambda files: _rar5([_rar5_file(n, d) for n, d in files]),
+    lambda files: _rar4([_rar4_file(n.replace("/", "\\"), d) for n, d in files]), _zip_bytes], ids=["rar 5", "rar 4", "zip"])
+def test_a_folder_named_as_the_file_beside_it_is_at_the_gate(write, make):
+    """CVE-2023-38831: opening the file ran the script in the folder."""
+    lure = [("cv.pdf ", b"%PDF-1.4"), ("cv.pdf /cv.pdf .cmd", b"@echo hello")]
+    found = _finding_of(analyse(write("a.rar", make(lure))), "archive_folder_decoy")
+    assert found["severity"] == "medium"
+    for files in ([("cv.pdf", _TEXT), ("cv/cv.pdf.cmd", _TEXT)], [("a", _TEXT), ("a/readme.txt", _TEXT)],
+                  [("cv.pdf /cv.pdf .cmd", _TEXT)], [("tool", _TEXT), ("tool/setup.exe", _TEXT)]):
+        report = analyse(write("b.rar", make(files)))
+        assert "archive_folder_decoy" not in {f["key"] for f in report.findings}, files
+
+
+def test_what_a_self_extracting_rar_starts_is_said(write):
+    script = b";The comment below contains SFX script commands\r\nSetup=up.exe /q\r\nSilent=1\r\nDelete=a.txt\r\n"
+    for data in (_rar5([_rar5_file("CMT", script, kind=3), _rar5_file("up.exe", _HELD)]),
+                 _rar4([_rar4_file("CMT", script, kind=0x7A), _rar4_file("up.exe", _HELD)])):
+        report = analyse(write("a.exe", _STUB + data))
+        found = _finding_of(report, "sfx_starts_by_itself")
+        assert found["severity"] == "low" and "shows nothing" in found["detail"]
+        assert "up.exe" not in found["detail"]
+        assert report.data["archive"]["rar_script"] == {"starts": 1, "deletes": 1, "silent": True}
+        assert "archive script.txt" in [c.filename for c in report.children]
+        # Without a program in front of it a comment is only a comment.
+        report = analyse(write("a.rar", data))
+        assert "sfx_starts_by_itself" not in {f["key"] for f in report.findings}
+        assert "archive comment.txt" in [c.filename for c in report.children]
+    quiet = _rar5([_rar5_file("CMT", b"Title=Up\nSetup=\nSilent=0\n", kind=3), _rar5_file("up.exe", _HELD)])
+    assert "sfx_starts_by_itself" not in {f["key"] for f in analyse(write("b.exe", _STUB + quiet)).findings}
+    loud = _rar5([_rar5_file("CMT", "Setup=up.exe\n".encode("utf-16-le"), kind=3), _rar5_file("up.exe", _HELD)])
+    assert "shows nothing" not in _finding_of(analyse(write("c.exe", _STUB + loud)), "sfx_starts_by_itself")["detail"]
+
+
+def test_one_volume_of_a_rar_is_read_as_far_as_it_goes(write):
+    first = _rar5([_rar5_file("a.txt", _TEXT), _rar5_file("up.exe", _HELD[:9000], flags=0x10, size=len(_HELD))], volume=1)
+    report = analyse(write("a.part1.rar", first))
+    assert _sha256_of(_HELD[:9000]) in {c.data["hashes"]["sha256"] for c in report.children}
+    assert "another volume" in " ".join(report.thin().values())
+    second = _rar4([_rar4_file("up.exe", _HELD[9000:], flags=0x8001, size=len(_HELD)), _rar4_file("a.txt", _TEXT)], flags=1)
+    report = analyse(write("a.part2.rar", second))
+    assert [c.filename for c in report.children] == ["a.txt"]
+    assert "begin in the one before" in " ".join(report.thin().values())
+
+
+def test_links_in_a_rar_are_named_and_not_followed(write):
+    links = _rar5([_rar5_file("a.txt", b"", extra=[(5, b"\x01\x00\x0b/etc/passwd")]), _rar5_file("b.txt", _TEXT)])
+    old = _rar4([_rar4_file("a.txt", b"/etc/passwd", system=3, attributes=0o120777 << 0), _rar4_file("b.txt", _TEXT)])
+    for data in (links, old):
+        report = analyse(write("a.rar", data))
+        assert _finding_of(report, "archive_link_entry")
+        assert [c.filename for c in report.children] == ["b.txt"]
+
+
+def test_a_header_whose_checksum_is_wrong_is_read_and_said(write):
+    for data in (_rar5([_rar5_file("up.exe", _HELD)]), _rar4([_rar4_file("up.exe", _HELD)])):
+        data = data.replace(b"up.exe", b"in.exe")
+        report = analyse(write("a.rar", data))
+        assert _sha256_of(_HELD) in {c.data["hashes"]["sha256"] for c in report.children}
+        assert "1 header(s) do not have the checksum" in " ".join(report.thin().values())
+
+
+def test_after_a_file_that_breaks_the_rest_of_a_solid_rar_is_not_guessed_at():
+    data = bytearray(base64.b64decode(_RARS["rar 5, solid"]))
+    first = next(m for m in rar.Archive(io.BytesIO(data)).members if m.size)
+    data[first.offset + 1] ^= 1         # the check of its first block
+    archive, said = rar.Archive(io.BytesIO(data)), []
+    for _, content in archive.contents(archive.readable, lambda: False):
+        with pytest.raises(rarlz.Broken) as caught:
+            content.readall()
+        said.append(str(caught.value))
+    assert len(said) == 4 and set(said) == {"a block whose check does not hold"}
+
+
+def test_a_file_is_as_long_as_the_rar_says():
+    for data in (_rar5([_rar5_file("a.txt", b"abcdef", size=3, crc=zlib.crc32(b"abc"))]),
+                 _rar4([_rar4_file("a.txt", b"abcdef", size=3, crc=zlib.crc32(b"abc"))])):
+        assert _rar_contents(data) == {"a.txt": (b"abc", True)}
+    unknown = _rar5([_rar5_file("a.txt", b"abcdef", size=0, file_flags=4 | 8)])
+    assert _rar_contents(unknown) == {"a.txt": (b"abcdef", True)}
+    large = _rar4_block(0x74, 0x8100, struct.pack("<IIBIIBBHIII", 0, 7, 2, 0, 0, 29, 0x33, 1, 0x20, 0, 5) + b"b")
+    assert rar.Archive(io.BytesIO(_rar4([large]))).members[0].size == 5 << 32 | 7
+
+
+@pytest.mark.parametrize("name", ["rar 4, far back", "rar 5, far back"])
+def test_a_rar_that_breaks_leaves_nothing_in_memory(name):
+    """An error that is kept used to keep the window it happened in."""
+    data = base64.b64decode(_RARS[name])
+    gc.collect()
+    gc.disable()
+    try:
+        tracemalloc.start()
+        for _ in range(6):
+            archive = rar.Archive(io.BytesIO(data[:-300]))
+            for _, content in archive.contents(archive.readable, lambda: False):
+                with contextlib.suppress(ValueError, EOFError):
+                    while content.read(65536):
+                        pass
+        assert tracemalloc.get_traced_memory()[0] < 400_000
+    finally:
+        tracemalloc.stop()
+        gc.enable()
+
+
+def test_a_size_no_file_has_does_not_lose_the_files_before_it(write):
+    huge = _rar4_block(0x74, 0x8100, struct.pack("<IIBIIBBHIII", 0xFFFFFFFF, 5, 2, 0, 0, 29, 0x33, 1, 0x20, 0xFFFFFFF0, 0) + b"b")
+    for data in (_rar4([_rar4_file("up.exe", _HELD), huge]),
+                 _rar5([_rar5_file("up.exe", _HELD), _rar5_block(b"\x02\x02" + _vint5(1 << 66) + b"\x00\x05\x00\x00\x00\x01b")])):
+        assert len(rar.Archive(io.BytesIO(data)).members) == 2
+        report = analyse(write("a.rar", data))
+        assert _sha256_of(_HELD) in {c.data["hashes"]["sha256"] for c in report.children}
+
+
+def test_what_is_wrong_behind_the_end_of_a_file_costs_the_next_one_nothing():
+    packed = rar.Archive(io.BytesIO(base64.b64decode(_RARS["rar 4, text"])))
+    words = next(m for m in packed.members if m.name == "words.txt")
+    good = packed._read(words.offset, words.packed)
+    # Text to be packed with a model that was never begun, after nothing.
+    data = _rar4([_rar4_file("a.txt", b"\x80" * 8, method=0x33, size=0),
+                  _rar4_file("words.txt", good, flags=0x8010, method=0x33, size=words.size, crc=words.crc)])
+    assert _rar_contents(data) == {"words.txt": (_rar_files()["words.txt"], True)}
+
+
+def test_what_rar_before_version_3_packed_is_said_not_to_be_read(write):
+    data = _rar4([_rar4_file("a.exe", _HELD, version=20, method=0x33), _rar4_file("b.txt", _TEXT, version=20)])
+    report = analyse(write("a.rar", data))
+    assert [c.filename for c in report.children] == ["b.txt"]
+    assert "older than RAR 3" in " ".join(report.thin().values())
+
+
+def test_a_name_in_a_rar_4_is_read_in_unicode():
+    """The name in the computer's own characters, and what to change in it."""
+    coded = bytes((0x04, 0b00_01_10_11, ord("a"), 0x16, 0x2D, 0x4E, 0x01, 0b11_00_00_00, 0x80, 0x01))
+    name = rar._name_4(b"abcdefgh\0" + coded, 0x200)
+    assert name == "a\u0416\u4e2ddef" + chr(0x400 | ord("g") + 1) + chr(0x400 | ord("h") + 1)
+    assert rar._name_4("\u00fc.txt".encode("cp437"), 0) == "\u00fc.txt"
+    assert rar._name_4("\u0416.txt".encode("utf-8"), 0x200) == "\u0416.txt"
+    assert rar._name_4(b"abc\0" + coded[:3], 0x200) == "a"
+
+
+def test_a_rar_that_unpacks_to_far_more_than_it_is_stops_at_the_limit(write):
+    """One code for the same long match again and again."""
+    config = {**DEFAULT_CONFIG, "archive_max_member_bytes": 200_000}
+    data = _rar_bomb(2000)
+    assert len(data) < 2500
+    started = time.monotonic()
+    report = analyse(write("a.rar", data), config=config)
+    assert report.children[0].size_bytes == 200_000 and time.monotonic() - started < 20
+    assert "archive_max_member_bytes" in " ".join(report.thin().values())
+
+
+def _rar_bomb(size):
+    """RAR 5: one zero, then a match of 4,097 bytes for every three bits."""
+    bits = []
+
+    def put(value, count):
+        bits.extend(value >> i & 1 for i in range(count - 1, -1, -1))
+    for number in range(20):
+        put({1: 1, 2: 2, 19: 2}.get(number, 0), 4)
+    def lengths(row):
+        at = 0
+        while at < len(row):
+            zeros = next((i for i in range(at, len(row)) if row[i]), len(row)) - at
+            if zeros >= 11:
+                put(0b11, 2)
+                put(min(zeros, 138) - 11, 7)
+                at += min(zeros, 138)
+                continue
+            assert row[at], "a short run of zeros"
+            put({1: 0b0, 2: 0b10}[row[at]], row[at])
+            at += 1
+    codes = [0] * 306 + [0] * 64 + [0] * 16 + [0] * 44
+    codes[0], codes[262 + 43], codes[306] = 1, 1, 1
+    lengths(codes)
+    put(0, 1)
+    for _ in range(size * 8 // 11):
+        put(1, 1)
+        put(511, 9)
+        put(0, 1)
+    unused = -len(bits) % 8
+    bits += [0] * unused
+    body = bytes(int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8))
+    flags = 0x80 | 0x40 | 1 << 3 | 7 - unused
+    head = bytes((flags, 0x5A ^ flags ^ len(body) & 255 ^ len(body) >> 8)) + struct.pack("<H", len(body))
+    return _rar5([_rar5_file("zeros.bin", head + body, file_flags=0, size=1 << 30, packing=1 << 7)])
+
+
+def _wandering(size):
+    """Bytes that keep changing what follows what, so that a model of them
+    fills its memory and starts again."""
+    chance, out = random.Random(45), bytearray()
+    state = 1
+    while len(out) < size:
+        state = (state * 5 + int(chance.random() * 3)) % 4093
+        out.append(state * 7 >> 4 & 63)
+    return bytes(out)
+
+
+#: Made with 7-Zip, with so small a model that it is full again and again.
+_PPMD_7Z = (
+    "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"
+    "XQAQAAAMgNYKAYJ6QDoAAA==")
+
+
+def test_a_7z_packed_with_ppmd_is_unpacked(write, monkeypatch):
+    began, glued = [], []
+    restart, glue = ppmd.Model._restart, ppmd.Model._glue
+    monkeypatch.setattr(ppmd.Model, "_restart", lambda s: (began.append(1), restart(s))[1])
+    monkeypatch.setattr(ppmd.Model, "_glue", lambda s: (glued.append(1), glue(s))[1])
+    report = analyse(write("a.7z", base64.b64decode(_PPMD_7Z)))
+    files = {**_rar_files(), "wandering.bin": _wandering(9000)}
+    assert {c.data["hashes"]["sha256"] for c in report.children} == \
+        {_sha256_of(files[n]) for n in ("words.txt", "zeros.bin", "wandering.bin", "calls.exe")}
+    assert not report.is_unfinished and len(began) > 2 and glued
+    with pytest.raises(ValueError):
+        sevenzip_module._step(b"\x03\x04\x01", b"", iter(()), 5)
+
+
+def test_filters_cost_no_more_than_they_can(monkeypatch):
+    """Thousands may be asked for on the same bytes, and each takes time."""
+    ran = []
+    out = rarlz._Output()
+    out.file(1 << 20, False)
+    for _ in range(3):
+        out.add(0, 100, lambda data, at: (ran.append(at), data)[1])
+    out.window += bytes(200)
+    assert out.ready() == bytes(200) and ran == [0, 0, 0]
+    for _ in range(500):
+        out.add(0, 100, lambda data, at: (ran.append(at), data)[1])
+    out.window += bytes(200)
+    with pytest.raises(rarlz.Broken):
+        out.ready()
+    assert len(ran) == 3 + rarlz._MOST_ON_EACH_OTHER
+    # Blocks of nothing are a place to stop too.
+    data = _rar5([_rar5_file("a.bin", b"\x00\x5a\x00" * 5000, file_flags=0, size=10, packing=1 << 7)])
+    archive, asked = rar.Archive(io.BytesIO(data)), []
+    with pytest.raises(TimeoutError):
+        next(archive.contents(archive.readable, lambda: asked.append(1) or len(asked) > 50))[1].read(1)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_a_damaged_rar_costs_nothing_but_itself(seed):
+    chance = random.Random(seed)
+    for name, data in _RARS.items():
+        data = bytearray(base64.b64decode(data))
+        for _ in range(4):
+            data[chance.randrange(8, len(data))] = chance.randrange(256)
+        with contextlib.suppress(ValueError, EOFError, struct.error):
+            archive = rar.Archive(io.BytesIO(data))
+            for _, content in archive.contents(archive.readable, lambda: False):
+                out = 0
+                with contextlib.suppress(ValueError, EOFError):
+                    while out < 1 << 20 and (piece := content.read(65536)):
+                        out += len(piece)

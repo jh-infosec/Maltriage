@@ -110,7 +110,7 @@ DEFAULT_CONFIG = {
     # and `high_file_entropy` fired on 94.7% of them. A finding that fires on
     # nineteen files in twenty of a format says something about the format.
     "compressed_families": ["zip", "gzip", "png", "jpeg", "gif", "pdf", "chm", "ico", "cab",
-                            "7z", "xz", "bzip2", "zstd"],
+                            "7z", "xz", "bzip2", "zstd", "rar"],
     # Containers stored, not compressed, whose members are unpacked and
     # analysed as children. A hot window in one is a member's, and is that
     # member's finding; at the container it is `low`. Added in v0.7.5 with
@@ -119,7 +119,7 @@ DEFAULT_CONFIG = {
     # Office document stores its XML and deflates the rest), so a hot window
     # at the container was a member's, said again at `medium`.
     "member_analysed_families": ["tar", "iso", "fat", "onenote", "chm", "zip", "gzip", "cab",
-                                 "7z", "xz", "bzip2", "zstd"],
+                                 "7z", "xz", "bzip2", "zstd", "rar"],
     # Files searched for a whole program inside them, as it is or XOR-ed
     # (v0.7.32). Programs only: that is what was measured.
     "embedded_program_families": ["pe", "elf", "macho"],

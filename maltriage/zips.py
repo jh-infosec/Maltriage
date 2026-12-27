@@ -422,6 +422,16 @@ class Archive:
         return out
 
 
+def kept(exc: Exception) -> Exception:
+    """The same error without where it happened. An error that is kept holds on
+    to all that was in use there, a window of 128 MiB among it, until Python
+    next looks for what refers to itself."""
+    try:
+        return type(exc)(*exc.args)
+    except Exception:
+        return RuntimeError(type(exc).__name__)
+
+
 def describe(exc: BaseException) -> str:
     """Why a member did not read, without its name."""
     text = str(exc) if isinstance(exc, (ValueError, EOFError, zlib.error, lzma.LZMAError)) else ""

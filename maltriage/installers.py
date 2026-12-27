@@ -41,7 +41,7 @@ import struct
 import zlib
 from typing import Any, Callable
 
-from . import cab, inno as inno_setup, nsis as nsis_setup, resources, sevenzip
+from . import cab, inno as inno_setup, nsis as nsis_setup, rar as rar_archives, resources, sevenzip
 
 Read = Callable[[int, int], bytes]
 Span = tuple[str, int, int]
@@ -261,11 +261,11 @@ def outlines(read: Read, start: int, end: int, inno_table: bytes | None = None,
 def explain(read: Read, start: int, end: int, inno_table: bytes | None = None,
             burn_section: bytes | None = None) -> list[Span]:
     """(kind, start, end) for every part of the overlay that accounts for
-    itself: of a ZIP or a 7z, where its files are, and not what lies between
+    itself: of a ZIP, a 7z or a RAR, where its files are, and not what lies between
     them or cannot be read."""
     out = []
     for span in outlines(read, start, end, inno_table, burn_section) + _joined(read, end, []):
-        if span[0] in ("ZIP", "7-Zip"):
+        if span[0] in ("ZIP", "7-Zip", "RAR"):
             out.extend((span[0], max(lo, start), hi) for lo, hi in member_spans(read, *span)
                        if start < hi <= end and lo < hi)
         elif span[0] == "Inno Setup":
@@ -385,6 +385,11 @@ def member_spans(read: Read, kind: str, start: int, end: int) -> list[tuple[int,
     if kind == "7-Zip":
         try:
             return sevenzip.Archive(_Window(read, start, end)).extents(start)
+        except Exception:       # said when it is opened
+            return []
+    if kind == "RAR":
+        try:
+            return rar_archives.Archive(_Window(read, start, end)).extents(start)
         except Exception:       # said when it is opened
             return []
     if kind == "NSIS":

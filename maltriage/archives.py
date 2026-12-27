@@ -57,21 +57,19 @@ from typing import Any
 from .base import RandomAccessExtractor
 from .config import config_bool, config_int, config_list
 from .models import machine_fault, mk_finding, reason
-from . import cab, chm, disk, inno, installers, msi, nsis, onenote, pyinstaller, rtf, sevenzip, xlm, zips
+from . import cab, chm, disk, inno, installers, msi, nsis, onenote, pyinstaller, rar, rtf, sevenzip, xlm, zips
 from .embedded import Decoded
 
-#: Families this extractor will open. RAR is recognised by the signature
-#: table and deliberately not opened: it needs a third-party decompressor, and
-#: an optional dependency that unpacks hostile input is a larger decision than
-#: an optional dependency that parses it. 7z was thought to until v0.7.39.
+#: Families this extractor will open. 7z and RAR were thought to need a
+#: third-party decompressor, an optional dependency that unpacks hostile
+#: input, until v0.7.39 and v0.7.46.
 ARCHIVE_FAMILIES = ("zip", "gzip", "tar", "iso", "fat", "rtf", "onenote", "chm", "cab",
-                    "7z", "xz", "bzip2", "zstd")
+                    "7z", "xz", "bzip2", "zstd", "rar")
 
 #: Recognised, not opened. Reported so the absence of member analysis has a
 #: reason attached rather than looking like an archive with nothing in it.
-UNSUPPORTED_FAMILIES = ("rar", "udf", "vhd", "vhdx")
+UNSUPPORTED_FAMILIES = ("udf", "vhd", "vhdx")
 _UNSUPPORTED_REASONS = {
-    "rar": "unpacking it needs a third-party decompressor this tool does not take",
     "udf": "it is a UDF image with no ISO 9660 tree, and this tool reads ISO 9660 and FAT",
     "vhd": "a virtual disk holds a partitioned volume, usually NTFS, which this tool does not read",
     "vhdx": "a virtual disk holds a partitioned volume, usually NTFS, which this tool does not read",
@@ -640,6 +638,9 @@ class ArchiveExtractor(RandomAccessExtractor):
             elif family == "7z":
                 with path.open("rb") as handle:
                     self._sevenzip(handle, Path(staging) if staging else None, budget, data)
+            elif family == "rar":
+                with path.open("rb") as handle:
+                    self._rar(handle, Path(staging) if staging else None, budget, data)
             elif family in ("xz", "bzip2", "zstd"):
                 self._stream(path, family, Path(staging) if staging else None, budget, data)
             elif family == "rtf":
@@ -729,6 +730,9 @@ class ArchiveExtractor(RandomAccessExtractor):
         # more useful.
         data["container_kind"] = _container_kind(data["entries"])
         data["duplicate_names"], data["case_collisions"] = _name_collisions(data["entries"])
+        decoys = _folder_decoys(data["entries"])
+        if decoys:
+            data["folder_decoys"] = decoys
         data["macro_project"] = _has_macro_project(data["entries"])
         if data["container_kind"] == "ooxml":
             # Read now, while the parts are still staged: the directory is
@@ -949,6 +953,89 @@ class ArchiveExtractor(RandomAccessExtractor):
             self._stage(content, prefix + member.name, entry, staging, budget, data)
         if data["truncated"]:
             budget.note("more in the archive than may be opened, so what runs came first")
+
+    def _rar(self, handle, staging: Path | None, budget: Budget,
+             data: dict[str, Any], prefix: str = "") -> None:
+        """The files of a RAR, in the order they are packed, as with a 7z. Its
+        comment is a member too: in one that unpacks itself it says what is
+        run, and `prefix` is given for those."""
+        try:
+            archive = rar.Archive(handle)
+        except rar.Encrypted as exc:
+            data["encrypted_members"] += 1
+            data["parse_errors"].append(f"rar: {exc}, so not even names are known")
+            return
+        data["parse_errors"].extend(f"rar: {note}" for note in archive.notes)
+        if archive.damaged_headers:
+            data["parse_errors"].append(
+                f"rar: {archive.damaged_headers} header(s) do not have the checksum they "
+                "give, and were read as they are")
+        elsewhere = sum(m.begins_before for m in archive.members)
+        if elsewhere:
+            data["parse_errors"].append(
+                f"rar: one volume of several: {elsewhere} file(s) begin in the one before "
+                "and cannot be read from here")
+        comment = archive.comment(budget.out_of_time)
+        if comment:
+            self._comment(comment, staging, budget, data, prefix)
+
+        def named(member: rar.Member) -> str:
+            return prefix + (f"{member.of}:{member.name}" if member.stream else member.name)
+
+        files = [m for m in archive.members if not m.is_directory]
+        chosen, left = _within(files, budget, lambda m: not archive.readable(m))
+        data["_queues"] = [*data.get("_queues", []), _Left(left)]
+        for member in files:
+            if id(member) in chosen:
+                continue
+            if not budget.take_listing():
+                data["truncated"] = True
+                return
+            data["member_count"] += 1
+            data["encrypted_members"] += member.encrypted
+            data["truncated"] = data["truncated"] or archive.readable(member)
+            if member.link:
+                data["refused"].append({"name": _display(named(member)), "reason": "link entry"})
+            data["entries"].append({
+                "name": _display(named(member)), "declared_size": member.size,
+                "compressed_size": member.packed, "encrypted": member.encrypted, "staged": False})
+        for member, content in archive.contents(lambda m: id(m) in chosen, budget.out_of_time):
+            if budget.out_of_time() or not budget.take_listing():
+                data["truncated"] = True
+                return
+            data["member_count"] += 1
+            entry = {"name": _display(named(member)), "declared_size": member.size,
+                     "compressed_size": member.packed, "encrypted": False}
+            place = prefix + member.name
+            if member.stream:
+                # A stream has no folder, so a name with one leads out of the
+                # file it belongs to (CVE-2025-8088).
+                own = re.split(r"[\\/]", member.name)
+                if len(own) > 1:
+                    data["refused"].append({"name": entry["name"],
+                                            "reason": "path escapes the container"})
+                place = f"{prefix}{member.of} stream/{own[-1] or 'stream'}"
+            self._stage(content, place, entry, staging, budget, data)
+            if budget.bytes_used >= budget.max_total_bytes:
+                return
+        if data["truncated"]:
+            budget.note("more in the archive than may be opened, so what runs came first")
+
+    def _comment(self, comment: bytes, staging: Path | None, budget: Budget,
+                 data: dict[str, Any], prefix: str) -> None:
+        script = rar.script(comment) if prefix else {}
+        if script:
+            starts = [v for k in ("setup", "presetup", "setupcode") for v in script.get(k, []) if v]
+            data["rar_script"] = {"starts": len(starts), "deletes": len(script.get("delete", [])),
+                                  "silent": script.get("silent", ["0"])[-1] not in ("", "0")}
+        if budget.out_of_time() or not budget.take_listing():
+            data["truncated"] = True
+            return
+        data["member_count"] += 1
+        name = prefix + ("archive script.txt" if script else "archive comment.txt")
+        self._stage(io.BytesIO(comment), name,
+                    {"name": name, "declared_size": len(comment), "compressed_size": None,
+                     "encrypted": False}, staging, budget, data)
 
     def _disk(self, path: Path, family: str, staging: Path | None, budget: Budget,
               data: dict[str, Any]) -> None:
@@ -1268,19 +1355,15 @@ class ArchiveExtractor(RandomAccessExtractor):
                     continue
                 short = {"7-Zip": "7z", "cabinet": "cab", "Inno Setup": "inno", "gzip": "gz",
                          "bzip2": "bz2"}.get(kind, kind.lower())
-                if kind == "RAR":
-                    data["parse_errors"].append(
-                        f"appended: the {kind} data behind the program is recognised and not "
-                        "opened, so nothing here says what is in it")
-                    described.append({"kind": kind, "bytes": end - start, "files": 0,
-                                      "opened": False})
-                    continue
                 where = "appended" if found.first >= behind > 0 else "inside"
                 before, prefix = data["member_count"], f"{where} {number}.{short}/"
                 try:
                     if short == "7z":
                         self._sevenzip(_Slice(handle, start, end - start), staging, budget, data,
                                        prefix)
+                    elif short == "rar":
+                        self._rar(_Slice(handle, start, end - start), staging, budget, data,
+                                  prefix)
                     elif short == "cab":
                         self._cabinet(cab.Window(handle, start, end - start), prefix, staging,
                                       budget, data, config)
@@ -1806,6 +1889,19 @@ class ArchiveExtractor(RandomAccessExtractor):
         out.extend(_resource_findings(self.name, data))
         out.extend(_appended_findings(self.name, data))
         out.extend(_msi_findings(self.name, data))
+        out.extend(_script_findings(self.name, data))
+
+        decoys = data.get("folder_decoys") or 0
+        if decoys:
+            # Medium: no computer can have a file and a folder of one name in
+            # one place, so nobody packs that by accident, and what is counted
+            # has a program or script named after the file in the folder too.
+            out.append(mk_finding(
+                self.name, "archive_folder_decoy",
+                f"{decoys} file(s) here share their name with a folder that holds a program or "
+                "script named after them: old versions of WinRAR run that when the file is "
+                "opened (CVE-2023-38831)", "medium",
+                evidence=[{"name": "files", "value": decoys}]))
 
         ratio = _expansion_ratio(data)
         floor = config_int(config, "archive_ratio_floor_bytes", 1048576)
@@ -2072,6 +2168,21 @@ def _msi_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def _script_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, Any]]:
+    """What a self-extracting RAR does by itself. `low`: it is how installers
+    are made with WinRAR, and also how a program is given one to carry in
+    front of it. The script is a member, and says which."""
+    found = data.get("rar_script") or {}
+    if not found.get("starts"):
+        return []
+    return [mk_finding(
+        extractor, "sfx_starts_by_itself",
+        f"once unpacked the archive starts {found['starts']} program(s) or command(s) by itself"
+        + (", and shows nothing while it does" if found["silent"] else ""), "low",
+        evidence=[{"name": "starts", "value": found["starts"]},
+                  {"name": "silent", "value": int(found["silent"])}])]
+
+
 def _appended_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, Any]]:
     """That a program unpacks files from behind itself, and how many.
 
@@ -2157,6 +2268,22 @@ def _name_collisions(entries: list[dict[str, Any]]) -> tuple[int, int]:
         seen.add(name)
         folded.add(name.casefold())
     return exact, by_case
+
+
+def _folder_decoys(entries: list[dict[str, Any]]) -> int:
+    """Files that share their name with a folder in which something Windows
+    runs is named after them: `a.pdf ` beside `a.pdf /a.pdf .cmd`."""
+    files, folders = set(), {}
+    for entry in entries:
+        name = str(entry.get("name") or "").replace("\\", "/").casefold()
+        folder, _, last = name.rpartition("/")
+        if not last:
+            continue
+        files.add(name)
+        own = folder.rpartition("/")[2].rstrip()
+        if own and last.startswith(own) and last.rstrip().endswith(_RUNS):
+            folders[folder] = True
+    return len(files & folders.keys())
 
 
 #: Relationship types that make Office fetch the target by itself, on open.

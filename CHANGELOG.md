@@ -1,5 +1,51 @@
 # Changelog
 
+## Version 0.7.46 - RAR files are opened
+
+RAR is what malware is mailed in when a ZIP would be opened by the mail
+filter. Until now one was recognised and nothing more. It was put down to
+needing somebody else's decompressor; the methods are written out here
+instead, in plain Python, with nothing to install and nothing run.
+
+- **RAR 3 and 4, and RAR 5 to 7**, on their own, behind a program and inside one.
+  Each file is analysed as a member and checked against the CRC-32 or BLAKE2
+  the archive gives for it.
+- **All the ways RAR packs**: its two LZ methods, the text method PPMd, solid
+  archives, and the filters for programs, pictures and sound.
+- **PPMd in 7z** is read with it, which was the last method 7-Zip offers by itself
+  that was not.
+
+### What is used against the person who opens one
+
+- A file can have a hidden data stream, and WinRAR before 7.13 wrote one
+  wherever its name said (CVE-2025-8088). Streams are members now, and a name
+  that leads out of its file is **`archive_path_traversal`**, `high`.
+- **`archive_folder_decoy`**, `medium`: a file and a folder of the same name, with a
+  program or script named after the file in the folder. WinRAR before 6.23 ran
+  that when the file was opened (CVE-2023-38831). Looked for in every archive.
+- **`sfx_starts_by_itself`**, `low`: a self-extracting RAR says in its comment what
+  to run once it is unpacked, and whether to show anything. How many and
+  whether it is silent are said, and the script itself is a member.
+
+### What is not read, and said
+
+Anything with a password. What RAR 1.5 and 2 packed, from before 2002. A file
+that begins in another volume of a set; one that ends in another is read as far
+as it goes. RAR takes about a second for 8 MB, and for 150 KB of what is packed
+with PPMd, under the same limits as everything else.
+
+### Checked against
+
+unRAR, on the test archives of libarchive and of Python's `rarfile`, 157 of
+them: every file both can read is the same. 3,342 files packed by four versions
+of RAR with 60 different settings: every byte is right. Broken archives, over
+300,000 of them, cost nothing but themselves. One that is cut short gives what
+there was and nothing made up. Complete reports on 12,780 ordinary files are the
+same as before.
+
+A file in a 7z or an Inno Setup installer that does not read no longer keeps the
+memory it was unpacked with until much later.
+
 ## Version 0.7.45 - envelopes Shadowfax can read
 
 Shadowfax refused every envelope maltriage wrote: "unsupported envelope version

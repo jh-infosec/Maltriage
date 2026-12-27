@@ -11,8 +11,8 @@ cannot be read without everything before it. They are given in that order, and
 what is not wanted is decompressed and passed over.
 
 Everything the archive says about itself is checked against the file or
-bounded before it is used. What is not read: PPMd, and anything encrypted,
-which is said.
+bounded before it is used. PPMd is in `ppmd.py`, since v0.7.46. What is not
+read is anything encrypted, which is said.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ import zlib
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 
-from . import inflate64
+from . import inflate64, ppmd, zips
 
 MAGIC = b"7z\xbc\xaf\x27\x1c"
 #: The largest list of files read, how many files, streams and coders one may
@@ -47,7 +47,8 @@ _BRANCH = {b"\x03\x03\x01\x03": lzma.FILTER_X86, b"\x04": lzma.FILTER_X86,
            b"\x03\x03\x05\x01": lzma.FILTER_ARM, b"\x07": lzma.FILTER_ARM,
            b"\x03\x03\x07\x01": lzma.FILTER_ARMTHUMB, b"\x08": lzma.FILTER_ARMTHUMB,
            b"\x03\x03\x08\x05": lzma.FILTER_SPARC, b"\x09": lzma.FILTER_SPARC}
-_NAMES = {b"\x03\x04\x01": "PPMd", b"\x04\xf7\x11\x01": "Zstandard", b"\x0a": "the ARM64 filter"}
+_PPMD = b"\x03\x04\x01"
+_NAMES = {b"\x04\xf7\x11\x01": "Zstandard", b"\x0a": "the ARM64 filter"}
 
 
 class Encrypted(ValueError):
@@ -402,7 +403,7 @@ class Archive:
                 try:
                     stream = _Stream(self._unpacked(self._folders[current], self._packed))
                 except (ValueError, IndexError) as exc:
-                    stream, failed = None, exc
+                    stream, failed = None, zips.kept(exc)
             content = Content(stream, member, failed)
             yield member, content
             content.finish(stop)
@@ -436,13 +437,13 @@ class Content(io.RawIOBase):
 
     def _next(self, size: int) -> bytes:
         if self.failed is not None:
-            raise self.failed
+            raise zips.kept(self.failed)
         if not self._left:
             return b""
         try:
             out = self._stream.read(min(size, self._left))
         except Exception as exc:
-            self.failed = exc
+            self.failed = zips.kept(exc)
             raise
         self._left -= len(out)
         self._crc = zlib.crc32(out, self._crc)
@@ -536,7 +537,31 @@ def _step(method: bytes, settings: bytes, pieces: Iterator[bytes], size: int) ->
         return _bunzipped(pieces)
     if method == _DEFLATE64:
         return _inflated64(pieces)
+    if method == _PPMD:
+        if len(settings) != 5:
+            raise ValueError("PPMd with no settings")
+        return _text(settings[0], int.from_bytes(settings[1:], "little"), pieces, size)
     raise ValueError(f"{_NAMES.get(method, 'method ' + method.hex())} is not something this reader unpacks")
+
+
+def _text(order: int, memory: int, pieces: Iterator[bytes], size: int) -> Iterator[bytes]:
+    def packed() -> Iterator[int]:
+        for piece in pieces:
+            yield from piece
+        raise EOFError("the data stops before its own end")
+    model = ppmd.Model()
+    model.start(order, memory)
+    model.begin(packed().__next__, carryless=False)
+    out, symbol = bytearray(), model.symbol
+    for _ in range(size):
+        byte = symbol()
+        if byte < 0:
+            break
+        out.append(byte)
+        if len(out) >= 4096:
+            yield bytes(out)
+            out.clear()
+    yield bytes(out)
 
 
 def _dictionary(asked: int, size: int) -> int:
