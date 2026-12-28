@@ -1034,6 +1034,8 @@ class ArchiveExtractor(RandomAccessExtractor):
         comment = archive.comment(budget.out_of_time)
         if comment:
             self._comment(comment, staging, budget, data, prefix)
+        elif any(not m.version and m.method for m in archive.comments):
+            data["parse_errors"].append("rar: its comment is packed by a method that is not read")
 
         def named(member: rar.Member) -> str:
             return prefix + (f"{member.of}:{member.name}" if member.stream else member.name)

@@ -1,5 +1,5 @@
 """
-RAR archives, version 3 and later, read without RAR's own library.
+RAR archives, version 2 and later, read without RAR's own library.
 
 Malware is mailed in RAR because mail filters open it less often than ZIP,
 and until v0.7.46 this tool did not either. The methods it packs with are in
@@ -45,6 +45,10 @@ _CHUNK = 1 << 16
 _MOST_COMMENT = 1 << 20
 
 
+#: Which of our methods reads what a version of RAR packed.
+_VERSIONS = {20: 2, 26: 2, 29: 3, 36: 3}
+
+
 class Encrypted(ValueError):
     """The names are encrypted too."""
 
@@ -58,7 +62,7 @@ class Member:
     crc: int | None = None
     blake: bytes | None = None
     method: int = 0                 # 0 stored
-    version: int = 5                # 3 or 5, 7 for the larger windows, 0 not read
+    version: int = 5                # 2, 3 or 5, 7 for the larger windows, 0 not read
     window: int = 1 << 20
     solid: bool = False             # goes on from the file before
     encrypted: bool = False
@@ -200,6 +204,13 @@ class Archive:
         if kind == 0x73:
             self.volume, self.numbered = bool(flags & 1), bool(flags & 0x10)
             self.number = 0 if flags & 0x100 else None
+            if flags & 0x02 and size >= 26:
+                # RAR 2 and before had the comment in here, as a block.
+                own, unpacked, version, method = struct.unpack_from("<HHBB", block, 18)
+                if block[15] == 0x75 and 13 <= own <= size - 13 and method >= 0x30:
+                    self.comments.append(Member(
+                        "CMT", unpacked, own - 13, at + 26, method=method - 0x30,
+                        version=_VERSIONS.get(version, 0)))
             if flags & 0x80:
                 raise Encrypted("the archive's headers are encrypted")
             return at + size
@@ -226,7 +237,7 @@ class Archive:
         unix = system in (3, 4, 5) and attributes >> 12 & 15
         member = Member(
             name.replace("\\", "/"), 0 if unknown else size, packed, data, crc, unknown=unknown,
-            method=method - 0x30, version=3 if version in (29, 36) else 0,
+            method=method - 0x30, version=_VERSIONS.get(version, 0),
             window=0x10000 << (flags >> 5 & 7), solid=bool(flags & 0x10),
             encrypted=bool(flags & 0x04), is_directory=is_directory or unix == 4,
             link="symbolic" if unix == 10 else None,
@@ -427,7 +438,7 @@ class Archive:
         broken: dict[int, Exception] = {}
         chosen = [wanted(m) for m in self.members]
         # The last file each run of solid ones has to be unpacked for.
-        needed, need = [False] * len(chosen), dict.fromkeys((0, 3, 5), False)
+        needed, need = [False] * len(chosen), dict.fromkeys((0, 2, 3, 5), False)
         for i in range(len(chosen) - 1, -1, -1):
             member = self.members[i]
             if not member.method:
@@ -446,7 +457,9 @@ class Archive:
                     broken.pop(family, None)
                 failed = broken.get(family)
                 if not failed and not family:
-                    failed = rarlz.Unknown("packed by a method older than RAR 3 or newer than RAR 7")
+                    failed = rarlz.Unknown("packed by a method older than RAR 2 or newer than RAR 7")
+                if not failed and family == 2 and member.unknown:
+                    failed = ValueError("a file of RAR 2 without its size")
                 if not failed and member.encrypted:
                     failed = ValueError("it goes on from a file that is encrypted")
                 if not failed and member.begins_before:
@@ -455,6 +468,9 @@ class Archive:
             if failed is None:
                 if not member.method:
                     pieces = iter(self._take(member), b"")
+                elif family == 2:
+                    unpacker = unpackers.setdefault(2, rarlz.Rar2())
+                    pieces = unpacker.file(self._take(member), member.window, member.solid, member.size)
                 elif family == 3:
                     unpacker = unpackers.setdefault(3, rarlz.Rar3())
                     pieces = unpacker.file(self._take(member), member.window, member.solid)
@@ -475,12 +491,15 @@ class Archive:
         for member in self.comments:
             if member.encrypted or not member.packed:
                 continue
-            fresh = rarlz.Rar3() if member.version == 3 else rarlz.Rar5()
             pieces = iter(self._take(member), b"")
             if member.method:
                 if not member.version:
                     continue
-                pieces = fresh.file(self._take(member), member.window, False)
+                if member.version == 2:
+                    pieces = rarlz.Rar2().file(self._take(member), member.window, False, member.size)
+                else:
+                    fresh = rarlz.Rar3() if member.version == 3 else rarlz.Rar5()
+                    pieces = fresh.file(self._take(member), member.window, False)
             try:
                 return io.BufferedReader(Content(pieces, member, None, stop)).read(_MOST_COMMENT)
             except (ValueError, EOFError):

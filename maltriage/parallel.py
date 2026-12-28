@@ -18,6 +18,7 @@ import multiprocessing
 import os
 import signal
 import threading
+import time
 from collections import deque
 from concurrent.futures import Future, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
@@ -37,6 +38,9 @@ log = logging.getLogger(__name__)
 _AHEAD = 16
 #: As many as Windows lets one process wait for.
 MOST_JOBS = 60
+
+#: How long after a process is gone the others are given up on, in seconds.
+_SILENCE = 3.0
 
 _ENDED = ("the process analysing it was ended before it finished; running out of memory is "
           "the usual cause")
@@ -94,12 +98,40 @@ def _one(path: str) -> Report | OSError:
     return attempt(Path(path), _state["config"], _state["extractors"])
 
 
-def _result(future: Future) -> Report | OSError:
+def _result(future: Future, inner: ProcessPoolExecutor | None = None) -> Report | OSError:
     """Windows does not interrupt a wait for Ctrl+C, however long it is, so
     this is many short ones: it was heard when the file was done (v0.7.43)."""
+    since = None
     while not wait([future], timeout=0.2).done:
-        pass
+        if all(process.is_alive() for process in _processes(inner)):
+            since = None
+        elif since is None:
+            since = time.monotonic()
+        elif time.monotonic() - since > _SILENCE:
+            # Python notices a process that is gone at once, unless it went in
+            # the middle of what it had to say.
+            if inner is not None:
+                _end_all(inner)
+            since = None
     return future.result()
+
+
+def _processes(inner: ProcessPoolExecutor | None) -> list[Any]:
+    return list((getattr(inner, "_processes", None) or {}).values())
+
+
+def _end_all(inner: ProcessPoolExecutor) -> None:
+    """Ends the processes, and the wait for what they were saying. Half a
+    result was waited for without end: this process holds the other end of the
+    line open as well, so it never heard that nobody was left (v0.7.50)."""
+    running = _processes(inner)
+    for process in running:
+        process.kill()
+    for process in running:
+        process.join(2)
+    line = getattr(getattr(inner, "_result_queue", None), "_writer", None)
+    if line is not None and not line.closed:
+        line.close()
 
 
 class _Pool:
@@ -131,6 +163,9 @@ class _Pool:
             broken.set_exception(exc)
             return broken
 
+    def result(self, future: Future) -> Report | OSError:
+        return _result(future, self._inner)
+
     def again(self) -> None:
         self._inner.shutdown(wait=False, cancel_futures=True)
         self._inner = self._new(self._jobs)
@@ -140,16 +175,12 @@ class _Pool:
         ended it is known which file did it."""
         with self._new(1) as pool:
             try:
-                return _result(pool.submit(_one, str(path)))
+                return _result(pool.submit(_one, str(path)), pool)
             except BrokenProcessPool:
                 return unread(path, _ENDED)
 
     def _end(self) -> None:
-        running = list((getattr(self._inner, "_processes", None) or {}).values())
-        for process in running:
-            process.kill()
-        for process in running:
-            process.join(2)
+        _end_all(self._inner)
 
     def close(self, now: bool) -> None:
         """`now` ends the files being worked on, rather than waiting."""
@@ -205,7 +236,7 @@ def analysed(paths: Iterable[Path], config: dict[str, Any] | None = None,
                 return
             path, future = waiting.popleft()
             try:
-                yield _result(future)
+                yield pool.result(future)
             except BrokenProcessPool:
                 # Every file given out has gone with it, and which one did it
                 # is not known. The first of them is done alone, and the rest

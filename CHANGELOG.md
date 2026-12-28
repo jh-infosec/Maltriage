@@ -1,5 +1,31 @@
 # Changelog
 
+## Version 0.7.50 - RAR 2, and a scan that could wait for ever
+
+### `--jobs`
+
+A scan of several files at once could hang, for good. When one of its processes
+was ended in the middle of sending a result, by Ctrl+C or by the computer for
+want of memory, the other half was waited for without end. It is not any more: a
+scan that is stopped stops, and one that lost a process goes on, with that file
+done again by itself.
+
+### RAR
+
+- **What RAR 2.0 to 2.8 packed is read**, which was the default until 2002 and
+  which WinRAR still opens: its method for files and its other one for sound,
+  solid archives, on their own, behind a program and in parts. Of RAR only what
+  version 1 packed is left, and that is said.
+- **The script of a self-extracting RAR 2.** It had its comment inside the first
+  header, and what the archive starts by itself (`sfx_starts_by_itself`) is read
+  from there too.
+- A RAR of any version that is cut short could end in a few bytes that were not
+  in it. They are left out.
+
+No program makes these archives any more, so a packer was written to test the
+reader, and unRAR 7 was the judge of both: 7,500 files, every byte the same. Two
+archives by RAR 2 itself are read right as well.
+
 ## Version 0.7.49 - nothing stops a scan, and nothing hides a script
 
 ### Update for this one

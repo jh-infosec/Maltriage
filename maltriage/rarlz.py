@@ -10,8 +10,9 @@ a small program for a machine of their own. RAR itself only ever wrote six of
 them, and newer versions of it run no others, so those six are known by their
 checksum here, and nothing is run.
 
-RAR 7 added larger windows to the method of RAR 5, which is read too. RAR 1.5
-and 2 packed differently, and what they made is said not to be read.
+RAR 7 added larger windows to the method of RAR 5, which is read too. RAR 2 had
+one much like that of RAR 3, and another for sound. RAR 1.5 packed differently,
+and what it made is said not to be read.
 
 A decoder yields the output piece by piece and keeps the window between files,
 because in a solid archive every file goes on from the one before. Written
@@ -31,6 +32,8 @@ _PIECE = 1 << 18
 #: The window kept, whatever the archive asks for, which can be 64 GiB. One
 #: that does reach further back is said not to read.
 _WINDOW = 128 << 20
+#: How much more is held before what is not needed is let go of.
+_SLACK = 1 << 20
 #: A filter works on this much at most, by each format.
 _FILTER_5 = 4 << 20
 _FILTER_3 = 0x3C000
@@ -106,6 +109,20 @@ class _Bits:
     def over(self) -> bool:
         """Whether more was read than there is."""
         return self.count < self.spare
+
+    def ended(self) -> bool:
+        """Whether too little is left for new codes: what fills up the last
+        byte, or the data to sixteen."""
+        while self.count < 40 and not self.spare:
+            self.fill()
+        return self.count - self.spare < 40
+
+    def symbol(self, table: list[int]) -> int:
+        if self.count < 15:
+            self.fill()
+        code = table[self.held >> self.count - 15 & 32767]
+        self.count -= code & 15
+        return code >> 4
 
     def align(self) -> None:
         self.count &= ~7
@@ -388,6 +405,9 @@ class _Output:
         """What can be handed on: up to a filter whose bytes are not all
         there yet. Those that lie on each other work on what the last left."""
         window, filters = self.window, self.filters
+        # What was made after the data ran out waits until it is known that it
+        # ended there, and did not break off.
+        top = len(window) if final or self.sure is None else max(self.sent, self.sure)
         out: list[bytes | bytearray] = []
         done = 0
         while done < len(filters):
@@ -395,7 +415,7 @@ class _Output:
             start -= self.gone
             if start < self.sent:
                 raise Broken("filters that lie across each other")
-            if start + size > len(window):
+            if start + size > top:
                 break
             out.append(window[self.sent:start])
             data = window[start:start + size]
@@ -416,17 +436,19 @@ class _Output:
         del filters[:done]
         if final and filters:
             raise Broken("a filter for more than there is")
-        end = len(window)
+        end = top
         if filters:
             end = min(end, filters[0][0] - self.gone)
         if end > self.sent:
             out.append(window[self.sent:end])
             self.sent = end
         extra = self.sent - self.keep
-        if extra > max(self.keep >> 3, 1 << 20):
+        if extra > max(self.keep >> 3, _SLACK):
             del window[:extra]
             self.gone += extra
             self.sent -= extra
+            if self.sure is not None:
+                self.sure -= extra
         return b"".join(out)
 
     def copy(self, back: int, size: int) -> None:
@@ -1036,3 +1058,253 @@ def _number(bits: _Bits) -> int:
         value = bits.get(8)
         return value if value >= 16 else 0xFFFFFF00 | value << 4 | bits.get(4)
     return bits.get(16) if kind == 2 else bits.get(32)
+
+
+# --------------------------------------------------------------------- RAR 2
+
+#: How many codes for literals and lengths, distances, and repeated distances;
+#: and for one channel of sound.
+_CODES_2 = (298, 48, 28)
+_SOUND_2 = 257
+
+
+class _Channel:
+    """One channel of sound: each byte is its difference from a guess, which
+    adapts to what the sound has been like."""
+
+    def __init__(self) -> None:
+        self.weights, self.steps = [0] * 5, [0] * 4
+        self.costs = [0] * 11
+        self.last = self.change = self.count = 0
+
+    def byte(self, packed: int, beside: int) -> int:
+        """The next one. `beside` is how much the channel before it changed."""
+        first, second, third, _ = self.steps
+        self.steps = steps = [self.change, self.change - first, second, third]
+        w1, w2, w3, w4, w5 = self.weights
+        guess = (8 * self.last + w1 * steps[0] + w2 * steps[1] + w3 * steps[2]
+                 + w4 * steps[3] + w5 * beside) >> 3
+        byte = guess - packed & 255
+        off = (packed - 256 if packed > 127 else packed) * 8
+        costs = self.costs
+        costs[0] += abs(off)
+        for i, step in enumerate((*steps, beside)):
+            costs[2 * i + 1] += abs(off - step)
+            costs[2 * i + 2] += abs(off + step)
+        self.change = (byte - self.last + 128 & 255) - 128
+        self.last = byte
+        self.count += 1
+        if not self.count & 31:
+            best = costs.index(min(costs))
+            self.costs = [0] * 11
+            if best:
+                which = best - 1 >> 1
+                if best & 1:
+                    self.weights[which] -= self.weights[which] >= -16
+                else:
+                    self.weights[which] += self.weights[which] < 16
+        return byte
+
+
+class Rar2:
+    """The method of RAR 2.0 to 2.8. It does not say where a file ends, so
+    how long the file is has to be known."""
+
+    def __init__(self) -> None:
+        self._out = _Output()
+        self._forget()
+
+    def _forget(self) -> None:
+        self._before = [0, 0, 0, 0]
+        self._size = 0
+        self._tables: list[list[int]] = []
+        self._lengths: list[int] = [0] * (4 * _SOUND_2)
+        self._sound = False
+        self._channel = 0
+        self._channels = [_Channel() for _ in range(4)]
+        self._count = 1
+        self._change = 0
+
+    def file(self, take: Take, keep: int, goes_on: bool, size: int) -> Iterator[bytes]:
+        if not goes_on:
+            self._forget()
+        self._out.file(keep, goes_on)
+        bits = _Bits(take, self._out)
+        return _with_rest(self._blocks(bits, size), self._out)
+
+    def _blocks(self, bits: _Bits, size: int) -> Iterator[bytes]:
+        out = self._out
+        end = out.gone + len(out.window) + size
+        if not self._tables:
+            self._codes(bits)
+        while out.gone + len(out.window) < end:
+            yield from (self._samples(bits, end) if self._sound else self._block(bits, end))
+            if bits.over():
+                raise EOFError("the data stops before its own end")
+        yield out.ready(final=True)
+        # New codes for the file after this one can be the last thing in it.
+        if not bits.ended():
+            table = self._tables[self._channel if self._sound else 0]
+            if bits.symbol(table) == (256 if self._sound else 269):
+                self._codes(bits)
+
+    def _codes(self, bits: _Bits) -> None:
+        sound = bool(bits.get(1))
+        if not bits.get(1):
+            self._lengths = [0] * (4 * _SOUND_2)
+        counts = [_SOUND_2] * (bits.get(2) + 1) if sound else list(_CODES_2)
+        lengths = self._packed_lengths(bits, sum(counts))
+        self._lengths[:len(lengths)] = lengths
+        tables, at = [], 0
+        for count in counts:
+            tables.append(_table(lengths[at:at + count]))
+            at += count
+        # Only now, all of it at once: the next file may go on from here.
+        self._tables, self._sound = tables, sound
+        if sound:
+            self._count = len(counts)
+            if self._channel >= self._count:
+                self._channel = 0
+
+    def _packed_lengths(self, bits: _Bits, count: int) -> list[int]:
+        table = _table([bits.get(4) for _ in range(19)])
+        out: list[int] = []
+        while len(out) < count:
+            code = bits.symbol(table)
+            if code < 16:
+                out.append(code + self._lengths[len(out)] & 15)
+            elif code == 16:
+                if not out:
+                    raise Broken("codes that cannot be")
+                out += out[-1:] * (bits.get(2) + 3)
+            elif code < 19:
+                out += [0] * (bits.get(3) + 3 if code == 17 else bits.get(7) + 11)
+            else:
+                raise Broken("codes that cannot be")
+            if bits.over():
+                raise EOFError("the data stops before its own end")
+        return out[:count]
+
+    def _samples(self, bits: _Bits, end: int) -> Iterator[bytes]:
+        out = self._out
+        window = out.window
+        end -= out.gone
+        limit = len(window) + _PIECE
+        while len(window) < end:
+            code = bits.symbol(self._tables[self._channel])
+            if code == 256:
+                yield out.ready()
+                self._codes(bits)
+                return
+            if code > 256:
+                raise Broken("codes that cannot be")
+            channel = self._channels[self._channel]
+            window.append(channel.byte(code, self._change))
+            self._change = channel.change
+            self._channel = (self._channel + 1) % self._count
+            if len(window) > limit:
+                before = out.gone
+                yield out.ready()
+                end -= out.gone - before
+                limit = len(window) + _PIECE
+        yield out.ready()
+
+    def _block(self, bits: _Bits, end: int) -> Iterator[bytes]:
+        codes, distances, again = self._tables
+        out = self._out
+        window = out.window
+        end -= out.gone
+        length_of, distance_of = _LENGTH_3, _DISTANCE_3
+        first, second, third, fourth = self._before
+        last_size = self._size
+        held, count, words = bits.held, bits.count, bits.words
+        limit = len(window) + _PIECE
+        append = window.append
+        new = False
+        while len(window) < end:
+            if count < 32:
+                word = next(words, None)
+                if word is None:
+                    bits.more()
+                    words = bits.words
+                    word = next(words)
+                held = (held & (1 << count) - 1) << 32 | word
+                count += 32
+                if len(window) > limit:
+                    before = out.gone
+                    yield out.ready()
+                    end -= out.gone - before
+                    limit = len(window) + _PIECE
+            code = codes[held >> count - 15 & 32767]
+            count -= code & 15
+            code >>= 4
+            if code < 256:
+                append(code)
+                continue
+            if code >= 270:
+                size, more = length_of[code - 270]
+                size += 3
+                if more:
+                    count -= more
+                    size += held >> count & (1 << more) - 1
+                if count < 32:
+                    word = next(words, None)
+                    if word is None:
+                        bits.more()
+                        words = bits.words
+                        word = next(words)
+                    held = (held & (1 << count) - 1) << 32 | word
+                    count += 32
+                code = distances[held >> count - 15 & 32767]
+                count -= code & 15
+                back, more = distance_of[code >> 4]
+                if more:
+                    count -= more
+                    back += held >> count & (1 << more) - 1
+                if back >= 0x2000:
+                    size += 1 + (back >= 0x40000)
+            elif code == 269:
+                new = True
+                break
+            elif code >= 261:
+                back, more = _SHORT_3[code - 261]
+                count -= more
+                back += held >> count & (1 << more) - 1
+                size = 2
+            elif code == 256:
+                size, back = last_size, first
+            else:
+                back = (first, second, third, fourth)[code - 257]
+                if count < 32:
+                    word = next(words, None)
+                    if word is None:
+                        bits.more()
+                        words = bits.words
+                        word = next(words)
+                    held = (held & (1 << count) - 1) << 32 | word
+                    count += 32
+                code = again[held >> count - 15 & 32767]
+                count -= code & 15
+                size, more = length_of[code >> 4]
+                size += 2
+                if more:
+                    count -= more
+                    size += held >> count & (1 << more) - 1
+                if back >= 0x101:
+                    size += 1 + (back >= 0x2000) + (back >= 0x40000)
+            # Unlike in RAR 3, one used again is put in front and also stays.
+            fourth, third, second, first = third, second, first, back
+            last_size = size
+            start = len(window) - back
+            if start >= 0 and size <= back and back:
+                window += window[start:start + size]
+            elif back and size:
+                out.copy(back, size)
+            else:
+                raise Broken("a distance of nothing")
+        bits.held, bits.count = held, count
+        self._before = [first, second, third, fourth]
+        self._size = last_size
+        yield out.ready()
+        if new:
+            self._codes(bits)
