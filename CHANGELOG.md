@@ -1,5 +1,30 @@
 # Changelog
 
+## Version 0.7.48 - archives cut into parts
+
+An archive can be cut into several files, and most of what is in it cannot be
+read from one of them. They are put together now when they lie in the same
+folder, or came in the same archive.
+
+- **RAR**, both ways it names them: `a.part1.rar`, `a.part2.rar` and `a.rar`,
+  `a.r00`, `a.r01`. The first part reads all of the set. Any other reads what
+  begins in it, and goes into the next only to finish its last file, so a folder
+  of parts is not unpacked again for each of them.
+- **What 7-Zip cuts**: `a.7z.001`, `a.7z.002`, and the same for ZIP and RAR.
+
+A name is only where to look. A file is taken for the next part of a RAR when its
+headers say so: its number in the set, and the file that goes on from the part
+before. A link is not followed, and nothing outside the folder is looked at.
+When a part is missing or is not of the set, what there is is read, and that the
+rest is not is said.
+
+The report of a first part therefore says what is in the whole set, and depends
+on the other parts being there. `volumes` in it says how many were read.
+
+Checked with sets of up to 134 parts by three versions of RAR and by 7-Zip,
+against unRAR on the sets of libarchive and `rarfile`, and with 23,000 broken
+ones.
+
 ## Version 0.7.47 - what self-extracting archives start
 
 A self-extracting archive can start a program the moment it is unpacked, without

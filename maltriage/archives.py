@@ -57,7 +57,7 @@ from typing import Any
 from .base import RandomAccessExtractor
 from .config import config_bool, config_int, config_list
 from .models import machine_fault, mk_finding, reason
-from . import cab, chm, disk, inno, installers, msi, nsis, onenote, pyinstaller, rar, resources, rtf, sevenzip, sfx, xlm, zips
+from . import cab, chm, disk, inno, installers, msi, nsis, onenote, pyinstaller, rar, resources, rtf, sevenzip, sfx, volumes, xlm, zips
 from .embedded import Decoded
 
 #: Families this extractor will open. 7z and RAR were thought to need a
@@ -625,6 +625,7 @@ class ArchiveExtractor(RandomAccessExtractor):
             return data
 
         data["_depth"] = depth
+        beside = data["_beside"] = volumes.Beside(path, staged=depth > 0)
         if staging is None:
             data["parse_errors"].append(
                 "staging: no directory was provided, so members were listed "
@@ -632,15 +633,17 @@ class ArchiveExtractor(RandomAccessExtractor):
 
         try:
             if family == "zip":
-                self._zip(path, Path(staging) if staging else None, budget, data)
+                self._zip(self._whole(None, data) or path, Path(staging) if staging else None, budget, data)
             elif family == "gzip":
                 self._gzip(path, Path(staging) if staging else None, budget, data)
             elif family == "7z":
                 with path.open("rb") as handle:
-                    self._sevenzip(handle, Path(staging) if staging else None, budget, data)
+                    self._sevenzip(self._whole(handle, data) or handle,
+                                   Path(staging) if staging else None, budget, data)
             elif family == "rar":
                 with path.open("rb") as handle:
-                    self._rar(handle, Path(staging) if staging else None, budget, data)
+                    self._rar(self._whole(handle, data) or handle,
+                              Path(staging) if staging else None, budget, data)
             elif family in ("xz", "bzip2", "zstd"):
                 self._stream(path, family, Path(staging) if staging else None, budget, data)
             elif family == "rtf":
@@ -695,8 +698,9 @@ class ArchiveExtractor(RandomAccessExtractor):
                 data["unwritten_members"] = data.get("unwritten_members", 0) + 1
                 data.setdefault("_unwritten", reason(exc))
 
-        data.pop("_opened", None)
-        data.pop("_depth", None)
+        beside.close()
+        for key in ("_opened", "_depth", "_beside"):
+            data.pop(key, None)
         queues = data.pop("_queues", [])
         data["unopened_files"] = (
             sum(queue.left() for queue in queues) if data["truncated"] else 0)
@@ -956,6 +960,32 @@ class ArchiveExtractor(RandomAccessExtractor):
         if data["truncated"]:
             budget.note("more in the archive than may be opened, so what runs came first")
 
+    def _whole(self, handle, data: dict[str, Any]):
+        """This file and those it goes on in as one, or `None` when there are
+        no others."""
+        beside = data["_beside"]
+        parts = beside.plain()
+        if len(parts) < 2:
+            return None
+        data["volumes"] = {"read": len(parts)}
+        return volumes.Joined([beside.handle(part) for part in parts])
+
+    def _follow(self, archive: rar.Archive, budget: Budget, data: dict[str, Any]) -> None:
+        """The volumes after this one that are beside it."""
+        beside = data["_beside"]
+        part = beside.path
+
+        def find(number: int):
+            nonlocal part
+            for part in beside.after(part, archive.numbered) if number < volumes.MOST else []:
+                yield beside.handle(part)
+        read = archive.follow(find, budget.out_of_time, volumes.is_first(part.name))
+        data["volumes"] = {"read": read + 1}
+        if archive.missing:
+            data["parse_errors"].append(
+                "rar: one volume of several, and the next is not beside it: a file that "
+                "goes on in it is read as far as it goes, and what else is in it is not known")
+
     def _rar(self, handle, staging: Path | None, budget: Budget,
              data: dict[str, Any], prefix: str = "") -> None:
         """The files of a RAR, in the order they are packed, as with a 7z. Its
@@ -968,6 +998,8 @@ class ArchiveExtractor(RandomAccessExtractor):
             data["parse_errors"].append(f"rar: {exc}, so not even names are known")
             return
         data["parse_errors"].extend(f"rar: {note}" for note in archive.notes)
+        if archive.volume:
+            self._follow(archive, budget, data)
         if archive.damaged_headers:
             data["parse_errors"].append(
                 f"rar: {archive.damaged_headers} header(s) do not have the checksum they "

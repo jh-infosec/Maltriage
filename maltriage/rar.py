@@ -16,8 +16,9 @@ been used against the person who opens one:
                  could lead out of the folder unpacked to until WinRAR 7.13
                  (CVE-2025-8088), so it is taken as a name like any other
   links          named, never followed
-  volumes        an archive cut in parts. What begins in this one is read as
-                 far as it goes, and the rest is said not to be here
+  volumes        an archive cut in parts, read together when the others are
+                 beside this one (`volumes.py`). What goes on in one that is not
+                 there is read as far as it goes, and that is said
 
 What is encrypted is counted. A header whose checksum does not hold is read
 all the same, as WinRAR does, and said.
@@ -30,8 +31,8 @@ import io
 import re
 import struct
 import zlib
-from dataclasses import dataclass
-from typing import Any, Callable, Iterator
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterable, Iterator
 
 from . import rarlz, zips
 
@@ -68,6 +69,9 @@ class Member:
     begins_before: bool = False     # in the volume before
     goes_on: bool = False           # in the volume after
     unknown: bool = False
+    #: The archive it is in, when that is a later volume, and where it goes on.
+    source: "Archive | None" = None
+    more: list[tuple["Archive", int, int]] = field(default_factory=list)
 
 
 def _vint(data: bytes, at: int) -> tuple[int, int]:
@@ -131,8 +135,15 @@ class Archive:
         self.comments: list[Member] = []
         self.notes: list[str] = []
         self.volume = False
+        #: Which one of the set, from 0, or None when it does not say; whether
+        #: another follows, and whether their names are numbered.
+        self.number: int | None = None
+        self.another = False
+        self.missing = False
+        self.numbered = True
         self.damaged_headers = 0
         mark = self._read(0, 8)
+        self.version = 5 if mark == MARK_5 else 4
         if mark == MARK_5:
             self._walk(8, self._block_5)
         elif mark[:7] == MARK_4:
@@ -182,9 +193,13 @@ class Archive:
         if not embedded and kind != 0x79 and zlib.crc32(block[2:]) & 0xFFFF != crc:
             self.damaged_headers += 1
         if kind == 0x7B:
+            self.another = bool(flags & 1)
+            if flags & 8 and size >= 9 + (4 if flags & 2 else 0):
+                self.number = struct.unpack_from("<H", block, 11 if flags & 2 else 7)[0]
             return 0
         if kind == 0x73:
-            self.volume = bool(flags & 1)
+            self.volume, self.numbered = bool(flags & 1), bool(flags & 0x10)
+            self.number = 0 if flags & 0x100 else None
             if flags & 0x80:
                 raise Encrypted("the archive's headers are encrypted")
             return at + size
@@ -222,7 +237,7 @@ class Archive:
             self.members.append(member)
         elif name == "CMT":
             self.comments.append(member)
-        elif name == "STM" and self.members:
+        elif name == "STM" and (self.members or member.begins_before):
             # The stream's name is what the header has behind its own.
             own = block[where + length + (8 if flags & 0x400 else 0):]
             wide = own.decode("utf-16-le", "replace").partition("\0")[0]
@@ -262,9 +277,12 @@ class Archive:
         if kind == 4:
             raise Encrypted("the archive's headers are encrypted")
         if kind == 5:
+            self.another = bool(_vint(block, cursor)[0] & 1)
             return 0
         if kind == 1:
-            self.volume = bool(_vint(block, cursor)[0] & 1)
+            about_archive, cursor = _vint(block, cursor)
+            self.volume = bool(about_archive & 1)
+            self.number = _vint(block, cursor)[0] if about_archive & 2 else 0
         elif kind in (2, 3):
             about = dict(self._records(block, len(block) - extra)) if extra else {}
             self._file_5(block, cursor, kind, flags, packed, data, about)
@@ -313,8 +331,66 @@ class Archive:
             self.members.append(member)
         elif name == "CMT":
             self.comments.append(member)
-        elif name == "STM" and self.members:
+        elif name == "STM" and (self.members or member.begins_before):
             self._stream(member, about.get(7, b"").decode("utf-8", "replace"))
+
+    # ----------------------------------------------------------- the volumes
+
+    def follow(self, find: Callable[[int], Iterable[Any]], stop: Callable[[], bool],
+               looks_first: bool) -> int:
+        """Read on in the volumes after this one, `find(n)` giving the files the
+        nth can be, and return how many there were.
+
+        From the first volume that is all of them. From another it is only as
+        far as the last file in it goes, so that in a set scanned part by part
+        each file is analysed once."""
+        read, last = 0, self
+        # RAR says which one is the first since version 3; before, by the name.
+        first = self.number == 0 or self.number is None and looks_first and not any(
+            m.begins_before for m in self.members)
+        while self.volume and not stop():
+            open_ = next((m for m in reversed(self.members) if m.goes_on), None)
+            if not open_ and not (first and last.another):
+                break
+            for handle in find(read + 1):
+                try:
+                    after = Archive(handle)
+                except (ValueError, struct.error, IndexError, OSError):
+                    continue
+                if self._takes(after, last, open_):
+                    break
+            else:
+                break
+            read, last = read + 1, after
+            self.notes += after.notes
+            self.damaged_headers += after.damaged_headers
+            for member in after.members:
+                if member.begins_before:
+                    if open_ and (member.name, member.stream) == (open_.name, open_.stream):
+                        open_.more.append((after, member.offset, member.packed))
+                        open_.packed += member.packed
+                        open_.goes_on = member.goes_on
+                        # What is said last is about all of it.
+                        open_.crc, open_.blake = member.crc, member.blake
+                        open_ = None
+                elif first:
+                    member.source = after
+                    self.members.append(member)
+        self.missing = any(m.goes_on for m in self.members) or first and last.another
+        return read
+
+    def _takes(self, after: "Archive", last: "Archive", open_: Member | None) -> bool:
+        """Whether `after` is the volume that comes after `last`."""
+        if after.version != self.version or not after.volume:
+            return False
+        if after.number is not None and after.number != (last.number or 0) + 1 and \
+                (after.number == 0 or last.number is not None):
+            return False
+        going = [m for m in after.members if m.begins_before]
+        if not open_:
+            return not going
+        return any((m.name, m.stream, m.size, m.method) ==
+                   (open_.name, open_.stream, open_.size, open_.method) for m in going)
 
     # ----------------------------------------------------------- the content
 
@@ -324,11 +400,15 @@ class Archive:
                 if m.packed and not m.encrypted]
 
     def _take(self, member: Member) -> Callable[[], bytes]:
-        at, left = member.offset, member.packed
+        packed = member.packed - sum(size for _, _, size in member.more)
+        rest = [(member.source or self, member.offset, packed), *member.more]
+        archive, at, left = rest.pop(0)
 
         def take() -> bytes:
-            nonlocal at, left
-            piece = self._read(at, min(left, _CHUNK)) if left else b""
+            nonlocal archive, at, left
+            while not left and rest:
+                archive, at, left = rest.pop(0)
+            piece = archive._read(at, min(left, _CHUNK)) if left else b""
             at, left = at + len(piece), left - len(piece)
             return piece
         return take

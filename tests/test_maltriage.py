@@ -57,6 +57,7 @@ from maltriage import archives as archives_module
 from maltriage import ppmd, rar, rarlz
 from maltriage import sevenzip as sevenzip_module
 from maltriage import sfx as sfx_module
+from maltriage import volumes as volumes_module
 from maltriage import ole as ole_module
 from maltriage import vba as vba_module
 from maltriage import msdoc as msdoc_module
@@ -19571,3 +19572,280 @@ def test_a_file_of_a_few_words_is_not_called_random(write):
     assert "high_file_entropy" not in {f["key"] for f in analyse(write("c.bin", noise[:255])).findings}
     packed = gzip.compress(random.Random(5).randbytes(20_000))
     assert "measuring the compression" in cli.render_human(analyse(write("a.gz", packed)))
+
+
+# --------------------------------------------- archives cut into several files (v0.7.48)
+
+
+def _packed_members(name):
+    """The files of one of the archives above, as they are packed."""
+    archive = rar.Archive(io.BytesIO(base64.b64decode(_RARS[name])))
+    return [(m, archive._read(m.offset, m.packed)) for m in archive.members if m.packed]
+
+
+def _cut_rar(version, members, sizes, numbered=True, first=True):
+    """A set of volumes. `members` is (member, packed data), or (name, data)
+    for one kept as it is; each volume has as much packed data as `sizes`
+    says, and the last has the rest."""
+    rows, sizes, out = [], list(sizes), []
+    for member, data in members:
+        if isinstance(member, str):
+            member = rar.Member(member, len(data), crc=zlib.crc32(data), version=3 if version == 4 else 5)
+        rows.append([member, data, False])
+    while rows:
+        room, blocks = sizes.pop(0) if sizes else 1 << 40, []
+        while rows and room > 0:
+            member, data, begun = rows[0]
+            piece, rest = data[:room], data[room:]
+            crc = zlib.crc32(piece) if rest else member.crc
+            if version == 5:
+                window = member.window.bit_length() - 18
+                blocks.append(_rar5_file(member.name, piece, flags=8 * begun | 16 * bool(rest), size=member.size, crc=crc,
+                                         packing=window << 10 | member.method << 7 | member.solid << 6))
+            else:
+                window = member.window.bit_length() - 17
+                blocks.append(_rar4_file(member.name.encode("utf-8"), piece, flags=0x8000 | begun | 2 * bool(rest) | 16 * member.solid | window << 5,
+                                         size=member.size, crc=crc, method=0x30 + member.method))
+            room -= len(piece)
+            rows[0] = [member, rest, True]
+            if not rest:
+                rows.pop(0)
+        more = bool(rows)
+        if version == 5:
+            number = len(out)
+            out.append(b"Rar!\x1a\x07\x01\x00" + _rar5_block(b"\x01\x00" + (b"\x03" + _vint5(number) if number else b"\x01"))
+                       + b"".join(blocks) + _rar5_block(b"\x05\x00" + bytes([more])))
+        else:
+            flags = 1 | 0x10 * numbered | 0x100 * (first and not out)
+            out.append(b"Rar!\x1a\x07\x00" + _rar4_block(0x73, flags, bytes(6)) + b"".join(blocks)
+                       + (_rar4_block(0x7B, 0x4008 | more, struct.pack("<H", len(out))) if first else _rar4_block(0x7B, 0x4000 | more)))
+    return out
+
+
+def _numbered_names(count):
+    return [f"a.part{i + 1}.rar" for i in range(count)]
+
+
+def _old_names(count):
+    return ["a.rar"] + [f"a.r{i:02d}" for i in range(count - 1)]
+
+
+def _written(folder, names, parts):
+    folder.mkdir(exist_ok=True)
+    for name, part in zip(names, parts):
+        (folder / name).write_bytes(part)
+    return folder / names[0]
+
+
+def _hashes(report):
+    return {c.data["hashes"]["sha256"] for c in report.children}
+
+
+@pytest.mark.parametrize("version, naming", [(5, _numbered_names), (4, _numbered_names), (4, _old_names)])
+@pytest.mark.parametrize("sizes", [(300,), (700, 5, 5, 900), (1,), tuple([60] * 40)], ids=len)
+def test_a_rar_cut_in_volumes_is_read_from_the_first(tmp_path, version, naming, sizes):
+    members = _packed_members(f"rar {version}, solid")
+    parts = _cut_rar(version, members, sizes, numbered=naming is _numbered_names)
+    report = analyse(_written(tmp_path / "in", naming(len(parts)), parts))
+    files = _rar_files()
+    assert len(parts) > 1 and report.data["archive"]["volumes"] == {"read": len(parts)}
+    assert _hashes(report) == {_sha256_of(files[m.name]) for m, _ in members if m.size}
+    assert not report.thin()
+
+
+@pytest.mark.parametrize("version", [4, 5])
+def test_each_other_volume_reads_what_begins_in_it(tmp_path, version):
+    noise = random.Random(48).randbytes(3000)
+    members = [("a.txt", _TEXT[:900]), ("up.exe", _HELD), ("b.bin", noise), ("c.txt", b"at the end")]
+    parts = _cut_rar(version, members, (2000, 9000, 9000))
+    first = _written(tmp_path / "in", _numbered_names(4), parts)
+    assert _hashes(analyse(first)) == {_sha256_of(d) for _, d in members}
+    wanted = [None, set(), {_sha256_of(noise)}, {_sha256_of(b"at the end")}]
+    for number in (1, 2, 3):
+        report = analyse(first.parent / f"a.part{number + 1}.rar")
+        assert _hashes(report) == wanted[number], number
+        assert "begin in the one before" in " ".join(report.thin().values())
+    # The third is finished in the fourth, and what else is there is not read twice.
+    assert analyse(first.parent / "a.part3.rar").data["archive"]["volumes"] == {"read": 2}
+
+
+def test_a_volume_that_is_not_the_next_one_is_not_taken_for_it(tmp_path):
+    for version in (4, 5):
+        members = [("a.txt", _TEXT[:900]), ("up.exe", _HELD), ("b.txt", b"behind it")]
+        parts = _cut_rar(version, members, (2000, 9000))
+        others = _cut_rar(version, [("other.exe", _HELD)], (2000, 9000))
+        whole = {_sha256_of(d) for _, d in members}
+        for name, second in (("none", None), ("another set", others[1]), ("the third", parts[2]), ("the first", parts[0]),
+                             ("no archive", bytes(5000)), ("nothing", b""), ("one that is whole", _rar4([]) if version == 4 else _rar5([])),
+                             ("the other kind", _cut_rar(9 - version, members, (2000, 9000))[1])):
+            folder = tmp_path / f"{version} {name}"
+            first = _written(folder, _numbered_names(3), parts)
+            if second is None:
+                (folder / "a.part2.rar").unlink()
+            else:
+                (folder / "a.part2.rar").write_bytes(second)
+            report = analyse(first)
+            assert report.data["archive"]["volumes"] == {"read": 1}, name
+            assert "the next is not beside it" in " ".join(report.thin().values()), name
+            assert whole & _hashes(report) == {_sha256_of(_TEXT[:900])}, name
+        # Nothing goes on across the cut, and still there is more.
+        parts = _cut_rar(version, [("a.txt", b"x" * 500), ("up.exe", _HELD)], (500,))
+        first = _written(tmp_path / f"{version} even", _numbered_names(2), parts)
+        assert _sha256_of(_HELD) in _hashes(analyse(first))
+        for wrong in (None, _rar4([_rar4_file("up.exe", _HELD)]) if version == 4 else _rar5([_rar5_file("up.exe", _HELD)]),
+                      _cut_rar(version, [("a.txt", b"x" * 501)], (500,))[1]):
+            (first.parent / "a.part2.rar").unlink(missing_ok=True)
+            if wrong:
+                (first.parent / "a.part2.rar").write_bytes(wrong)
+            report = analyse(first)
+            assert "the next is not beside it" in " ".join(report.thin().values())
+            assert report.data["archive"]["volumes"] == {"read": 1}
+        # Behind the last one lies one of an older, longer set.
+        old = _cut_rar(version, [("a.txt", b"x" * 500), ("b.txt", b"y" * 500), ("up.exe", _HELD)], (500, 500))
+        first = _written(tmp_path / f"{version} old", _numbered_names(3), [*_cut_rar(version, [("a.txt", b"x" * 500), ("b.txt", b"y" * 500)], (500,)), old[2]])
+        report = analyse(first)
+        assert report.data["archive"]["volumes"] == {"read": 2} and not report.thin()
+        # A header that is not as it was, in another than the first.
+        (first.parent / "a.part2.rar").write_bytes((first.parent / "a.part2.rar").read_bytes().replace(b"b.txt", b"c.txt"))
+        assert "1 header(s) do not have the checksum" in " ".join(analyse(first).thin().values())
+
+
+def test_the_other_way_of_naming_is_tried_after_the_one_it_says(tmp_path):
+    parts = _cut_rar(4, [("up.exe", _HELD)], (2000,))
+    first = _written(tmp_path / "in", _old_names(2), parts)
+    assert _hashes(analyse(first)) == {_sha256_of(_HELD)}
+    for name in ("b.part1.rar", "b.part2.rar", "b.part1.r00"):
+        (first.parent / name).write_bytes(parts[0])
+    beside = volumes_module.Beside(first)
+    assert [p.name for p in beside.after(Path("b.part1.rar"), True)] == ["b.part2.rar"]
+    assert [p.name for p in beside.after(Path("b.part1.rar"), False)] == ["b.part1.r00"]
+    archive = rar.Archive(io.BytesIO(parts[0]))
+    assert archive.follow(lambda n: [io.BytesIO(parts[1])], lambda: True, True) == 0
+
+
+def test_no_part_is_left_open(tmp_path, monkeypatch):
+    """Windows does not delete a file that is."""
+    made, real = [], volumes_module.Beside.__init__
+    monkeypatch.setattr(volumes_module.Beside, "__init__", lambda self, *a, **k: (made.append(self), real(self, *a, **k))[1])
+    first = _written(tmp_path / "in", _numbered_names(2), _cut_rar(5, [("up.exe", _HELD)], (2000,)))
+    analyse(first)
+    assert made[0]._names and all(beside._open is None for beside in made)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="making a link takes a right that few accounts have")
+def test_a_link_beside_a_volume_is_not_followed(tmp_path):
+    parts = _cut_rar(5, [("up.exe", _HELD)], (2000,))
+    first = _written(tmp_path / "in", _numbered_names(1), parts)
+    (tmp_path / "elsewhere").write_bytes(parts[1])
+    (first.parent / "a.part2.rar").symlink_to(tmp_path / "elsewhere")
+    assert analyse(first).data["archive"]["volumes"] == {"read": 1}
+    (first.parent / "a.part2.rar").unlink()
+    os.mkfifo(first.parent / "a.part2.rar")
+    assert analyse(first).data["archive"]["volumes"] == {"read": 1}
+
+
+def test_a_set_in_another_archive_or_behind_a_program_is_read_too(tmp_path, write):
+    members = [("a.txt", _TEXT[:900]), ("up.exe", _HELD)]
+    parts = _cut_rar(5, members, (2000, 9000))
+    outer = analyse(write("mail.zip", _zip_bytes([(f"x/a.PART{i + 1}.rar", p) for i, p in enumerate(parts)])))
+    first = next(c for c in outer.children if c.filename == "a.PART1.rar")
+    assert _hashes(first) == {_sha256_of(d) for _, d in members}
+    names = ["b.part1.exe", "b.part2.rar", "b.part3.rar"]
+    program = analyse(_written(tmp_path / "in", names, [_STUB + parts[0], *parts[1:]]))
+    assert _sha256_of(_HELD) in _hashes(program)
+
+
+def test_a_part_seen_twice_is_read_with_its_own_set(write):
+    """The same first part in two folders, and beside one of them the rest."""
+    parts = _cut_rar(5, [("up.exe", _HELD)], (2000,))
+    inner = [_zip_bytes([("a.part1.rar", parts[0])]), _zip_bytes([("a.part1.rar", parts[0]), ("a.part2.rar", parts[1])])]
+    report = analyse(write("a.zip", _zip_bytes([("1.zip", inner[0]), ("2.zip", inner[1])])))
+    assert _sha256_of(_HELD) in {r.data["hashes"]["sha256"] for r in _all_reports(report)}
+    # And the other way round, the one alone does not get what the other has.
+    report = analyse(write("b.zip", _zip_bytes([("1.zip", inner[1]), ("2.zip", inner[0])])))
+    firsts = [r for r in _all_reports(report) if r.filename == "a.part1.rar"]
+    assert [r.data["archive"]["volumes"]["read"] for r in firsts] == [2, 1]
+
+
+@pytest.mark.parametrize("version", [4, 5])
+def test_two_sets_of_the_same_names_are_not_mixed_up(write, version):
+    noise = random.Random(481).randbytes(2500)
+    sets = [_cut_rar(version, [("up.exe", _HELD)], (2000, 9000)), _cut_rar(version, [("b.bin", noise)], (900, 900)),
+            _cut_rar(version, [("c.txt", b"c" * 500), ("d.txt", b"d" * 500), ("e.txt", b"e" * 500)], (500, 500)),
+            _cut_rar(version, [("c.txt", b"C" * 500), ("d.txt", b"D" * 500), ("e.txt", b"E" * 500)], (500, 500))]
+    wanted = [{_sha256_of(_HELD)}, {_sha256_of(noise)}, {_sha256_of(c * 500) for c in (b"c", b"d", b"e")},
+              {_sha256_of(c * 500) for c in (b"C", b"D", b"E")}]
+    for order in ((0, 1, 2, 3), (3, 1, 0, 2)):
+        files = [(f"{i}/a.part{n + 1}.rar", part) for i in order for n, part in enumerate(sets[i])]
+        report = analyse(write("a.zip", _zip_bytes(files)))
+        firsts = [c for c in report.children if c.filename == "a.part1.rar"]
+        assert [_hashes(c) for c in firsts] == [wanted[i] for i in order]
+    # Packed the wrong way round, what the headers say still decides.
+    files = [(f"{i}/a.part{n}.rar", sets[i][n - 1]) for n in (3, 2, 1) for i in (0, 1)]
+    report = analyse(write("b.zip", _zip_bytes(files)))
+    assert [_hashes(c) for c in report.children if c.filename == "a.part1.rar"] == wanted[:2]
+
+
+def test_an_archive_cut_by_7_zip_is_put_together(tmp_path):
+    files = [("a.txt", _TEXT), ("up.exe", _HELD)]
+    for kind, whole in (("7z", _build_7z(files)), ("zip", _zip_bytes(files)), ("rar", _rar5([_rar5_file(n, d) for n, d in files]))):
+        size = len(whole) // 5 + 1
+        parts = [whole[i:i + size] for i in range(0, len(whole), size)]
+        first = _written(tmp_path / kind, [f"a.{kind}.{i + 1:03d}" for i in range(5)], parts)
+        report = analyse(first)
+        assert _hashes(report) == {_sha256_of(d) for _, d in files}, kind
+        assert report.data["archive"]["volumes"] == {"read": 5}
+        (first.parent / f"a.{kind}.003").unlink()
+        report = analyse(first)
+        assert report.data["archive"]["volumes"] == {"read": 2} and report.thin(), kind
+
+
+def test_several_files_read_as_one_read_like_one(tmp_path):
+    chance = random.Random(480)
+    pieces = [chance.randbytes(n) for n in (10, 1, 0, 300, 7)]
+    first = _written(tmp_path / "in", [f"a.7z.{i:03d}" for i in range(1, 6)], pieces)
+    beside, whole = volumes_module.Beside(first), b"".join(pieces)
+    paths = beside.plain()
+    assert [p.name for p in paths] == [f"a.7z.{i:03d}" for i in range(1, 6)]
+    joined, plain = volumes_module.Joined([beside.handle(p) for p in paths]), io.BytesIO(whole)
+    for _ in range(500):
+        at, size = chance.randrange(0, 340), chance.randrange(0, 340)
+        assert joined.seek(at) == plain.seek(at) and joined.read(size) == plain.read(size)
+        assert joined.tell() == plain.tell()
+    assert joined.seek(-5, 2) == len(whole) - 5 and joined.read() == whole[-5:]
+    beside.close()
+    assert volumes_module.Beside(first.parent / "a.7z.002").plain() == [first.parent / "a.7z.002"]
+
+
+@pytest.mark.parametrize("name, numbered, old", [
+    ("a.part1.rar", "a.part2.rar", "a.part1.r00"), ("a.part001.rar", "a.part002.rar", None), ("a.r98", None, "a.r99"), ("a.part09.rar", "a.part10.rar", None), ("a.part9.exe", "a.part10.rar", None),
+    ("a.rar", None, "a.r00"), ("a.EXE", None, "a.r00"), ("a.r00", None, "a.r01"), ("a.R99", None, "a.S00"), ("a.z99", None, None),
+    ("2024 a.part1 (1).rar", "2024 a.part1 (2).rar", None), ("a", None, None)])
+def test_what_the_next_volume_is_called(name, numbered, old):
+    assert volumes_module._next_numbered(name) == numbered
+    if old or numbered is None:
+        assert volumes_module._next_old(name) == old
+
+
+def test_the_first_volume_is_known_by_its_name_when_nothing_says_so(tmp_path):
+    names = {"a.rar": True, "a.part1.rar": True, "a.part01.exe": True, "a.part2.rar": False, "a.r00": False}
+    assert {n: volumes_module.is_first(n) for n in names} == names
+    # RAR 2 has no mark for it.
+    parts = _cut_rar(4, [("a.txt", b"x" * 500), ("up.exe", _HELD), ("b.txt", b"y" * 50)], (500, 9000), numbered=False, first=False)
+    first = _written(tmp_path / "in", _old_names(3), parts)
+    assert len(_hashes(analyse(first))) == 3
+    assert _hashes(analyse(first.parent / "a.r00")) == {_sha256_of(_HELD)}
+
+
+def test_volumes_that_were_tampered_with_cost_nothing_but_themselves(tmp_path):
+    chance = random.Random(4800)
+    for version in (4, 5):
+        parts = _cut_rar(version, _packed_members(f"rar {version}, solid"), (400, 400, 400))
+        for turn in range(60):
+            broken = [bytearray(p) for p in parts]
+            for _ in range(3):
+                part = chance.choice(broken)
+                part[chance.randrange(7, min(len(part), 120))] = chance.randrange(256)
+            _written(tmp_path / "in", _numbered_names(len(parts)), broken)
+            report = analyse(tmp_path / "in" / "a.part1.rar")
+            assert "archive" not in report.errors
