@@ -74,7 +74,7 @@ It never claims a file is malicious. It ranks a queue.
 - Archive recursion into ZIP, RAR, 7z, TAR, GZIP, XZ, BZIP2, cabinets and disk
   images, with members analysed as child reports and severity propagating out
   of the container. RAR is read from version 3 on, in plain Python, hidden
-  data streams and the script of a self-extracting one included. An archive cut
+  data streams and the script of a self-extracting one included. A RAR or ZIP cut
   into parts is read whole from its first part. Every limit is shared by the
   whole tree: depth, entry count, bytes written, wall-clock time and the
   expansion ratio, which is measured from bytes actually written rather than

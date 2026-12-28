@@ -32,6 +32,10 @@ DEFAULT_CONFIG = {
         [0, "cafebabe", "Mach-O fat binary", "macho"],
         [0, "cffaedfe", "Mach-O 64-bit", "macho"],
         [0, "504b0304", "ZIP archive (or OOXML/JAR/APK)", "zip"],
+        # The first part of one that was cut, and one that was to be cut and
+        # turned out to fit.
+        [0, "504b0708504b0304", "ZIP archive, first of several parts", "zip"],
+        [0, "504b3030504b0304", "ZIP archive (or OOXML/JAR/APK)", "zip"],
         [0, "25504446", "PDF document", "pdf"],
         [0, "d0cf11e0", "OLE2 compound document", "ole"],
         [0, "526172211a07", "RAR archive", "rar"],

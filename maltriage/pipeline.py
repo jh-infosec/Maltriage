@@ -44,7 +44,7 @@ import mmap
 import os
 import struct
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .extractors import (
     ARCHIVE_FAMILIES,
@@ -58,7 +58,7 @@ from .archives import Budget, budget_from
 from .models import Report, machine_fault, reason
 from .filetype import signature_reach
 from . import staging as staging_module
-from . import carve, msi, pyinstaller, resources
+from . import carve, installers, msi, pyinstaller, resources
 from .pe import signature_extent
 from .config import DEFAULT_CONFIG, config_bool, config_int, config_str, validate_config
 
@@ -176,7 +176,8 @@ def analyse(
         # where its signature starts.
         if ctx.get("family") in ("pe", "elf", "macho") and size:
             signature = ctx.get("certificate_range")
-            package = pyinstaller.locate(fh, size, signature[0] if signature else None)
+            package = _tried(report, "pyinstaller", None, pyinstaller.locate, fh, size,
+                             signature[0] if signature else None)
             if package:
                 ctx["container"] = "pyinstaller"
                 ctx["container_span"] = (package.start, package.length)
@@ -186,7 +187,8 @@ def analyse(
         # for the same reason as the PyInstaller check above.
         if ctx.get("family") == "pe" and ctx.get("certificate_range"):
             start, length = ctx["certificate_range"]
-            extent = signature_extent(resources.handle_reader(fh), start, length)
+            extent = _tried(report, "signature", None, signature_extent,
+                            resources.handle_reader(fh), start, length)
             if extent is not None:
                 # To its 8-byte boundary, as the table pads it (v0.7.32).
                 # The up to 7 bytes of padding are outside every section, and
@@ -195,7 +197,7 @@ def analyse(
                 ctx["signature_range"] = (start, min((extent + 7) // 8 * 8, length))
         # Archives a program keeps in its resources: opened in phase 3 too.
         if ctx.get("family") == "pe" and size:
-            found = resources.locate(resources.handle_reader(fh), size)
+            found = _tried(report, "resources", [], resources.locate, resources.handle_reader(fh), size)
             if found:
                 ctx["resource_archives"] = found
         # And what any program has behind it, or in it, that is an archive,
@@ -207,7 +209,8 @@ def analyse(
             if ctx.get("container_span"):
                 at, length = ctx["container_span"]
                 opened.append((at, at + length))
-            found, whole = carve.find(read, size, signature[0] if signature else size)
+            found, whole = _tried(report, "carve", ([], True), carve.find, read, size,
+                                  signature[0] if signature else size)
             if not whole:
                 report.errors["carve"] = ("more marks of archives in it than are looked at, so one "
                                           "that is among them may not have been opened")
@@ -216,7 +219,20 @@ def analyse(
             if carried:
                 ctx["overlay_archives"] = carried
                 if may_open:
-                    ctx["appended_spans"] = [(low, high - low) for low, high in carve.spans(read, carried)]
+                    ctx["appended_spans"] = [(low, high - low) for low, high in
+                                             _tried(report, "carve", [], carve.spans, read, carried)]
+
+        # A file of no known type that ends in a ZIP, as a script can that has
+        # its files behind it: read for what it is, and the ZIP opened too.
+        if ctx.get("family") == "unknown" and size:
+            read = resources.handle_reader(fh)
+            behind = _tried(report, "carve", None, installers.joined_zip, read, size)
+            if behind:
+                carried = [carve.Found("ZIP", behind[1], behind[2], behind[1])]
+                ctx["overlay_archives"] = carried
+                if may_open:
+                    ctx["appended_spans"] = [(low, high - low) for low, high in
+                                             _tried(report, "carve", [], carve.spans, read, carried)]
 
         # A Windows Installer package: its cabinet, and what it runs (v0.7.40).
         if ctx.get("family") == "ole":
@@ -315,6 +331,18 @@ def analyse(
     return report
 
 
+def _tried(report: Report, name: str, otherwise: Any, step: Callable[..., Any], *args: Any) -> Any:
+    """What `step` gives, or `otherwise` and a note when it fails: these look
+    into what a file carries, and the rest of the analysis does not need them.
+    One that failed used to take all of it along (v0.7.49)."""
+    try:
+        return step(*args)
+    except Exception as exc:
+        log.warning("%s failed: %s", name, exc)
+        _failed(report, name, exc)
+        return otherwise
+
+
 def _failed(report: Report, label: str, exc: BaseException) -> None:
     report.errors[label] = reason(exc)
     if machine_fault(exc):
@@ -376,6 +404,14 @@ def _recurse(report: Report, config: dict[str, Any],
                             _depth=depth + 1, _budget=budget)
         except OSError as exc:
             _failed(report, label, exc)
+            continue
+        except Exception as exc:
+            # This tool's own error. What else is in the archive is still
+            # analysed, and that this one was not is said (v0.7.49).
+            log.error("a member was not analysed: %s", reason(exc))
+            _failed(report, label, exc)
+            if label not in report.unfinished:
+                report.unfinished.append(label)
             continue
         child.path = f"{report.filename}!/{member['inside']}"
         report.children.append(child)

@@ -275,7 +275,10 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
     target = args.target
     if target.is_file():
-        reports = [analyse(target)]
+        report = parallel.attempt(target)
+        if isinstance(report, OSError):
+            raise report
+        reports = [report]
     elif target.is_dir():
         reports = analyse_directory(target, recursive=args.recursive,
                                     jobs=parallel.jobs_from(args.jobs))

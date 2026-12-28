@@ -299,7 +299,8 @@ class WrittenFileExtractor(StreamExtractor):
         self._most = config_int(config, "written_max_bytes", 33554432)
         self._buffer = bytearray()
         self._seen = 0
-        self._text: bool | None = True if ctx.get("family") == "lnk" else None
+        # A script runs whatever else is in it, and carries files this way.
+        self._text: bool | None = ctx.get("family") == "lnk" or scripts.by_name(path) or None
 
     def feed(self, chunk: bytes) -> None:
         self._seen += len(chunk)

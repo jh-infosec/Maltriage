@@ -1,5 +1,44 @@
 # Changelog
 
+## Version 0.7.49 - nothing stops a scan, and nothing hides a script
+
+### Update for this one
+
+**A file could end the scan of a whole folder.** A program with a ZIP behind it
+in which one field was two bytes long made maltriage fail, and the files after
+it were never looked at. It has been so since v0.7.40.
+
+- That field is read as it should be.
+- What looks behind a program can fail by itself now, and the rest of the
+  analysis goes on.
+- An error nobody foresaw costs only the file that made it, in a folder and in an
+  archive. The report says the file was not analysed, and the exit code is not
+  that of a clean scan.
+
+**200 bytes of anything hid a script.** A batch file with other data behind its last
+command, in front of its first or between two was taken for a binary and not
+read. Windows goes through one line by line and runs it all the same.
+
+- What Windows runs by its name (`.bat`, `.cmd`, `.vbs`, `.js`, `.ps1`, `.hta` and the
+  like) is read as text whatever is in it, for the files written in it too. That
+  takes in scripts with comments in an older Russian or Chinese code page, which
+  were passed over as well.
+- Any other file that begins as text is read as far as the text goes.
+- The mark of UTF-16 in front of ordinary text, which makes every editor show a
+  batch file in Chinese, is passed over.
+
+### ZIP
+
+- **A ZIP cut into parts**, `a.z01`, `a.z02` and `a.zip`, is read whole from its
+  last part, which is the one that is opened, and from its first.
+- **A ZIP with something in front of it** is one again. Windows and Word open it,
+  and here it was an unknown file. Found by its end, for the names a ZIP or an
+  Office document has.
+- **A script with a ZIP behind it** is read as a script and has the ZIP opened.
+
+Checked with ZIPs that `zip` cut into up to 14 parts, and with 349,000 damaged
+programs, none of which stopped anything.
+
 ## Version 0.7.48 - archives cut into parts
 
 An archive can be cut into several files, and most of what is in it cannot be

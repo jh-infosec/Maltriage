@@ -318,9 +318,10 @@ class Unpacked(io.RawIOBase):
 
 
 class Archive:
-    """`handle` is an open file, or a file object over a ZIP inside one."""
+    """`handle` is an open file, or a file object over a ZIP inside one, or over
+    the parts of one that was cut, with where each of them begins in `disks`."""
 
-    def __init__(self, handle, read_directory: bool = True):
+    def __init__(self, handle, read_directory: bool = True, disks: list[int] | None = None):
         self._handle = handle
         self.size = handle.seek(0, io.SEEK_END)
         self.problems: list[str] = []
@@ -335,12 +336,27 @@ class Archive:
                                           bool(i.flag_bits & 1), i.CRC)
                                    for i in archive.infolist()]
                     self.comment = archive.comment
+                    if disks:
+                        self._count_from_their_parts(archive, disks)
                 self.has_directory = True
             except (zipfile.BadZipFile, NotImplementedError, struct.error, ValueError,
                     IndexError, OverflowError) as exc:
                 self.problems.append(
                     f"zip: its directory does not read ({type(exc).__name__}), so its files "
                     "were looked for by the headers beside them")
+
+    def _count_from_their_parts(self, archive: zipfile.ZipFile, disks: list[int]) -> None:
+        """In one that was cut, where a file is is said by its part and counted
+        from the start of that. `zipfile` takes all to be one."""
+        end = self._at(self.size - len(archive.comment) - 22, 22)
+        shift = archive.start_dir - struct.unpack_from("<I", end, 16)[0]
+        for member, info in zip(self.listed, archive.infolist()):
+            member.offset = disks[info.volume] + info.header_offset - shift
+        beside = [(self._header(member.offset), member) for member in self.listed]
+        if beside and not any(found and found[0].name == member.name for found, member in beside):
+            self.listed = []
+            self.problems.append("zip: the last part does not belong to the others, so the files "
+                                 "were looked for by the headers beside them")
 
     def _at(self, offset: int, size: int) -> bytes:
         if offset < 0:

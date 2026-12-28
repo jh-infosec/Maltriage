@@ -292,6 +292,22 @@ def joined_zip(read: Read, end: int) -> Span | None:
     return ("ZIP", *found[:2]) if found else None
 
 
+def cut_zip(read: Read, size: int) -> int:
+    """How many parts there are before this one, when it is the last of a ZIP
+    that was cut (`.z01`, `.z02`, `.zip`), and 0 when it is not."""
+    record = _last_record(read, size)
+    head = read(record, 22) if record is not None else b""
+    if len(head) < 22:
+        return 0
+    disk, first, here, files, length, offset, comment = struct.unpack_from("<HHHHIIH", head, 4)
+    if not 0 < disk < 0xFFFF or first > disk or here > files or record + 22 + comment != size:
+        return 0
+    if first == disk:
+        # The whole directory is in this part, and counted from its start.
+        return disk if offset + length == record and read(offset, 4) == b"PK\x01\x02" else 0
+    return disk if length > record else 0
+
+
 def _last_record(read: Read, end: int) -> int | None:
     search = max(0, end - resources._EOCD_SEARCH)
     at = read(search, end - search).rfind(resources._EOCD)
@@ -358,7 +374,7 @@ def zip_spans(read: Read, base: int, end: int, record: int | None = None) -> lis
         member, = struct.unpack_from("<I", entries, cursor + 42)
         fields = entries[cursor + 46 + name:cursor + 46 + name + extra]
         cursor += 46 + name + extra + comment
-        if fields[:2] == b"\x01\x00":
+        if fields[:2] == b"\x01\x00" and len(fields) >= 4:
             # What did not fit, in this order.
             more = iter(struct.unpack_from(f"<{(len(fields) - 4) // 8}Q", fields, 4))
             plain = next(more, 0) if plain == 0xFFFFFFFF else plain

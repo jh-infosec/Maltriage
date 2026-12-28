@@ -14,7 +14,8 @@ from .base import HeaderExtractor
 from .config import config_int, config_list
 from .models import mk_finding
 from .pe import certificate_range, section_spans
-from . import icon, images, pdf
+from . import icon, images, installers, pdf
+from .resources import handle_reader
 
 #: Families whose magic number is too weak to name a file on. The signature
 #: counts only if the structure behind it checks out against the file; if it
@@ -23,6 +24,12 @@ VALIDATORS = {"ico": icon.is_icon,
               # `BZh`, how much is packed at a time, and one of two marks.
               "bzip2": lambda header, size: header[3:4] in b"123456789" and header[4:10] in (
                   b"1AY&SY", b"\x17\x72\x45\x38\x50\x90")}
+
+
+#: What a ZIP is called when it is to be opened as one. A file of another name
+#: that ends in a ZIP keeps its own type, and has it opened as well.
+_ZIPS = frozenset(".zip .jar .apk .docx .docm .dotx .dotm .xlsx .xlsm .xlsb .xlam .pptx .pptm .ppsx "
+                  ".ppsm .odt .ods .odp .epub .xpi .vsix .nupkg .appx .msix .whl".split())
 
 
 #: The furthest a signature may make the pipeline read for its header. A
@@ -85,6 +92,16 @@ class FileTypeExtractor(HeaderExtractor):
                 label, family = lbl, fam
                 break
 
+        size = ctx.get("size")
+        if family == "unknown" and size and path.suffix.lower() in _ZIPS:
+            # Known by its end instead: with something in front of it, which
+            # Windows and most programs pass over, or the last part of several.
+            with path.open("rb") as handle:
+                read = handle_reader(handle)
+                if installers.cut_zip(read, size):
+                    label, family = "ZIP archive, last of several parts", "zip"
+                elif installers.joined_zip(read, size):
+                    label, family = "ZIP archive, with something before it", "zip"
         ctx["family"] = family
         # Published here because phase 1 is the only phase that runs before
         # the entropy stream, and because this range is knowable from the
@@ -96,7 +113,6 @@ class FileTypeExtractor(HeaderExtractor):
         # it because an optional key for somebody else's optimisation was
         # absent would be a poor trade. Without a size there is no range, and
         # the entropy pass then scores every byte, which is the safe direction.
-        size = ctx.get("size")
         if family == "ico":
             # The frames, as regions the format declares: the entropy
             # extractor reads a hot window inside one as the frame's own

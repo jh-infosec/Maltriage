@@ -7,9 +7,11 @@ the one that is scanned: in its own folder, or among the members of the archive
 it came in. Nothing else on the computer is looked at.
 
 What a part is called says where the next one is: `a.part1.rar` and
-`a.part2.rar`, or `a.rar`, `a.r00` and `a.r01`, or `a.7z.001` and `a.7z.002`.
+`a.part2.rar`, or `a.rar`, `a.r00` and `a.r01`, or `a.7z.001` and `a.7z.002`, or
+`a.z01`, `a.z02` and, last, `a.zip`.
 The name is only where to look. Whether a file is the next part of a RAR is
-decided by what its headers say (`rar.Archive.follow`).
+decided by what its headers say (`rar.Archive.follow`). The last part of a ZIP
+says how many there are.
 
 A link is not followed, and nothing that is not an ordinary file is opened: the
 names come with the sample.
@@ -23,7 +25,7 @@ import os
 import re
 import stat
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 #: The most parts there can be, which is what the old names have room for.
 MOST = 1000
@@ -32,6 +34,7 @@ _MOST_LISTED = 100_000
 _NUMBERED = re.compile(r"(?i)(.*?)(\d{1,9})(\D*)\.(?:rar|exe|sfx)$")
 _OLD_FIRST = re.compile(r"(?i)(.*)\.(?:rar|exe|sfx)$")
 _OLD = re.compile(r"(?i)(.*)\.([r-z])(\d\d)$")
+_ZIP_PART = re.compile(r"(?i)(.*)\.(z01|zip)$")
 _PLAIN = re.compile(r"(?i)(.*\.(?:7z|zip|rar)\.)(\d{3,4})$")
 
 
@@ -123,6 +126,29 @@ class Beside:
         self._open = (path, handle)
         return handle
 
+    def zip_parts(self, before: Callable[[Path], int]) -> tuple[list[Path], bool]:
+        """The parts of a cut ZIP, `.z01`, `.z02` and so on with `.zip` last,
+        and whether that is all of them. `before` says how many parts a `.zip`
+        has before it, by what is in it."""
+        match = _ZIP_PART.match(self.path.name)
+        if not match:
+            return [self.path], False
+        is_last = match[2].lower() == "zip"
+        # In an archive the first is packed in front of the last, nearest first.
+        firsts = self.find(f"{match[1]}.z01", self.path)[::-1] if is_last else [self.path]
+        found = [self.path]
+        for first in firsts:
+            parts = [first]
+            while len(parts) < MOST and (after := self.find(f"{match[1]}.z{len(parts) + 1:02d}", parts[-1])):
+                parts.append(after[0])
+            for last in [self.path] if is_last else self.find(f"{match[1]}.zip", first):
+                count = before(last)
+                if 0 < count <= len(parts):
+                    return [*parts[:count], last], True
+            if not is_last:
+                found = parts
+        return found, False
+
     def plain(self) -> list[Path]:
         """This file and those it goes on in, when it was cut without a word
         about it in the data, and is the first."""
@@ -177,13 +203,13 @@ class _Part(io.RawIOBase):
 
 
 class Joined(io.RawIOBase):
-    """Several files as one."""
+    """Several files as one. `starts` is where each begins."""
 
     def __init__(self, parts: list[_Part]):
         super().__init__()
-        self._at, self._parts, self._starts = 0, parts, [0]
+        self._at, self._parts, self.starts = 0, parts, [0]
         for part in parts:
-            self._starts.append(self._starts[-1] + part.size)
+            self.starts.append(self.starts[-1] + part.size)
 
     def readable(self) -> bool:
         return True
@@ -195,14 +221,14 @@ class Joined(io.RawIOBase):
         return self._at
 
     def seek(self, offset: int, whence: int = 0) -> int:
-        self._at = max(0, offset + {0: 0, 1: self._at, 2: self._starts[-1]}[whence])
+        self._at = max(0, offset + {0: 0, 1: self._at, 2: self.starts[-1]}[whence])
         return self._at
 
     def readinto(self, buffer: Any) -> int:
         done = 0
-        while done < len(buffer) and self._at < self._starts[-1]:
-            number = bisect.bisect_right(self._starts, self._at) - 1
-            part, start = self._parts[number], self._starts[number]
+        while done < len(buffer) and self._at < self.starts[-1]:
+            number = bisect.bisect_right(self.starts, self._at) - 1
+            part, start = self._parts[number], self.starts[number]
             part.seek(self._at - start)
             data = part.read(min(len(buffer) - done, part.size - (self._at - start)))
             if not data:        # shorter than it was

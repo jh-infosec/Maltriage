@@ -40,6 +40,7 @@ as, and names from this module's own lists.
 from __future__ import annotations
 
 import re
+import sys
 from bisect import bisect_left
 from pathlib import Path
 from typing import Any
@@ -337,6 +338,8 @@ def decode(raw: bytes) -> str | None:
     as UTF-8 with replacement, which leaves every ASCII keyword intact.
     """
     raw = unpadded(raw)
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff") and _plain_after_a_mark(raw):
+        raw = raw[2:]
     if raw[:2] == b"\xff\xfe":
         text = raw[2:].decode("utf-16-le", "replace")
     elif raw[:2] == b"\xfe\xff":
@@ -356,6 +359,58 @@ def decode(raw: bytes) -> str | None:
     # that happened to have no magic number is not.
     bad = sum(1 for ch in sample if ch < " " and ch not in "\t\r\n\f" or ch == "\ufffd")
     return text if bad <= 0.02 * len(sample) else None
+
+
+#: How much is looked at together to see where text ends, and how much of it
+#: may be something else.
+_STEP, _MOST_ODD = 32, 4
+#: Less than this in front of other data says nothing.
+_LEAST_FRONT = 24
+#: A letter in UTF-8, which is passed over, or a byte that is in no text.
+_ODD = re.compile(rb"[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}"
+                  rb"|([^\t\r\n\f\x20-\x7e])")
+
+
+def _odd(raw: bytes, start: int = 0, end: int = sys.maxsize) -> list[int]:
+    """Where in `raw` there is something that is not text."""
+    return [found.start() for found in _ODD.finditer(raw, start, min(end, len(raw))) if found[1]]
+
+
+def text_before(raw: bytes) -> bytes:
+    """The lines of text a file begins with when what follows is no text. The
+    programs that run a batch file read it a line at a time and never get to
+    what is behind its last command, so 200 bytes of anything there used to
+    keep all of it from being read (v0.7.49)."""
+    end = 0
+    while end < len(raw) and len(_odd(raw, end, end + _STEP)) <= _MOST_ODD:
+        end += _STEP
+    front = raw[:min(end + _STEP, len(raw))]
+    odd = _odd(front, end)
+    front = front[:odd[0]] if odd else front
+    return front if len(front) >= _LEAST_FRONT else b""
+
+
+#: What Windows runs, or a browser shows, as text by its name alone.
+_BY_NAME = frozenset(".bat .cmd .vbs .vbe .js .jse .wsf .wsh .hta .ps1 .psm1 .htm .html".split())
+
+
+def by_name(path: Path) -> bool:
+    return path.suffix.lower() in _BY_NAME
+
+
+def as_text(raw: bytes) -> str:
+    """A script as what runs it reads it, whatever is in it. A batch file is
+    gone through line by line and what is no command passed over, and the
+    others take letters of any code page, which are not UTF-8."""
+    return decode(raw) or raw.replace(b"\x00", b"").decode("utf-8", "replace")
+
+
+def _plain_after_a_mark(raw: bytes) -> bool:
+    """Whether the mark of UTF-16 has ordinary characters behind it. Two bytes
+    in front of a batch file show it as Chinese in every editor, and it runs
+    all the same."""
+    sample = raw[2:2 + _DECIDE]
+    return len(sample) > 8 and len(_odd(sample)) <= 0.1 * len(sample)
 
 
 _LANGUAGE_SAMPLE = 262144
@@ -479,7 +534,8 @@ class ScriptExtractor(StreamExtractor):
         self._buffer = bytearray()
         self._seen = 0
         self._cut = False
-        self._text: bool | None = None
+        # Read as text by its name, since that is what has it run.
+        self._text: bool | None = by_name(path) or None
 
     def feed(self, chunk: bytes) -> None:
         self._seen += len(chunk)
@@ -496,9 +552,10 @@ class ScriptExtractor(StreamExtractor):
             self._decide()
 
     def _decide(self) -> None:
-        self._text = decode(bytes(self._buffer[:_DECIDE])) is not None
+        head = bytes(self._buffer[:_DECIDE])
+        self._text = decode(head) is not None
         if not self._text:
-            self._buffer = bytearray()
+            self._buffer = bytearray(text_before(head))
 
     def finish(self, path: Path, ctx: dict[str, Any],
                config: dict[str, Any]) -> dict[str, Any]:
@@ -507,7 +564,8 @@ class ScriptExtractor(StreamExtractor):
         if self._cut:
             # A line of its own, so that nothing is read across the gap.
             self._buffer[self._cap // 2:self._cap // 2] = b"\n\n"
-        text = decode(bytes(self._buffer)) if self._text else None
+        text = as_text(bytes(self._buffer)) if self._buffer else None
+        only_in_front = 0 if self._text else len(self._buffer)
         self._buffer = bytearray()
         if text is None:
             return {"text": False}
@@ -527,7 +585,9 @@ class ScriptExtractor(StreamExtractor):
             first["language"] = first["language"] or second["language"]
         data: dict[str, Any] = {"text": True, **first, "taken_apart": hidden,
                                 "bytes_read": min(self._seen, self._cap)}
-        if self._seen > self._cap:
+        if only_in_front:
+            data |= {"bytes_read": only_in_front, "text_before_other_data": True}
+        elif self._seen > self._cap:
             data["parse_errors"] = [
                 f"script: read the first and last {self._cap // 2} bytes of a longer file; "
                 "what is between them was not examined"]

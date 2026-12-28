@@ -633,7 +633,8 @@ class ArchiveExtractor(RandomAccessExtractor):
 
         try:
             if family == "zip":
-                self._zip(self._whole(None, data) or path, Path(staging) if staging else None, budget, data)
+                self._zip(self._whole(None, data) or self._cut_zip(data) or path,
+                          Path(staging) if staging else None, budget, data)
             elif family == "gzip":
                 self._gzip(path, Path(staging) if staging else None, budget, data)
             elif family == "7z":
@@ -699,7 +700,7 @@ class ArchiveExtractor(RandomAccessExtractor):
                 data.setdefault("_unwritten", reason(exc))
 
         beside.close()
-        for key in ("_opened", "_depth", "_beside"):
+        for key in ("_opened", "_depth", "_beside", "_disks"):
             data.pop(key, None)
         queues = data.pop("_queues", [])
         data["unopened_files"] = (
@@ -813,7 +814,7 @@ class ArchiveExtractor(RandomAccessExtractor):
 
     def _zip_members(self, handle, staging: Path | None, budget: Budget,
                      data: dict[str, Any], prefix: str, floor: int = 0) -> None:
-        archive = zips.Archive(handle)
+        archive = zips.Archive(handle, disks=data.pop("_disks", None))
         hidden = archive.unlisted(max(0, budget.max_listed - budget.listed_used), floor)
         if archive.has_directory and hidden:
             data["unlisted_members"] = data.get("unlisted_members", 0) + len(hidden)
@@ -969,6 +970,27 @@ class ArchiveExtractor(RandomAccessExtractor):
             return None
         data["volumes"] = {"read": len(parts)}
         return volumes.Joined([beside.handle(part) for part in parts])
+
+    def _cut_zip(self, data: dict[str, Any]):
+        """A ZIP that was cut, as one, or `None` when it was not or the other
+        parts are not there: then its files are looked for in this one alone."""
+        beside = data["_beside"]
+
+        def before(path: Path) -> int:
+            return installers.cut_zip(_reader(beside.file(path)), path.stat().st_size)
+        last = beside.path.suffix.lower() == ".zip" and before(beside.path) > 0
+        if not last and _reader(beside.file(beside.path))(0, 4) != b"PK\x07\x08":
+            return None
+        parts, whole = beside.zip_parts(before)
+        data["volumes"] = {"read": len(parts)}
+        if not whole:
+            data["parse_errors"].append(
+                "zip: one part of several, and not all of them are beside it, so its files "
+                "were looked for in what there is")
+        joined = volumes.Joined([beside.handle(part) for part in parts])
+        if whole:
+            data["_disks"] = joined.starts
+        return joined if len(parts) > 1 else None
 
     def _follow(self, archive: rar.Archive, budget: Budget, data: dict[str, Any]) -> None:
         """The volumes after this one that are beside it."""
@@ -1397,6 +1419,8 @@ class ArchiveExtractor(RandomAccessExtractor):
         N.7z/", or "inside N.7z/" for one that is not behind the program."""
         described = []
         opened, looked = [], False
+        if ctx.get("family") == "unknown":
+            data["carried_by"] = "file"
         data["_opened"] = opened
         # One in a program carried whole is that program's.
         programs = [(p["offset"], p["offset"] + p["length"]) for p in ctx.get("embedded_programs") or []
@@ -2263,7 +2287,7 @@ def _appended_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, A
     files = sum(a["files"] for a in found)
     return [mk_finding(
         extractor, "self_extracting",
-        f"the program carries {' and '.join(kinds)} data holding {files} file(s), each "
+        f"the {data.get('carried_by', 'program')} carries {' and '.join(kinds)} data holding {files} file(s), each "
         "analysed as a member", "low",
         evidence=[{"name": "archives", "value": len(found)},
                   {"name": "files", "value": files}])]

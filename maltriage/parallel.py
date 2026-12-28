@@ -27,7 +27,7 @@ from typing import Any, Iterable, Iterator
 from . import staging
 from .config import DEFAULT_CONFIG, config_str
 from .extractors import default_extractors
-from .models import Report
+from .models import Report, reason
 from .pipeline import analyse
 
 log = logging.getLogger(__name__)
@@ -40,6 +40,9 @@ MOST_JOBS = 60
 
 _ENDED = ("the process analysing it was ended before it finished; running out of memory is "
           "the usual cause")
+
+#: For a file that made this tool fail, which some are made to do.
+UNFORESEEN = "an error in maltriage ended the analysis of this file; look at it by other means"
 
 _state: dict[str, Any] = {}
 
@@ -73,11 +76,22 @@ def _outlive_nobody(parent: Any) -> None:
     os._exit(1)
 
 
-def _one(path: str) -> Report | OSError:
+def attempt(path: Path, config: dict[str, Any] | None = None,
+            extractors: list[Any] | None = None) -> Report | OSError:
+    """One file's report, whatever happens. An error nobody foresaw is this
+    tool's, and a file can be made to cause one: it used to end the scan, so
+    the files after it were never looked at (v0.7.49)."""
     try:
-        return analyse(Path(path), _state["config"], _state["extractors"])
+        return analyse(path, config, extractors)
     except OSError as exc:
         return exc
+    except Exception as exc:
+        log.error("%s was not analysed: %s", path, reason(exc), exc_info=log.isEnabledFor(logging.DEBUG))
+        return unread(path, f"{UNFORESEEN} ({reason(exc)})")
+
+
+def _one(path: str) -> Report | OSError:
+    return attempt(Path(path), _state["config"], _state["extractors"])
 
 
 def _result(future: Future) -> Report | OSError:
@@ -175,10 +189,7 @@ def analysed(paths: Iterable[Path], config: dict[str, Any] | None = None,
     if pool is None:
         extractors = default_extractors() if extractors is None else extractors
         for path in paths:
-            try:
-                yield analyse(path, config, extractors)
-            except OSError as exc:
-                yield exc
+            yield attempt(path, config, extractors)
         return
     upcoming = deque(paths)
     waiting: deque[tuple[Path, Future]] = deque()
