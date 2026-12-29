@@ -213,7 +213,7 @@ plus the names everything imports:
 | `rtf.py` | 361 | objects embedded in RTF: the hex read through what Word skips, the OLE1 header, Packager's file |
 | `onenote.py` | 240 | files embedded in a OneNote section: each data store object, and the extension its declaration gives it |
 | `chm.py` | 214 | Compiled HTML Help: the ITSF directory, both content sections, and HTML Help controls told to run a program |
-| `lzx.py` | 357 | an LZX decoder for the compressed section of a help file, checked against chmlib |
+| `lzx.py` | 391 | an LZX decoder for the compressed section of a help file, checked against chmlib |
 | `images.py` | 151 | where a PNG, GIF or JPEG ends by its own structure, so its compressed data is told from bytes appended after it |
 | `pdf.py` | 96 | a PDF's streams as regions the format declares, with embedded files left out and counted |
 | `disk.py` | 399 | ISO 9660 and FAT images: the directory trees, the hidden flags, and a reader that cannot leave a member's extents |

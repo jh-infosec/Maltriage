@@ -21,12 +21,23 @@ truncated rather than read past its end.
 
 from __future__ import annotations
 
+import struct
+import sys
+from array import array
+
 FRAME = 32768
 _NUM_CHARS = 256
 _PRETREE_SIZE = 20
 _LENGTH_SIZE = 249
 _ALIGNED_SIZE = 8
 _SLOTS = {15: 30, 16: 32, 17: 34, 18: 36, 19: 38, 20: 42, 21: 50}
+
+#: Bytes of nothing kept behind the data, more than the decoder looks ahead.
+_PADDING = 48
+#: What a table has where no code begins like that: larger than any code.
+_NONE = 1 << 30
+#: The lowest bits of a number, by how many of them.
+_MASKS = tuple((1 << n) - 1 for n in range(64))
 
 _EXTRA: list[int] = []
 _BASE: list[int] = []
@@ -52,116 +63,99 @@ class LzxError(ValueError):
 
 
 class _Bits:
-    """16-bit little-endian words, read most significant bit first."""
+    """16-bit little-endian words, read most significant bit first.
 
-    __slots__ = ("data", "pos", "buf", "count", "overrun")
+    They are taken two at a time, turned into the order their bits are read
+    in: `words[at]` is the next pair, and `held` has `count` bits that were
+    taken and not used yet. The loop that decodes has all three to itself
+    while it runs (v0.7.51).
+    """
+
+    __slots__ = ("data", "words", "at", "held", "count", "end")
 
     def __init__(self, data: bytes):
         self.data = data
-        self.pos = 0
-        self.buf = 0
-        self.count = 0
-        self.overrun = 0
+        whole = len(data) // 2
+        #: A stream that ends early decodes to a bounded amount of nothing.
+        self.end = (whole + 16) * 16
+        halves = array("H")
+        halves.frombytes(memoryview(data)[:whole * 2])
+        halves.frombytes(bytes(_PADDING + whole % 2 * 2))
+        if sys.byteorder == "little":
+            halves[0::2], halves[1::2] = halves[1::2], halves[0::2]
+        else:
+            halves.byteswap()
+        self.words = memoryview(halves).cast("B").cast("I")
+        self.at = self.held = self.count = 0
 
-    def _fill(self, n: int) -> None:
-        while self.count < n:
-            if self.pos + 2 <= len(self.data):
-                word = self.data[self.pos] | (self.data[self.pos + 1] << 8)
-                self.pos += 2
-            else:
-                # Past the end: zeros, counted, so a stream that ends early
-                # decodes to a bounded amount of nothing and then stops.
-                word = 0
-                self.pos = len(self.data)
-                self.overrun += 1
-                if self.overrun > 16:
-                    raise LzxError("the compressed stream ended early")
-            self.buf = ((self.buf << 16) | word) & 0xFFFFFFFFFFFF
-            self.count += 16
+    def used(self) -> int:
+        """How many bits were read."""
+        return self.at * 32 - self.count
+
+    def _fill(self) -> None:
+        if self.at * 32 >= self.end:
+            raise LzxError("the compressed stream ended early")
+        self.held = (self.held & _MASKS[self.count]) << 32 | self.words[self.at]
+        self.at += 1
+        self.count += 32
 
     def read(self, n: int) -> int:
-        if n == 0:
-            return 0
-        self._fill(n)
+        if self.count < n:
+            self._fill()
         self.count -= n
-        value = (self.buf >> self.count) & ((1 << n) - 1)
-        return value
+        return self.held >> self.count & _MASKS[n]
 
-    def peek(self, n: int) -> int:
-        self._fill(n)
-        return (self.buf >> (self.count - n)) & ((1 << n) - 1)
-
-    def skip(self, n: int) -> None:
-        self.count -= n
+    def symbol(self, tree: Tree) -> int:
+        table, width = tree
+        if self.count < width:
+            self._fill()
+        entry = table[self.held >> self.count - width & _MASKS[width]]
+        if entry >= _NONE:
+            raise LzxError("a code matched no symbol")
+        self.count -= entry & 31
+        return entry >> 5
 
     def align(self) -> None:
         """Drop what is left of the current 16-bit word."""
         self.count -= self.count % 16
 
-    def raw_start(self) -> None:
-        """Leave bit mode for raw bytes: an uncompressed block's header.
-
-        The format reads one to sixteen bits to reach a word boundary, never
-        none, so an empty buffer still costs a word.
-        """
-        if self.count == 0:
-            self._fill(16)
-        self.count = 0
-        self.buf = 0
-
-    def raw(self, n: int) -> bytes:
-        if self.pos + n > len(self.data):
-            raise LzxError("an uncompressed block runs past the end of the stream")
-        out = self.data[self.pos:self.pos + n]
-        self.pos += n
-        return out
+    def go_to(self, byte: int) -> None:
+        """An even number of bytes into the data."""
+        self.at, half = divmod(byte, 4)
+        self.held = self.count = 0
+        if half:
+            self._fill()
+            self.count = 16
 
 
-class _Tree:
-    """A canonical Huffman code as one lookup table of its longest code."""
+#: What each number of `width` bits begins with, a symbol << 5 and the length
+#: of its code, and the width.
+Tree = tuple[list[int], int]
 
-    __slots__ = ("bits", "table")
 
-    def __init__(self, lengths: list[int], name: str):
-        self.bits = max(lengths) if lengths else 0
-        self.table: list[int] | None = None
-        if not self.bits:
-            return
-        if self.bits > 16:
-            raise LzxError(f"the {name} tree has a code longer than 16 bits")
-        size = 1 << self.bits
-        table = [-1] * size
-        code = 0
-        for length in range(1, self.bits + 1):
-            for symbol, symbol_length in enumerate(lengths):
-                if symbol_length != length:
-                    continue
-                span = 1 << (self.bits - length)
-                start = code << (self.bits - length)
-                if start + span > size:
-                    raise LzxError(f"the {name} tree is over-subscribed")
-                entry = (symbol << 5) | length
-                table[start:start + span] = [entry] * span
-                code += 1
-            code <<= 1
-        self.table = table
-
-    def decode(self, bits: _Bits) -> int:
-        if self.table is None:
-            raise LzxError("a symbol was read from an empty tree")
-        entry = self.table[bits.peek(self.bits)]
-        if entry < 0:
-            raise LzxError("a code matched no symbol")
-        bits.skip(entry & 31)
-        return entry >> 5
+def _tree(lengths: list[int], name: str) -> Tree:
+    """A canonical Huffman code as one table, as wide as its longest code."""
+    width = max(lengths)
+    by_length: list[list[int]] = [[] for _ in range(17)]
+    for symbol, length in enumerate(lengths):
+        by_length[length].append(symbol)
+    table: list[int] = []
+    for length in range(1, width + 1):
+        same = 1 << width - length
+        if len(table) + len(by_length[length]) * same > 1 << width:
+            raise LzxError(f"the {name} tree is over-subscribed")
+        for symbol in by_length[length]:
+            table += [symbol << 5 | length] * same
+    table += [_NONE] * ((1 << width) - len(table))
+    return table, width
 
 
 def _read_lengths(bits: _Bits, lengths: list[int], first: int, last: int) -> None:
     """Code lengths from `first` to `last`, as deltas through a pretree."""
-    pretree = _Tree([bits.read(4) for _ in range(_PRETREE_SIZE)], "pretree")
+    pretree = _tree([bits.read(4) for _ in range(_PRETREE_SIZE)], "pretree")
     x = first
     while x < last:
-        z = pretree.decode(bits)
+        z = bits.symbol(pretree)
         if z == 17:
             run = bits.read(4) + 4
             if x + run > last:
@@ -178,7 +172,7 @@ def _read_lengths(bits: _Bits, lengths: list[int], first: int, last: int) -> Non
             run = bits.read(1) + 4
             if x + run > last:
                 raise LzxError("a run of code lengths overruns its tree")
-            z = pretree.decode(bits)
+            z = bits.symbol(pretree)
             if z > 16:
                 raise LzxError("a repeated code length is itself a run")
             value = (lengths[x] - z) % 17
@@ -187,6 +181,87 @@ def _read_lengths(bits: _Bits, lengths: list[int], first: int, last: int) -> Non
         else:
             lengths[x] = (lengths[x] - z) % 17
             x += 1
+
+
+def _matches(bits: _Bits, out: bytearray, end: int, window: int, main: Tree, long: Tree,
+             aligned: Tree | None, last: list[int]) -> None:
+    """Decodes until `out` has `end` bytes, or more where the last match goes
+    on. `last` are the three distances used last."""
+    words, at, held, count = bits.words, bits.at, bits.held, bits.count
+    masks, extras, bases, append = _MASKS, _EXTRA, _BASE, out.append
+    main_table, main_width = main
+    long_table, long_width = long
+    main_mask, long_mask = masks[main_width], masks[long_width]
+    aligned_table, aligned_width = aligned or ([], 0)
+    aligned_mask = masks[aligned_width]
+    r0, r1, r2 = last
+    size, stop = len(out), len(words)
+    try:
+        while size < end:
+            if count < 32:              # a code for each of a match's halves
+                if at == stop:
+                    raise LzxError("the compressed stream ended early")
+                held = (held & masks[count]) << 32 | words[at]
+                at += 1
+                count += 32
+            entry = main_table[held >> count - main_width & main_mask]
+            count -= entry & 31
+            if entry < 8192:            # 256 << 5: a byte as it is
+                append(entry >> 5)
+                size += 1
+                continue
+            if entry >= _NONE:
+                raise LzxError("a code matched no symbol")
+            entry >>= 5
+            length = (entry & 7) + 2
+            if length == 9:
+                more = long_table[held >> count - long_width & long_mask]
+                if more >= _NONE:
+                    raise LzxError("a code matched no symbol")
+                count -= more & 31
+                length += more >> 5
+            slot = (entry >> 3) - 32
+            if slot > 2:
+                extra = extras[slot]
+                offset = bases[slot] - 2
+                if extra:
+                    if count < 24:
+                        if at == stop:
+                            raise LzxError("the compressed stream ended early")
+                        held = (held & masks[count]) << 32 | words[at]
+                        at += 1
+                        count += 32
+                    if aligned and extra > 2:
+                        extra -= 3
+                        count -= extra
+                        offset += (held >> count & masks[extra]) << 3
+                        low = aligned_table[held >> count - aligned_width & aligned_mask]
+                        if low >= _NONE:
+                            raise LzxError("a code matched no symbol")
+                        count -= low & 31
+                        offset += low >> 5
+                    else:
+                        count -= extra
+                        offset += held >> count & masks[extra]
+                r2, r1, r0 = r1, r0, offset
+            elif slot == 0:
+                offset = r0
+            elif slot == 1:
+                offset, r1 = r1, r0
+                r0 = offset
+            else:
+                offset, r2 = r2, r0
+                r0 = offset
+            if offset > size or offset > window or not offset:
+                raise LzxError("a match reaches before the start of the output")
+            if length <= offset:
+                out += out[size - offset:size - offset + length]
+            else:
+                out += (out[size - offset:] * (length // offset + 1))[:length]
+            size += length
+    finally:
+        bits.at, bits.held, bits.count = at, held, count
+        last[:] = r0, r1, r2
 
 
 def decompress(data: bytes, length: int, window_bits: int, reset_frames: int,
@@ -208,14 +283,15 @@ def decompress(data: bytes, length: int, window_bits: int, reset_frames: int,
     bits = _Bits(data)
 
     main_lengths = [0] * main_size
-    length_lengths = [0] * _LENGTH_SIZE
-    r0 = r1 = r2 = 1
-    block_type = 0
-    block_remaining = 0
-    block_odd = False
+    long_lengths = [0] * _LENGTH_SIZE
+    last = [1, 1, 1]
+    main = long = ([_NONE], 0)
+    aligned: Tree | None = None
+    block_left = 0
+    #: Where the bytes of an uncompressed block go on, while in one.
+    raw = -1
     header_read = False
     intel_size = 0
-    main = length_tree = aligned = None
     frame = 0
     finished: list[bytes] = []
     produced = 0
@@ -223,99 +299,62 @@ def decompress(data: bytes, length: int, window_bits: int, reset_frames: int,
     try:
         while produced < target:
             if reset_frames and frame % reset_frames == 0:
-                if block_remaining:
+                if block_left:
                     raise LzxError("a block runs across a reset point")
                 main_lengths = [0] * main_size
-                length_lengths = [0] * _LENGTH_SIZE
-                r0 = r1 = r2 = 1
+                long_lengths = [0] * _LENGTH_SIZE
+                last = [1, 1, 1]
                 header_read = False
-                block_type = 0
             if not header_read:
-                if bits.read(1):
-                    intel_size = (bits.read(16) << 16) | bits.read(16)
-                else:
-                    intel_size = 0
+                intel_size = bits.read(16) << 16 | bits.read(16) if bits.read(1) else 0
                 header_read = True
 
             frame_start = frame * FRAME
             frame_end = min(frame_start + FRAME, target)
             while len(out) < frame_end:
-                if block_remaining == 0:
-                    if block_type == 3 and block_odd:
-                        bits.raw(1)
-                    block_type = bits.read(3)
-                    block_remaining = (bits.read(16) << 8) | bits.read(8)
-                    block_odd = bool(block_remaining & 1)
-                    if block_type == 2:
-                        aligned = _Tree([bits.read(3) for _ in range(_ALIGNED_SIZE)], "aligned")
-                    if block_type in (1, 2):
+                if block_left == 0:
+                    kind = bits.read(3)
+                    block_left = bits.read(16) << 8 | bits.read(8)
+                    aligned = None
+                    if kind == 2:
+                        aligned = _tree([bits.read(3) for _ in range(_ALIGNED_SIZE)], "aligned")
+                    if kind in (1, 2):
                         _read_lengths(bits, main_lengths, 0, _NUM_CHARS)
                         _read_lengths(bits, main_lengths, _NUM_CHARS, main_size)
-                        main = _Tree(main_lengths, "main")
-                        _read_lengths(bits, length_lengths, 0, _LENGTH_SIZE)
-                        length_tree = _Tree(length_lengths, "length")
-                    elif block_type == 3:
-                        bits.raw_start()
-                        stored = bits.raw(12)
-                        r0 = int.from_bytes(stored[0:4], "little")
-                        r1 = int.from_bytes(stored[4:8], "little")
-                        r2 = int.from_bytes(stored[8:12], "little")
+                        main = _tree(main_lengths, "main")
+                        _read_lengths(bits, long_lengths, 0, _LENGTH_SIZE)
+                        long = _tree(long_lengths, "length")
+                    elif kind == 3:
+                        # From the next word on. One to sixteen bits are left
+                        # out to reach it, never none.
+                        raw = (bits.used() // 16 + 1) * 2 + 12
+                        if raw > len(data):
+                            raise LzxError("an uncompressed block runs past the end of the stream")
+                        last = list(struct.unpack_from("<3I", data, raw - 12))
                     else:
-                        raise LzxError(f"block type {block_type} is not an LZX block")
-                    if block_remaining == 0:
+                        raise LzxError(f"block type {kind} is not an LZX block")
+                    if block_left == 0:
                         raise LzxError("an empty block")
 
-                run = min(block_remaining, frame_end - len(out))
+                run = min(block_left, frame_end - len(out))
                 start = len(out)
-                if block_type == 3:
-                    out += bits.raw(run)
+                if raw >= 0:
+                    if raw + run > len(data):
+                        raise LzxError("an uncompressed block runs past the end of the stream")
+                    out += data[raw:raw + run]
+                    raw += run
                 else:
-                    end = start + run
-                    while len(out) < end:
-                        symbol = main.decode(bits)
-                        if symbol < _NUM_CHARS:
-                            out.append(symbol)
-                            continue
-                        symbol -= _NUM_CHARS
-                        match_length = symbol & 7
-                        if match_length == 7:
-                            match_length += length_tree.decode(bits)
-                        match_length += 2
-                        slot = symbol >> 3
-                        if slot == 0:
-                            offset = r0
-                        elif slot == 1:
-                            offset = r1
-                            r1 = r0
-                            r0 = offset
-                        elif slot == 2:
-                            offset = r2
-                            r2 = r0
-                            r0 = offset
-                        else:
-                            extra = _EXTRA[slot] if slot < 36 else 17
-                            offset = _BASE[slot] - 2
-                            if block_type == 2 and extra >= 3:
-                                if extra > 3:
-                                    offset += bits.read(extra - 3) << 3
-                                offset += aligned.decode(bits)
-                            else:
-                                offset += bits.read(extra)
-                            r2 = r1
-                            r1 = r0
-                            r0 = offset
-                        if offset <= 0 or offset > len(out) or offset > window:
-                            raise LzxError("a match reaches before the start of the output")
-                        copy_from = len(out) - offset
-                        if match_length <= offset:
-                            out += out[copy_from:copy_from + match_length]
-                        else:
-                            for i in range(match_length):
-                                out.append(out[copy_from + i])
+                    _matches(bits, out, start + run, window, main, long, aligned, last)
+                    if bits.used() > bits.end:
+                        raise LzxError("the compressed stream ended early")
                 taken = len(out) - start
-                if taken > block_remaining:
+                if taken > block_left:
                     raise LzxError("a match runs past the end of its block")
-                block_remaining -= taken
+                block_left -= taken
+                if raw >= 0 and not block_left:
+                    # An odd number of bytes has one more behind it.
+                    bits.go_to(raw + raw % 2)
+                    raw = -1
 
             frame_bytes = bytes(out[frame_start:frame_end])
             if intel_size and frame < 32768 and len(frame_bytes) > 10:
@@ -326,13 +365,11 @@ def decompress(data: bytes, length: int, window_bits: int, reset_frames: int,
             frame += 1
     except LzxError as exc:
         problems.append(f"lzx: {exc}, after {produced} of {target} bytes")
-    except IndexError:
-        problems.append(f"lzx: a table lookup failed, after {produced} of {target} bytes")
 
     # Looking ahead past the end is how a Huffman decoder reads its last
     # symbol; only bits actually used from beyond the end mean the stream
     # was cut short.
-    if bits.pos * 8 + bits.overrun * 16 - bits.count > len(data) * 8:
+    if raw < 0 and bits.used() > len(data) // 2 * 16:
         problems.append("lzx: the compressed stream is shorter than its stated length")
     if length > limit and produced >= target:
         problems.append(f"lzx: decompressed the first {limit} of {length} bytes")
@@ -342,16 +379,13 @@ def decompress(data: bytes, length: int, window_bits: int, reset_frames: int,
 def _e8(frame: bytes, frame_start: int, size: int) -> bytes:
     """Undo the encoder's x86 CALL translation in one output frame."""
     data = bytearray(frame)
-    i = 0
     end = len(data) - 10
-    while i < end:
-        if data[i] != 0xE8:
-            i += 1
-            continue
+    i = data.find(0xE8, 0, end)
+    while i >= 0:
         position = frame_start + i
         value = int.from_bytes(data[i + 1:i + 5], "little", signed=True)
         if -position <= value < size:
             value = value - position if value >= 0 else value + size
             data[i + 1:i + 5] = (value & 0xFFFFFFFF).to_bytes(4, "little")
-        i += 5
+        i = data.find(0xE8, i + 5, end)
     return bytes(data)

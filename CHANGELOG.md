@@ -1,5 +1,40 @@
 # Changelog
 
+## Version 0.7.51 - what a package says in pieces, and quicker cabinets
+
+### MSI packages
+
+Text in a package is put together by Windows Installer before it is used:
+`[NAME]` is what a property holds, and `[\x]` is an x. A command could so be kept
+in pieces that say nothing one by one, or have a letter of each word in
+brackets, and neither the rules for scripts nor those for settings knew it. Of
+six harmless packages built to download and run something out of sight, one was
+held. Now all of them are.
+
+- **Text is put together first**, for commands, the arguments of a service or a
+  shortcut, and the keys, names and values of the registry. A property that is
+  set to something else on the way is read both ways.
+- **A file put in the startup folder** is counted by `msi_starts_by_itself`, by
+  the folder's name or by where it is, and so are **drivers** and **the command
+  for when a service fails**.
+
+Read from 35 ordinary packages, the tables have the same rows as `msitools` finds,
+and none of the packages is newly held. None of them has a service in the table
+for those, not even the ones that install a service or a driver: they run a
+command for it, which is read.
+
+### Cabinets and help files
+
+- **LZX is unpacked two to six times as fast**, with the same bytes from 22 real
+  streams. A Visual C++ package takes 5 seconds where it took 6.4.
+
+### Checked for the first time
+
+- **A real IExpress package**, Microsoft's web installer for DirectX: its files
+  and what it starts are read as they should be.
+- **Ctrl+C on Windows**, with a real key press in a window of its own. It ends a
+  scan at once, with one process or several. The test suite presses it too now.
+
 ## Version 0.7.50 - RAR 2, and a scan that could wait for ever
 
 ### `--jobs`
