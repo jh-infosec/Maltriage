@@ -213,10 +213,15 @@ plus the names everything imports:
 | `rtf.py` | 361 | objects embedded in RTF: the hex read through what Word skips, the OLE1 header, Packager's file |
 | `onenote.py` | 240 | files embedded in a OneNote section: each data store object, and the extension its declaration gives it |
 | `chm.py` | 214 | Compiled HTML Help: the ITSF directory, both content sections, and HTML Help controls told to run a program |
-| `lzx.py` | 391 | an LZX decoder for the compressed section of a help file, checked against chmlib |
+| `lzx.py` | 399 | an LZX decoder for the compressed section of a help file, checked against chmlib |
 | `images.py` | 151 | where a PNG, GIF or JPEG ends by its own structure, so its compressed data is told from bytes appended after it |
 | `pdf.py` | 96 | a PDF's streams as regions the format declares, with embedded files left out and counted |
-| `disk.py` | 399 | ISO 9660 and FAT images: the directory trees, the hidden flags, and a reader that cannot leave a member's extents |
+| `disk.py` | 431 | ISO 9660 and FAT images: the directory trees, the hidden flags, and a reader that cannot leave a member's extents |
+| `vdisk.py` | 363 | VHD and VHDX, the partitions on a disk, and which file system each has: where all image readers are put together |
+| `udf.py` | 286 | UDF images, and those with an ISO 9660 tree besides, of which Windows shows the UDF one |
+| `ntfs.py` | 484 | NTFS volumes from their table: files in pieces, packed ones, named streams |
+| `wof.py` | 165 | files Windows packed for itself on NTFS, in XPRESS or LZX |
+| `exfat.py` | 114 | exFAT volumes |
 | `ole.py` | 553 | OLE2 compound file structure: the chain walker, the directory tree, and stream reads |
 | `msdoc.py` | 209 | Word 97-2003 text through the piece table, and the fields in it |
 | `diff.py` | 163 | two corpus runs compared by content, for the `diff` command |

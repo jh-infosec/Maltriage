@@ -78,10 +78,17 @@ DEFAULT_CONFIG = {
         # furthest signature here, whatever `header_bytes` says.
         [0, "636f6e6563746978", "VHD disk image", "vhd"],
         [0, "7668647866696c65", "VHDX disk image", "vhdx"],
+        [3, "4e54465320202020", "NTFS volume", "ntfs"],
+        [3, "4558464154202020", "exFAT volume", "exfat"],
         [32769, "4344303031", "ISO 9660 disk image", "iso"],
         [32769, "4245413031", "UDF disk image", "udf"],
         [54, "46415431", "FAT disk image", "fat"],
         [82, "4641543332", "FAT32 disk image", "fat"],
+        # A copy of a disk with its partitions: a GPT, or the two bytes at the
+        # end of a first sector, for which `filetype.VALIDATORS` looks at the
+        # table in front of them.
+        [512, "4546492050415254", "disk image with a GPT", "disk"],
+        [510, "55aa", "disk image with partitions", "disk"],
         # Compiled HTML help: `ITSF` and version 3. LZX-compressed content in
         # a plain directory, and a delivery format of its own (hh.exe runs
         # the scripts in it). Opened since v0.7.16, by `chm.py`.
@@ -122,8 +129,8 @@ DEFAULT_CONFIG = {
     # gzip since v0.7.19: a ZIP is compressed members around stored ones (an
     # Office document stores its XML and deflates the rest), so a hot window
     # at the container was a member's, said again at `medium`.
-    "member_analysed_families": ["tar", "iso", "fat", "onenote", "chm", "zip", "gzip", "cab",
-                                 "7z", "xz", "bzip2", "zstd", "rar"],
+    "member_analysed_families": ["tar", "iso", "fat", "udf", "ntfs", "exfat", "vhd", "vhdx",
+                                 "disk", "onenote", "chm", "zip", "gzip", "cab", "7z", "xz", "bzip2", "zstd", "rar"],
     # Files searched for a whole program inside them, as it is or XOR-ed
     # (v0.7.32). Programs only: that is what was measured.
     "embedded_program_families": ["pe", "elf", "macho"],

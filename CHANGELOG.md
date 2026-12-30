@@ -1,5 +1,50 @@
 # Changelog
 
+## Version 0.7.52 - virtual disks and UDF
+
+Windows opens a disk image with a double-click, and what is in it comes without
+the mark of a file from the internet. Three kinds of it were recognised and not
+opened. They are now, and two ways past the ones that were are closed.
+
+### Opened now
+
+- **VHD and VHDX**, of fixed size and growing, with the partitions on them (MBR,
+  the partitions in an extended one, and GPT). A VHD of fixed size was not even
+  recognised, for its mark is at its end.
+- **NTFS**: files in many pieces, files packed by NTFS or by `compact /exe`, which
+  look like zeros to a reader that does not know them, and named streams.
+- **exFAT**, and a FAT volume that does not say that it is one.
+- **UDF**, on its own or beside ISO 9660.
+- A plain copy of a disk, and of an NTFS or exFAT volume.
+
+### Closed
+
+- **An image can hold two trees of files**, one of ISO 9660 and one of UDF, and
+  Windows shows the UDF one. Only the other was read, so an image could show a
+  text here and a script to whoever opened it. Both are read, and what Windows
+  does not show is marked `not_shown`.
+- **The first bytes of an image can be anything.** An `.iso`, `.img` or `.vhd` that
+  began like a program or a ZIP was taken for one. It is opened as an image as
+  well, as Windows does by its name.
+- **What runs is opened first, wherever it is on an image.** Files were listed
+  up to 10,000, and a program behind that many texts was not among them.
+- What is in a hidden folder counts as hidden, in every kind of image. So does a
+  named stream, other than those Windows itself puts on files.
+
+### Less said for nothing
+
+- A program on an image could make a rule match on the image as well, for two of
+  its bytes are somewhere in any large file. Where the longer strings of the rule
+  are is what counts now.
+
+Not read, and said: what a difference disk leaves to the disk it is based on, the
+log of a VHDX that was not closed, volumes locked by BitLocker, files encrypted by
+Windows, and discs written in sessions.
+
+Read back byte for byte from volumes made by ntfs-3g, exfatprogs, mtools,
+genisoimage, pycdlib, wimlib and qemu-img: 30 combinations of disk, table and file
+system. About 210,000 damaged images found two errors, both fixed.
+
 ## Version 0.7.51 - what a package says in pieces, and quicker cabinets
 
 ### MSI packages

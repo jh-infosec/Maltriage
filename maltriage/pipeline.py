@@ -132,6 +132,9 @@ def analyse(
     with path.open("rb") as fh:
         header = fh.read(header_bytes)
         ctx["header"] = header
+        # For what a header extractor has to see that is not in the header. It
+        # is gone with the handle, so none of the later ones may have it.
+        ctx["read"] = resources.handle_reader(fh)
 
         # Phase 1: header extractors, in order, so each sees what the
         # previous one published.
@@ -162,6 +165,7 @@ def analyse(
                 _failed(report, extractor.name, exc)
                 continue
             _file(report, extractor, data, config)
+        del ctx["read"]
 
         # Whether what is found below is to be opened, and judged there. That
         # it may not be, when what may be opened in all has run out, is said
@@ -308,7 +312,7 @@ def analyse(
     # temporary directory of the machine that scanned it.
     if (ctx.get("family") in ARCHIVE_FAMILIES or ctx.get("container")
             or ctx.get("resource_archives") or ctx.get("embedded_programs")
-            or ctx.get("written_files") or ctx.get("overlay_archives")):
+            or ctx.get("written_files") or ctx.get("overlay_archives") or ctx.get("disk_image")):
         # `None` means the system temporary directory. A caller may point this
         # elsewhere; the directory is still created fresh, used once and
         # deleted, wherever it lives.

@@ -6612,12 +6612,12 @@ def test_a_gzip_stream_is_one_member(write):
     assert report.children[0].data["filetype"]["family"] == "pe"
 
 
-def test_a_format_that_is_not_opened_says_so(write):
-    """Recognised and not opened. The absence of member analysis gets a reason
-    rather than looking like an archive with nothing in it."""
+def test_a_format_that_does_not_open_says_so(write):
+    """The absence of member analysis gets a reason rather than looking like an
+    archive with nothing in it."""
     report = analyse(write("disk.vhdx", b"vhdxfile" + b"\x00" * 256))
     notes = " ".join(_archive_data(report)["parse_errors"])
-    assert "not opened" in notes
+    assert "vhdx: it does not say where its blocks are" in notes
     assert report.children == []
 
 
@@ -11367,14 +11367,15 @@ def test_a_pe_wearing_an_iso_mark_is_still_a_pe(write):
 
 
 @pytest.mark.parametrize("magic, offset, family", [
-    (b"conectix", 0, "vhd"), (b"vhdxfile", 0, "vhdx"), (b"BEA01", 32769, "udf")])
-def test_images_that_are_recognised_but_not_opened_say_why(write, magic, offset, family):
+    (b"conectix", 0, "vhd"), (b"vhdxfile", 0, "vhdx"), (b"BEA01", 32769, "udf"), (b"NTFS    ", 3, "ntfs"),
+    (b"EXFAT   ", 3, "exfat"), (b"EFI PART", 512, "disk")])
+def test_images_with_nothing_behind_their_mark_say_why(write, magic, offset, family):
     body = bytearray(40000)
     body[offset:offset + len(magic)] = magic
     report = analyse(write("a.bin", bytes(body)))
     assert report.data["filetype"]["family"] == family
     errors = report.data["archive"]["parse_errors"]
-    assert any("recognised but not opened" in e for e in errors)
+    assert errors and all(e.startswith((family, "disk", "udf")) for e in errors) and not report.children
 
 
 def test_an_image_inside_a_zip_is_opened(write):
@@ -20839,3 +20840,1153 @@ def test_an_error_nobody_foresaw_in_a_member_costs_only_the_member(write, monkey
     report = real(write("a.zip", _zip_bytes([("a.txt", _TEXT), ("b.txt", b"b"), ("up.exe", _HELD)])))
     assert [c.filename for c in report.children] == ["a.txt", "up.exe"]
     assert report.is_unfinished and "KeyError" in report.errors["archive.member 2"]
+
+
+# v0.7.52: disk images that Windows opens and this tool did not.
+
+from maltriage import exfat as exfat_module
+from maltriage import ntfs as ntfs_module
+from maltriage import udf as udf_module
+from maltriage import vdisk as vdisk_module
+from maltriage import wof as wof_module
+
+#: Real volumes: NTFS by mkntfs and ntfs-3g, exFAT by exfatprogs and its driver,
+#: UDF by genisoimage. The packed files in "compact" are by wimlib, put where
+#: Windows has them. What no file is in is zeros. {name: (kind, volume)}
+_VOLUMES_MADE = {
+    "a": ("exfat", (
+        'T>t<81poj4|NsC0{{VHJjs#NIE3eImV=0egfSn9Jux1ZJ7ecqb%cQ{$9s=7LzS<=uwq2hZ=ccQ4C_EI{M|B#Y?6{c9dMBCUG'
+        'h{p}vj^o{kwz+z*lwKUw&sHhFP3`7I=@sR(=h`U*$7aPdwsA6e^O$E^t$u}!Fu;fC4WP10579e{G<6M1Qf&#JJRGv_EhkQbu'
+        '2L3!cbI^B9{gOU&(Mg6u>e!n57i~rRbvxD(tHNS|+S=3>K27zB!L1;c%X(BVX(&%Z1UEn2LTXk@6>X_Zh$jm`#}d*ss-)55y'
+        '%?`1O%CF$JZt?r*_xO-BsTkrAq`U>&;7u_qW@S%&FmQdqv}cAh;ymRGxg1-&82Zu9ZH&>da@3V=l=f%~`QlAaMbf8@a-a|Qd'
+        'S;6)&G!X-Lr(WCx(A+@M8k79&<T2W$>bV*#qZL*T*pvcY#1n!^Sr9#VyKU@Hh&`z%=D3oy@J&z>eaGs|lU+gH$h0&Fmihe4Q'
+        '@+Woo8NddZO_=@Iuhozb#3fVs^^rC)1*Nd=Z^3X)M-0)C5vr|V9lFl3Cm38=hUsQfSib3YtXbscTLlRD$J(v@`%S-QnVj9*A'
+        '~mjU6xAo$t+zx!D|{4T?o2>y7fI>ILyHZLUZNaiDcstOnHAC|WET&A>mB5;d^I^QrFm9pjX%*@`FKpoVa|M6pdMT`oa-cw$X'
+        'FNM621A<%sADboL=m+nWBMcW{0=oNVGA1M4mi~@f7~|IFT5NFf4}me0nzvo6y#wLKF@XqTF;qnR#)zi*|jUbm!Z{qX4GMwwJ'
+        'B`N%)<9*MaL%>0f;_!R;K-t--L-Y6{f8INw;0t`7Kw2v3U$9pGWR^%~0&9$qK2UI}TlsU>#ti=%9xS(bihj_YRxp}w;H39qW'
+        'N<@jz9X~Hhs5BbO9paHTP($AyOY%`LCC5-BnOT-7b*K?2Y{OUYvpjo@u=BSbQ$P{cJgV>BowDlG}T>on#FnWwh`2e4yFD{*;'
+        'j1e&&r<o|V|4=p9!Y^iFvi!q)Sb><~CsfbQdG8)#FXDQYHchCm^k~hFT{5EpOwUgrJ^y)%lK7b>p@F=Enu062A(&p+xpJu$x'
+        'Gka2fEtSxy{i_pwap~bkShkUEHqB5*dej{^-B4^L(gzQ>dOQEbp><M$FLUbQ1gM6zZY%=qW$LFoVgbl$$)N($*2?w@qVZ^RS'
+        'tHAm<r>YiJut_76X#Jt#`USbq<Huci#3<3ZznKt}*g<j(9szlmJ7IQC1Kx&J@#S%PpY8lX-t=6=6-YsE=sHRbT#uM8L+*!}$'
+        'z?m?Idv7cj)BZVwt1&u;#5{f$*b9r=ZyA5wb;daK=mtCS{qDi)3HG5jDG^ca-33l6gQ1bXrZhIlTPv3G4k25cIh5nPk@`YYa'
+        'YP?29%WjGQ6y|Qaj_Q8I9!@Aj(xY<ZVk?!$zGYrY=Vz6kQGyUbe<NP$|LI~MhKrdJlmB1ekCD);R>ZRY(700gsPZ7w?(5B>o'
+        'iqoEJPqEdpX9mB)jnYvGTgF2SN8>SSz%*R8bCf>%zA)<<8pX6G$u#v#u)A4=*L5-=_&45q{(@e38v7l4?`CW+pap(%rAfJBh'
+        'EtyM2OL(BThW2l^T0fe0kjCxo;-q50g(}17{<W~wp-IH#a>aO=eyN-<@5o4+?~J%m`#}d*ss-)55y%?`1O%CF$JZt?r*_xO-'
+        'BsTkrAq`U>&;7u_qW@S%&FmQdqv}cC1<C<y!>^`N!I={QFWXbj==HAVT@wQ$6@8WC=Tf%PMT&wL9>{y)Iv>4?as~LXZ;<{}7'
+        'Y-ad=ty3(fzPC`J#d{CwW~nlLU_z>kIVgMq+h#3fVs^^rC)1*Nd=Z^3X)M-0)C5vr|V9lFl3Cm38=hUsQfSib3YtXbscTLlR'
+        'D$J(v@`%)`(%^q7ILiycOJ@_eP2|IwxDs11iJMhH4E?=q-K1*gokP{C75R>?Ecv<)h&Ht4sMh~g{eBS$-FfLZWkA?GtfxBKl'
+        'kU&~v{0Y^?')),
+    "both": ("iso", (
+        'T>t<81poj4|NsC0{{R4Q{r~@?xBo{zNELE9VNtk}DCVPv2l?*g9)i;^#X39zOR;{*ii%AyqYc@ArsIqw5mVq<7{zsp;&=B%@'
+        '7)fLN1rO?4Rt}gL#;h57_<dF%V97W#z3!)vF>=Y<bsTyC|1|t(puysz!VzY9|{1|tU|41DVWZ}>R=`w$s6^g?KRCUa2qy(i4'
+        'wW#?9`_PMo3BeglvHhnue|^xIjE?tl$rUvGD>Vt=^l}F&see$&Xfl7l|-%>#8z4!!yJhSQ#aM8K~g$i*ZLObF7jU3+e~_Vp('
+        ';;;ib}_VeVMjZ7!wh?K<n(3pI%-mgEv`#-N86@Efv32dC!=khSAnRR}hFU9oa!{3=Eh`Jc(h<>!^R((h_`R3C_{h4iU4na--'
+        '|lq+CGR<n!c35d3r0JxRo5?rKJ)jhx!JY5efA2=pL?oX4Y#89ZM_E>#H(HDc;&oZNuaCWsO`>VR=cR4VWR*6FdwhqH!r7iP('
+        'RXF5;2wWm4#^rO>{Ym^iaR}WsUJ~=BdwMps4>FoWZ3PI9)6<tJ^SS}-pR9Hlk$Dt8imNitz+YnFN~X({u|eseapVdg94i<)R'
+        'kM<Z{|!8nx{iy2`l3uM>8y-@1!umPp6_UWXd7pZvehxBrBK=Mt{Jg;ZEOr9yxm@?^wsp=I;iqsU$V~CO$JPKh&=i5+1WCbL|'
+        'cukf<8>3KZEXF>3?X15>EU^iJIjx#vP?cRd2!#YBvoj!Bw2hU%Z{prx*M#r6l-huOLwxKch88%cpp8*@tSO5g5$<pKg(&5n+'
+        'mx`t_ef5on_Gj$0>a5wkLYWZcEZ4G3qEPHyjXBR;9Ktv+S}5@a%nL0^9x<e0fBnCE})L^AK&5sK80xTt*jjH4wOa0*!mW~~x'
+        '$Bi&QizhH9`P8W=DlwnYwTo*R&ED+oKcNWL_x37@yXYS!6JSwkaZVbDD#RWfZkLgv3SC9O%4C-wf9o>u~5(!*KA>EsXdTvx0'
+        'O`ZKXHv5?2iGyuj+r<_+Bz^q+VQ{q6_DJ6~t5SSCF_r22MoDuuazXizIIox*aUa24>5_9j2CF^Pn;sR_gv`upW0NL>oCI#nz'
+        '1irBt(PtTF6){dy3VmD7+hI~>1I+`zUg+XS>)wg1p*!N;86%PZK}bN`I0xZI=`D0fkj+<p1`E$RZYua=7KB)I}SJdfsq&rAK'
+        '#yGxL~i!X*IUmSU2dGGn0R$W0$=h@AL2k`{m&HJYqZ^Ym+$e1$_r!MwxKOz}qsc`3&t6JjYWBgiBj)M~6uz?)S$j%y^a(kwx'
+        'tY=ULJ)lG#vET2kJsP7Ncoj?W*oB$rKR;@F-sWtjRFFSvx-Lg66@6TpTk>dTTC+mr6!p&=Yj;7ld8>|EJGcYLeSWeU2Tu|o$'
+        '??48Hp9no_bG6O#Zo^r6+0`u6pn_ljh@iAKCbyM^|lCLp_RulaKLQJqw`ecb5di>M0GdwLgIq}p!ITL9HkH#P~>eWog@rtxI'
+        '+h`4ExoVmOE8k2p!oIeHSgkX6cXoj<M96I8G%Y3!1cdeiU|@}?`4aHHPb-`ZpK*oME1#K%gVkm)`1(##L6b(m;6qrnhe9uoe'
+        'ESW~@jHm)r4%0XsU#`|H`i?T_P?0!c7i#h8Z|1}IlPnoDYVImnOal94i>cPP_i7S`)QT7L||8$kyf3IN`AnU&?`fYK`rpBW`'
+        'h1|lc#SR9Ly5exK;$UK+Mg2LDCjO2dY!?5hBLtmP5-_O`9&6Li(;M_X36l+Tk&mU~KA8sH6{JJTM#lE))^z#Vr*u(rn~?NAe'
+        'st!o-RJNckd%9LE+f{vVHT_o<0hQ`-w?3#Kj-Nq0D<`n&T5KWTBcJ&UZBk~72x`(|aL`M_WtR(}TpC)SnySI}8o4GM2aW<eR'
+        'Kiwen5Zw&7CwRa^$CW+!bc@kka$Wi)NIN=1If|-;&Hbo)&WF|V|<Uq1m?+^Fk?*xhESXs>`gPBZjV0-p)R9L_OuU&2VRI0bv'
+        'd8+lhNX9=+h0A9cQhDs8+5mQu7_qJ|DfdN#%E9uc!x%W$D*eU8qvQU0z-ycE0Q=Cj@nUJihyZ$(NSIf7VG&nPzW>{W!U#Q5W'
+        'Q(>ff_D}~*(ZbjiInY0t=$Q`J_URGo<3@v3NH-q5+-uABf~d4GJ7kuB8TNJYP>(WnX)!<G5(CVB2*S7sJMN5+K3P)@(H|UL$'
+        'p_D0jy0$<3;a)hRZMc`9n?1E*lFHm0I)rH*klciXu?0GFuwjTRMhMQ)DxtZI$h?9X|$GJ5FSh-L(Qtgo8a1dG?|zA41MMdP>'
+        'g^p{%~NfjsvJLCbU22pU2^a2vK<_=BC>aV8EtE7LUQDZX;#F<x~mf<SEJl+PYnz9Hx}u8A&R>zT&~eO&O{7-YJw^&g}jqh;?'
+        'M^HEQ^Qd!CA&N=p5fpvQF#m|tI6(4ab5ch=GQ5cdSA|?u}-@fx7-W!_;4zIepKbpt4_4frvYK1TZK}C67TDeS689Db-NLRuT'
+        '>!<qY>*L~*E4a|e%M&Gjdw~sBNvbn>YlD}g7)N*lT7-PD9Pk&v1t&+?&y4%EY2_yNk@xLcOLn1({G_v$78xE*Z(ZW~$h{dsN'
+        'cALl_5p?Gu#2-UV|USWZm%uuUZBU3fVDZAR8&lvPTHQ|UIs8SM2@-(Dc4Cj#Wpu5^39fCUnOZx%J+W6ES-mEWIgV#5%o~~WE'
+        'b^`l$<&%N`~fhF>3}D7G>bbReBH~v-E_(I6e-@7{d=*d`<*a!c}B+;VJ7xP=h_Lo$pvB)wu^MRJQH;Dj+Y%RZ6Tb`#T%Sl0!'
+        'vA%%nuBRXm`-byuyZJ-w^l$9%wF;8eLrY!rXOtzeYs`|zm*ZoSP&>a_rPeuHRD9h}Sm6^~l9#BuhY)Oe=HP$P#X1|7HlB<oq'
+        'iFB{6eY%u^Fo7?rHay1Vec3UM{XSEFVmJoe-7qc_K;YLwGbxUFxZxmAt^GHv&bdX31j|>cRZ1|_cHAA%{!dIj{!jItm-7X?w'
+        '#blFcqnxykC<7>`2GvRlc*5m6<?Wtap>*TcR`WX`2MsVUOlp?hv`~~>DQv|pJLH~I;<Utv%Yj1^_L7Vp84lXSA^_R(dIvG^<'
+        '^ecLQi!=0{Y^G(?0O87fv8-KLOzv%Ij(xn`<K9&XJj&$wyb}@1DXe4C860nM(58WDGs7rfCBAt38KdZpbH=V9&5Cap?KD2(&'
+        'wFB33?X&9qpW{Z;Hs2LHr8Z5{(k|zWSmk;wJa`;e3Ej8L<#Cu6wPsIx^U}Za{3`0t^@Cf}aZvh_^IhIl-SIUKwB74m(p~8i}'
+        'fd2o6`s5O_h<X=h#}A}vvumTXQdLnfj<0nbqNV=N+2@y>@4KjilRQRv<PhE}oT=Rl5K=2L;N<kdXAMP(446hgdfHd=A7JYNs'
+        'JMROuStUbr3_HiQthCdF2!KNq0wxC)`+u&TUGh#I_yn#a1LKxOhWydE8X`X_8#vs1edn}F$`;LSI2v}S9pi6<)J(Kep1^No6'
+        '5q+1Ku#bdsn+Bm!o~6rfDV_*@2dR>VN`{n6ZRxbMr+pN4VS^nzQ?b%EEj#kO>w#)K0Y?AL3dnb8ZepP>A?sIdR{}$M_$Sh>r'
+        '^;>>XOt@}?(WSbSWiF%0ct<;)ZAz8Li8Jvk^4b(K#)T^@j&)F--*L+-LqV_e#705Vbslw>8g5(=$OwmQeL8DThj^WRPPL+-!'
+        'k41B6S1R$EfBR328GG%c9&ltg=8n@_z<ObmvhtLi#;vjx7bMHYjW&mdBxosrbK&75s~5$Ox9`z)B=Md?~ijA|+uN*Zy8J-gM'
+        'J_aM4P`b@3YwcyGl}`NvQI2xqE#qBdX%y{iF--yopP;QQlL%7<97Zn7t$mTwKLu4a2j61H5L`L+5}UwOhUAUl=#4!^*w<I;+'
+        'JI$~Nc%4u)m!w=etv0z(N&4TwQ5Zmv5udA~<b3>i8D}qyN%lh_7lA!kV#lk<?>HTlmalGYpn8Q?XY~QDL1KAy(7$smzRp4e$'
+        'bg+iy_tIRX`HZaqY2y!)LnOH^IY+eUSwu-uuApNgEczog2Sk>Ok?YZDaNsWiSMiNt8Gz)fCNS5~9l-~tW*f#(hAx6=iyWf}t'
+        '~qgb*l@9Ez&IQz1w)%u4?Zi5dzStAT_`EEGBVLvl}ddN27!%5RI{TwHWFd*-pqW1dZpg}>}35%')),
+    "compact": ("ntfs", (
+        'T>t<81poj4|NsC0{{VHAjs)VMar6VJ^U0G@vxo391|vWJLz7OQb7IfAi`^DwE}Sv$#GzA3ai*Y>-8T_yGQ)3h!O!99!ZcFaC'
+        'EdhVG!!u8hu3S_B|N9JTB$IjWd8ML`ne}hrY;aG+yR+Dko2@aGpe}Cn!>M=Yvc>6Z=Vzb{Wz~4nxvQ$ws8TZ5}G1B3cK@k+h'
+        '_K8Mo)vWi8|#MUNe}#!e`(}_Lm2nKg^biU5rNFxgq#+LHHu<(9Py~*BYGp;Gg{6#O!dP8h2ZOgRm|(JZ<4BOP&kYEL?wOZ&?'
+        'Cg@l=rd%4_y~)1NS$A`*b>2PzZ+Y~k|ic1+I3(&LjAk8S3$#f@d+8yS{s=nG^?rXaw6EMg<8lh0|uAfL@5BjhqO{X4Iy4*8W'
+        'D#nZ~dKNmk2bW?zlvsa_AriKisvq@om10k8fm_A_sba>mj?yqId$o?2s3#6#_yG`>tz24|8%m{WaLHWK3-gkVSY9cIybl^HM'
+        'E--WoszE(VpV1zEgLh^=m%IhBV8Ki)9q8&-c=GPj-*7Rvqa|_d2r2|5zKOs*%gVT$aS3w9-~k4N{#l>7F$}W~J6dw(s3A^IV'
+        'iMa2C*t|#;V}vKEq0^)y=xdl%e$7^23{kBofI`?qB$tsC`F0Q&VbYjMSGV95cLQi%3HE`u<k!F%`x*GGYPK!>(I)|Esj0ZQK'
+        '5D~-k+hU;KSy-CF(Yn=ZCWRdjIOpwm^khPXJ^4QNx~_;aj0aJ`OBCi=8%HSM6lcKrtpCGqx!wK<}$W9nH#t1#iM|cK$Yn<Ya'
+        '^@1QcTwR~jd8&vii6Ql$h@X;#ZuR<1r<dW(F$>~p%(Gtcz6p1VRrcy}WrL{zYGnmns9rx57fOgjP-RW5ZS@BE2CkRL}a(#rZ'
+        '%!RAaWX-4{~9mB+bbl`^Xhh!Gf-gI?Uy=3|Rn{~J4k<!0n$uLHE_y;OK%h&vyu)(oIV#Qr_z_pPIjR_#`z!+VjYFZ3ulpvG4'
+        'U42_}I<HEjD!g|Mv`=l}0~PGCdjf>8fs~KqVVaTE44;*65~5y9;j*HlTFw?W?gcCM<5rll_jRF)hNW-7uaB;<qpFsePRJ!<7'
+        'WwmhVU2NGN@rDjfI_e7@^{A@!0NBpPIvm9FE%fcvQ)r6rW)O3CdT_cn+SNPRPwrj)oPtFR!D6CdCR#DfCBEed{iPkM?T^MA='
+        '$d*?GZ{c=TDpopJNqOSBC&DcHhc|pyp6XlRVCqgRmnMti^KRJs`H(#<e!0B4)M6#Zr>zJN_4Lp~PrixwnGCJ4=wqE?uD@v9a'
+        'R}DQ56;6i)5=Y-IO0)XB9)_S!Q--(rO;9cpD3HCJ<H;<&e<`-KKB+2wwApb|0_Jn+-7cIgQ){CIUl#mD}S;NBqVT;R|~)p#%'
+        '|k*S8&YBZ6lcB6Gz)gYKr7VC8HTL90DBF<8`dw}=#%W3aH(!uL_WWvxcK|rbaWe8134dQ2)I%uop2(<?I|BqX1TN`t;!}Jtj'
+        'Uvf^iOgR)eUU>5|Lz@8j@>0Sdx&pbdahKZ|G!i68y!7NiQpNEW<xq1x*_3Xl_8Y06TCjn~Gl@4Q%AZM_`eqzbmiZtQL|5^WP'
+        '7{xV`-w~0$-&BLIu<5#WlbRl#$0J*pIz}jT(-l0jRNbV+5zgR3@h`%tYs7GO%y*m$%V>ib#8k}^nw&YuAC%u_(TTQju+MNp?'
+        ')c{%^n$qWR%_b)L4d3p<LqN@U<|!UW*ib$HbjL<fSO3CG!ZkMTb8dhT$K4JW!!^EOb&&$AMw7{TqVa5J3??X_!(d9)`VQSQl'
+        '9!7QQ1iA2yt|d@zkE5Wa4@>K<MHP^K89HIDt36>-Wtq)e@3+~BNFrNIil?b5I)>_&BH1&wMd!l{;A@ko{aPsO40K7#V#t2`^'
+        'g@GO(1FvftJ;z)M$*C$N1HjS=OP4skbT&rRyeB&1OjpYlbt96jYf%YgX)oh5MKBe*_k)rKt*`K-jT`^@FriFV~+u<+yiVA)p'
+        'bqajUaVeqitybU%DW^lm2@T+VtRXEITTMwI>m-1HWvgbJotoa9RW!ip-pc6yN{E!^*dZ#!Of?D<{JzQ&6y;Mu?MDDWt$C(Et'
+        'N9cCCUrdWKQ!d{w+ksGEGbh5cCD0@_ISGI@#@=OCLNfYFTFM4;u@sr{k%bLD1^p+JsoYLwjWw2z_T3l{_TMIMan6->K}-784'
+        'V%hN(!VS!bWLzG{SmcT{xVI2n-occO$&2m5D!|seh10`+1b07RbWe_U%A(v$|8@iA@(9&j^^I@eF>4p;IH8rW9k4k5q!0>R8'
+        '4~%sX-~FSYJx4v}fJWo~No87JQN%EuN@;jvm=O8@SB?ysarvcK(5fXIR>K<cFo!`$sq!vOSAPT!m^^;KEYf6u#+12^naflms'
+        'xkldYWW#=>2@_$(zBbE)!T>bBb$(-vv3GKBHNbl%UdN-f>oN7hT9gn5-xiRqQmGlPZQ{id5am|&=3uHb7CX<!l`MV*v-koic'
+        '3PBLYIKjI&xj$9F*xL6#)&}I>s5_%`_a@dN4)@dx4aOzjqZhL1QL;=fWQ`i=cDkR_7(Nsgf=vUz_CZ_{C`SK$Ti6SwOj)ILx'
+        '!BpN4T{W0oh+E5x=Hcd0w$C-t1A5k-dAp{?{up6cv)KZpRa&)eFG))rD|TBFRh|0<^jvP=n3S94OsD3k1CS!QxfvGzpXq5RH'
+        'u-x>0ZyqG~(Gf_S8s?5kPZOLAc&}-G<k|K>P#(*L~%PNE|d(djE!sm8Zc^Y{GOOf+*J)=@PFj$c^nj#$~7oE^d9<ahf7K3$x'
+        'l?wPdm<B5rotbn}Gh9}$uIB&XcJ`Pu;5r`m{Vz$fjRxZ;=&cZB{A#KW$y>ew`cUkEXp<udYvPgu0-u87+cR`AVi_8{S~sL16'
+        '`v+7+E@auzZ%;BVWlRt&6xJP+Ywit3)97>KV*1;1j%LWr!>LT6<KeeqVhv{T(bO9ekxC_PcM6s&3|5VFk0<6(?NK~qP`IWrn'
+        '{orueG$pyBDy(JEEt;?QP-qqt-&`%ckLGBHdo3J_Vw}*4K3!a(8Cnp)D<Z{2+%USd8>3ikbLv~MtY!O?1vH%}>rl<2=yKH}{'
+        '}wlARm!yeb7iWd0_U5DZMt);DuLrsH3+gNcXF6hvprHnqS!L!(r9AAzmJh}Xo>sgpk#n#GZ<WI9j#Nw0Ps30`vFlB%Buv-g|'
+        '#UUYxOAD5j=6_XnpPzW0M1(<~!fY5YWTnoB$e2PvDxgDr+9q0;sFoy=?g<9Mwq=8SbenPO901s*kmjb^(?CU)5mOiyqz`63_'
+        'gxPXpJ&ffbp6a{?x&c#>t&5;z39x=V=?!L(K!#mvP2KB}a3cW7ivVR3X82i4?xphR{ZqEc$^`;k4D(ui&^+k6j%VTm33IypZ'
+        '_irz1RYBF&0N3zN4Q`*QIclGOLRx&-_M{U#>UG$7BZDFqDbU9C#ZvbX{t@~55YzK`3piyRt`@X8)p1w@>GItoeJ#md_U$dx_'
+        '0n9AombEd%YP$Mx!{wSWqry15Nup+dllXCXS@;Xh|CK0452^fo-us#`E>^&gh4X`fz-7cGQ~33fHZcXIu<mcca7{-H(UB3Vt'
+        'zaFx&ao#LTv>+cW>Q$b>2|DH<mFoh2>Hj_t^E5^D|F2sTOdOD-BUgIDP##dfXgau-?cmN#Jw(Gst-O(W<rn?4*w97_;Gky_z'
+        'TVdl_*9Jsr-E2`<gH=R=|91x;IWrDAJ5$OB+tyZJbw$2`jndW%&gouOPh58<#FvP^PB}Ru+z=2YKXQ&sE4W)Yjayb&HLLRY0'
+        '0d^JYO@<Wt-I@;*P!723@H5aG6wy_zYz)&mret;gAXd$s1zN0i;4O(|B^DxMF8BaI~>d^b%sWk{k$90M4$*HLftZq_7<rx~<'
+        'P-W!$1lrY}I?<&^VkeU_)zHAIQXEwhPYKAVW!J*9D0@Fw`pK&d6Dr;maD{^<FFXEk6q10b3;1puCn~}C1!2)Es9T@98*$*P>'
+        'TG^~uh?13ln{>CwNF(+`6>ylrFHf1(i*T?rd%y!bl3faE;dqdXTK`eS#u9>8c+jSPzgmtH7qG&lEZY*cluLlWz9;3G7T;;xr'
+        'J03y<YC))72i^Ro{jTr0ho1#BOAgFJ9gEvpo3$<ux0*22V``K<wze${y!hf5-=1c4@o%Gp{&8jxZXZ|ac1rbakv}zt<?bIOF'
+        '){Y^mZ|Pg)pSHl-V|dN5E<}OZ#IF8$FvN(I^_}ZTSh_qX6&C0(&%#BlbgMtNz^4k0v?makg{PPz2;3Cr|YXfW@Xn7^ZKLVN@'
+        'lPYw$ZLgC0&jzXbX)1luT3Hc5+f{_2^0QuU}EoIzsPgbD?Tq+(YpiZ<Qr25f_84Gg#fd1P&&AO&&oos^Sa>v|(pfq(38jdp{'
+        'bdo5u4Fc2^Hq5g34c~<sN{KH*{P=vcYUNHU}IoG6?<X+)x8-ZUvi?7IlbKIqGuml~S<`$9S(prFacK<nFMz2Zn{@6!lb1%y5'
+        'GFf7rZYToQpqKKGtL%wzy^<~hJH3wI)>!U<CC#P0-2pqI8I8u>BkFqnS@5`on!P6$$MxI+t}hda>f1O}GBtpkRXhAtXZr3-k'
+        'UssgrIF5qk3Yzkx%0>lQkza*A2O8T_Hhqo7PFH^DW68fK^z6;??^|)9uq~%=Ee*NkS2TXkDMd-%BN%bn#^5BhupMY{9X&Lmp'
+        'I^m8gRRyWA^4l-e(qQ@wlYj7hrd}>F!s7X@wh)o9AU(Z_39$Qx=WqGKl_RCly*XbN*3_A+h+Qho=RW{yA5U7Q?nXAhj&l<>O'
+        '``Ei^z&=SCsXRKZyoQ3hL(BZ!Xrq&s6x$8L*x5f&(S-O?Lis>2E@*+T>*fT6(=_WCPcNMkF-@N3Baf1?eGu!YT6e;==+-q=N'
+        'Kup9ARdq)WSsG)-NEoGWkYWMGk|I`1`jaa#4W@KZ)>oWiM|3`*<-*$|#oqY-6G*isqoVRG#^AS7FRVgNc13Re$PFAVWd}j6-'
+        'b!hyvwZ#I*A9YlofdIIBdwfHBXx;Sm6;#c~q7;5u?}0}|h}bJCT;j39+d6?q(MzDGu0wpeem}ee<4}5|rajqzp=ZXK1iDcq('
+        'Ks16M9qU|3ETZ#OVSrm&;Jt?o&4TPWJ*~$pe@EiiY57w)1%~ANe9B@vqwIFluxb(WWwjMx(*Kq^Z7DT_?z!pME=?|Y>LTKt*'
+        's_ACc(?_2l)R}qkKx9^kRx58Fi6$*Os+?I(78#oV#b89ofpUTtv(?yi!N6#zKd~g0ORSoD8LuV&fn#T`urLN-yI%J#|327ZL'
+        '}(F=68}sUNXThOzr1%h7$KRf9^DZ30(IXx#u^q;=$jz|3h^G&=67Qae0elpom9a5MMjafk>KC%I468oy0(yY(+-nnACK*o}y'
+        'og+h0K(8BgA`-@P8n`d&qO0@xToD76fAP%mYC(hA+yuaA@uoU|1Q_aFs;u}kW7*ry|7ri{N%eU!ox#&k-o=7|$9j~Fls;lWC'
+        'BeE9#T-olSsJOat&K+&JQ3x4QMz!)9N^KN`pM??LPh-mk8a?-Dc!cc<4~;8-`Usg8kleO@j6q@$cPmpGzy+MTeQF+od#s~U9'
+        '=X}{Uu6~0SPZF=sKe|C?Fj|R*cp5#OqqR=w{X?@^q(@WU7mp-&p91mE983CD@gpE>&WPSls<&up}2lBwdCyDnRk}Vn`26C64'
+        'Pl!R-p{pj@_vo7m69Pw!e&gl)1(Kjwg#RuQ5<Tb>;d|Ae!CyVq|%#{Pzp%Q%6o@|5z%lV?THZcUWmxThWBun6M@^N(s%q43+'
+        'M_#-K##h@NY@;yixk3=44f^OM4FDIkZhG5F7;xE9l~{1UV%iAs@<+WyOso@xZxH_M14a-Rgbq<-~slXRd4n0S&Kb66p?p%<s'
+        '@$c!(*(uiz02bE1aps6B~El3ErS)>j=iH1zvTX#_ybb_^*rng3gmwTAPKK@rbLl8}u;zx$UvR<IJO<B?u^?8|P>g2lO$+R)u'
+        '_J5JH)K%ls%&tEmQTNhp&7BQHkXU3N)FET059sG@*uGK=;ReTfB{No&KuY#Vl=9?4$}$kKbseJI)<Ieq&>21&NXW{x;(jxgP'
+        '=zm=aT>8y!y#Lswhzt2qOz~bT3i5V(r@Xa05x9GO4>tXeGM6yJX6c2Eo=lY$BxXf=u!$go+Gzb?Va*rdF==Xx_sj<0~~(4^)'
+        '}2=BqdkqQr?XugmZ3a_!(5Av(uIK$NqTuPvkT12xh1KTaAc6AYx!%_MvWym_;|{!4KWEp#%A3hh0ZqGs?V_3mBy?Qq%S{4`w'
+        'j>cZ-?KU-G3M^MJcONrGA^;I44~HBST_EtVUY^Iyx@!e(K=+G`Z~BxqzP!o1&aaCf*9<0w>KYU0?A=iIyJ@E@wYqmbEuqvj-'
+        ';2DkyU*~+1wzkD8$*TNOw`&Lj*Q}T3ttRDnM4jvS7RuL<Q=WY=(<-}!5?@&gf>4^SQUDV7cOynL?tdPw$L(7rB8^YKQl9lt-'
+        '5~V))UtXV29f_YxCW`mO<tqEra^GsmNoi4nX4NST#I{MHn|T!--=yf!_%pP5U_$R@93p*UNO>y?3<n+30hHeMJjkLt;h!J9!'
+        'KO+ep=^({6}G1&vk$)-XTph+cENJ)vUn`J$9-n`m@7FsQ(u~&5pw63MGQfTxO8@#BB&1<$IcnvTam9UdMF~wdtg8meJk)VQ_'
+        '-DU2%c%Tj+E}FeJ`xnK6@1$JPLVSxQ{EhOsO?L6V#gtN@VPxyk_sbA(To?N@qCto?UHU{}LNkwW|>9EN`qSC(9|ufC&})1+*'
+        'fUwu5GR>ZyR0Y0v>}Kuf#(gU7#{$g-(!RdB^nTE9gA@%ef0CkcnzOYzjFEg+bqZhXtmw4f5n1HRT1>YF|hV9Yz?JQQmcRl@P'
+        'W1IV=m=O3hVU28avC$GcFW0KUxBwU8Nc2IG#_k)DX3(cHfp&bVFtcw?iBC*~B-}n(-5v#7j;f<KL!vP3ICMIN#VSt({&k{S('
+        'sR_SGX^;h-BalU~8x4JBYw^)n-nsy_4-z@H(OwT6W2^Skh2`npJ!{1^C^{kGxa2T~z{$WQNLo-U6?P0vfXYl>v#QE+T4qZQ!'
+        'M)VKi(E{15mXrt?9nyO^MB>=WpHH?eXF-PE0~S(`{jp58275pG}JSjK%%jsI+e||avNT5J(?$?Bgo}i)T>^vl+l&zYeTuyF-'
+        'fQD$$VUV;P}{jT6QmF;&_2=2&9?f21zMs>f1qC1+S<2xPn{qFq(-^zh+&})~T2(_oqZY9kxm%4L4>}E#@xhGi`5aD)%Z6cMO'
+        'bTsvnn{!6ZuR$`{lMNG}fC2CF?x+@e*I<7a?lE>_5AMrE`t$l}Eu20ERN*}TKC@;iz!E0Myn(`z96^;;N9dq4KD5r;l0&3T9'
+        'm-!=FOF3kl#<^wbE6@IRPEd9At0Qg*ro=%Kz6<)SsEWk0(t8>mWw5`>RtABYUr^}5e(>N-F{waF$jTPS3z`8`i=IgR12gOBh'
+        'NOSUaIY;1qkH^n*g5Y7T5O~i8z<?aN<TZ><zgw9EMzb+>Tv$=3j?P9gy~JXj1~aUaBZV4gWyV@K!*P<D^mOhDc=~s>R$ej@K'
+        'oe@%1oIz&qi3=gsJDymMteuNNdm;@N|rmlVZiU4D^Fx<R@(2MABO7;Yr{+(hh=?|y~y>llJ=rA4%0`Jy7n`;-yUQ0KiD0#5!'
+        'Qg&mrG~Go|&GjUFoyOJ_VBfr*AGZveqtu**^LJqU~M;&kqpfds;{=_fb?p1bxh--A93d$~-%amHyC~%<4X)jYBF%S@ncBsK<'
+        'G^Wk0gMxpJ;;;)eY4GfnzqXvIM?sEoL?LtBW4@WSHzFsl|P-0|_UwVY_f8^ykYcST3e8Q_Hnb&(egx^{s_L?T5K*{9PMK!cN'
+        'y!Q}zWIFV;AY=!{3dIiHdb9HbF1%2|=XTsmDSUB*?urk&vta%+w3JMfSW;?w2(e>31rJMxdlhBRN9&)B-(Af>m49xR1w&^sm'
+        '`+0_A5d^gd@qiTSWEr;9J@`PgG@hzIM8SfwsQ7haaDm=iVN9NbW5WeGIefyQDk9dozK10}P=NW~vp<fJ#+i!!g`~oi-Clb#Z'
+        'CR_;2-^G&8gqSPD}?|i6nqSP)Rt1XwheY~>E{tVUoEO)>Uai6Ugt>(;W21~rA2FIQL`2!W{vq8G+VTdg7E)R@08STDR=-jn6'
+        'axF?=vnW=uI2HdQPhZ*q#Q?D~~Kj^h1!hUsR3~wE7=918!3WI3p5iN(1d;1WOFx#^(1uh*XsI9a_QsM>h(#!nD$Cw|?{|QNx'
+        'H!LoIJGBYN|ApM&oc#`@gKv;JkatM@j4$Mv&?6>P%#*SkD45w)64sap;}p45qOqs%Z{b*9jw%ok>#$XoIhU)N}9C=ta%u2V('
+        'M*XGv)@ofgvoQ)v!_mPcCQzq`V-<xzFPRTJGF|9vY2DCGh?XBybVt2ohmIz3ueLV113=yQkCk}x4D&^NNlVu`Eiz|jPpo!b9'
+        'x-_#ALK4o$-%-RhGyWV%wlt3E8{Z?f(BdD8LSPY@B64oqRCMlZ*<V!J#+?5dZtMsv<gujJtlsE0WiKa!*^NPy_Vj{>3Uk^Lt'
+        '*JK~BC9PHR*QwnwhaHErf}1=lV6@pB-4y>CcY-!><#t=>=I94SKgipdZLtKlD2vQAggRXr+G9QYIo4S92V=U(>}W1%~fC74j'
+        'A3G0?MeR&Y<fZQ|~3@C&5yvra{yOQw1n_=YG--ZJ9(Hx+weSC}sObGZ>@I?Frr0!ZWkVJC=pJ-vcRrb@bExzl>H^WbC~8(oS'
+        'hhq4xn$sFYRiaGU~gM6^>71!N5^^zQFEyvClhXDaj#9~A=KdzK;U%vUE8F8dRo`PMuYazH966>11bkb1!J0E7hwi#3U&9b%u'
+        '`5wu6*o3MiWz0`*rsVi)&TFe-BvkIIf7%f@{5dFQ()Y}}^J>(v5y|Ya>^zLS}A8W6C6HF5IuXN%$A8@kn)X8Cy&)sk%mAD-d'
+        '=O0y)9q3Y_TlYP7h^`+DW+4Kq$kGJGz~JLW*31X3R<PzURk~o$Hpt5!mYPI4k^3NFonzt(i_I@z&CquFwh~lA7+bRO;P(}8R'
+        '$4X@{AI+s*xZN5hFN*E41c>f`TzmGKCBu9gH&)`bFcAsMZ7)*ZV`!2FF#c8*!_IUhMbMGyTDj&J8Vkx_Q);2x84uvuHB_RH&'
+        'agB?x+Cw#(Mk~c~jtd+`Kb^hyDpGimXww0&es=um$#462X=h>u}$f_}$(oMwkjb=Cb%h55&9nz-)hP#uhvOi>`u>r#mD7$`}'
+        'rma0(@YG{U=3-)vQxe-tt=H5VGmLbORu%1T2`XO4c0$0QyxFZ_=jl4AU)?hYWb%Er3Wnjj|FAm{!1Rk{k$CIFanHeL|;Jd-m'
+        'Ot-*pj*cz*uASYE1XXxRrjj=NzaM_`1o*BN{lsr{2x#w*X-s}c-gaAY#s?vV#!;7P5M+0Zj6}W@MyY;J?lwI_opGE^_ia85D'
+        '<;r?ySP&YsUe=v5&ZYW1`o_zg6q^kJ@rrb{L~aU~sqDa@y%ay~df{;4mc-WxhH15hguNC^9HdY%Iv?PHgrFkFS$x0Zs&R$$k'
+        'ME|!-Jsv8U|2BIVQ+VRNcM;P)(V5+?2UzXl$~I1M*5j!G;9b&e+p6}WwrfL;BDM|gKP%zDm>=#ntgGK2^=!8D1LRBfdw=BKh'
+        '$N0?))?%<4Ot&*3xF243<XpG1C&Q*!myoxKRcq#-vCLW0<|X=QKG2@HGZLC!}ukIR1f}CII>bS~l$$3x<U&?-nzK(wDqopoB'
+        'WLT(w)a`=_>#4qd+Tuwi~VH;<6oNzm^BKrRztcuO0ul^LK9E<n(j07#UAC5J5n^Vp&`305Y3F5a+Z2`TAG-bf3jKzccJ`K^q'
+        'tNt_9U3?IK3;Li{uKDN!l>ppZ@X|{y*<kstg5$6d6%IJgba$v!AnyBXC9Z^oKk9G~_Oq~D$<H`?>|Ho`WvB`rah!WF0>CBoo'
+        '*_EY4h??Dd#&{u*5(M`LC_)b|ma&&w2#l|$eU(hYwLO?t`HsF3d?6FBe9F0~)EU)r8+H1|!LDF=@<IY1e=Nn9vmXaztkLX5L'
+        '=KUk-Ua&EV3cc_$IOjJWrvb_V~+)mU&B~er|MmFZ8mb?)!_=Ydy~y5c(Z$2>z<zv_O4McH?v=l`JKa@cZ5ORsmH6TP%&O9&H'
+        '`B6%)B7EergnglaF>H8cpOe1)QSi^D;f<#%Q93RUnn}3gs~V;Q|kh4*D6M6L%7v-a;Np5R&pWZ#i#km=tDiC8425YkNg68-n'
+        'LpP@XH;ep);9AuOeTk=95n;+L?X1nx133?I`yLC%4Qh>a~Myn+>{wIIsJHFQ}A_1t#z!2H(n_TC)Vt&`gX07{u0APFI_#%1W'
+        '%o%;8uBn1tCs6j5I+)CF3aUMMG0`HF0L<C6gimY!X^>Fb|$0~XrMt)R8kgYx$FyQ=c`pw7+YtzS7%mY;FrWmPk>q_!~;8_~A'
+        'UzfHxHg(C@9Wm_zZ15#ygag3CJK-YlY&9!zne)CTgfI?RGgd1CZnl`7$XjWu2oXdqu!O4%6pN5=V6xa&inxdI-qy9KZIO*gv'
+        '3&1Sy|$(w(9`3iVdmo3z}!me)+=~b#IqpaX#wwX(N@%SBPWs&(<#NuzH~o*Rh(*dws`y14CxJz2;wVW=An$u>8)AeIKM9*Lp'
+        '8F?_(QHO855z9xS~G%z6|=9Rlr-O<XC)@fm1Ah^tr2t79vsNmXP3I)>V3^XO|wJcP-vq4Etzt(`$e1R_5tnxI0OD+j@3;+L$'
+        'J@iS^^w`MPA-b(gWR(p$d&p-;<KfSCm1Y-Ib9`jC1ue;z&vGwYlsm%D_5E`mnNcT!nALrAwt2NO=OPR>48Ha%ca0(L*|g6y<'
+        'vY1B(9-xWyH8Vk=(wZ!nrB#Nfws-sESCK^Z6osvYsVi@hWb6&{%gur4#uClXe>3H9V?h@$TwZnq^=(%bQd(ll20YSvHYt+fb'
+        'K#yGK*&0m&`KP>OAL|Op7y8UZ&vkYjxZzVtV+_=jnL=C3`AEpZL-=;?A-xFpu+v<n8i)sHr(#rF5#N}W!3wlO8(xVGuT$#Yg'
+        'MicDY9T?0?8J=qt#Nd(2;Uk-E4#}WlCxbVDjL~%0RA7KZob=F!Uou~gbuvOY*IUr0UeA=ikA7YUb52{y>#f?K{f2~$rstw(6'
+        'vPr;LX!qcuX0{yDeNt58+>=3+Y{YT^S&*JKcGudxr?o7ckEk(=MMTodNRsB-*jRjzLWRaWBC<FcxM-Y$Wu^Z<|q;3fJPQCoD'
+        'kkKA#je&@AQu*1H=cWg7u^M+)ZdHUB!JKX)pz4dm=F|83<~2WFGuZT6u2K?tdQt}O6e5SXRe<8A_^t6z3(wx@yS9$TK;>S3t'
+        'pvQ?ikg#d*^|4|7IxFj`dMjAW$VgziS+iH9*WWZK6IFa$<1-^0L{BLI6Y&7X<CkGi_<lM);5AVT6qBbSLeuKZ5>$39(EZHaR'
+        '=$`pKzm*ddYelIz{Mw?GTsUrr$O9P%Qo_G8qD}V|ZTvNNX89}3_lti_ly<6;<;Qrj3dMkA6iEshudmr2-YL_*$m-2DgJ>tXE'
+        '{XI1cahB@>>cr2)W&zvw~t0`{Vy98GPyFKo_3vI+3Sv$m>B>7m>=~~+Zv-qSE({O*dRc}4WLv3)86_gA|GR8D6AeQM#(`;?0'
+        'YB$cKEepr-mXYLv*_^Jc(~wqHNB09r!EISVCO5WzE?A1dhidnU4;}b}^4994DHHoi-%$9p|DeY!w=fxwpLLZ+%pTE?f&_|I?'
+        'u*yx6zFrO_^nFxBub;}IB2UQI)5D52*BXGo%rd3II|O|?P|FU&!8X>sF|$hl%IEW~7rWcjMfZ9arI?#I5pch3TkG%{f_cVAb'
+        '3LC#uitD`0mrEd@ovWm<)Or|G8RJ|_>7gK+N%nge0-kicyKPwiXS3rQ_IFq6f`-k~Us6r%VJgrZW<kwu+-=2}%v_gS_>hM`3'
+        'RY%@Nr!j7zqT*=iCZ8f?8KEpj&+cq(Cidl~H*}c=5Oih9#;nxpqT%Va58&EU`p0qu{qL*pV|a3-l;7OLI-EVkAMmVx9LKRRC'
+        'W6APX(O&*DiB?dz%ePwT|ZPUv&g9}{UEG354^NTE?z|sk}j^y?4OLVqcY<K&&k}1Cf?1ae0R}Qa)1Ueo8*qz%<G87PjrgD=6'
+        'DK-Q9?Is1jay>HfYKVxka4z-;4g$BUjp%*fh5p=7c&k*yh}N3P=8PF(O8zaRPCmq@i7xD(St-U6t%mrVS*VN3SzG5&5P>GTX'
+        'WRiXTNi=xsjp3mUi4wOm)$A1Bmr<v^LVqW?OS>b*$$lqPiSXKx^O0Bics(L8hx9Ae^!JQVq&OW4Rk%9L~NuneTk<6SXGvtTI'
+        '8dB^yeaTHkf^N$Pvvt7lf_(p};0*rsc?2>O!SyfQfrE@%-=!yYhxIv=05h>To>rH$?DG%+`-pF@VPnF+65ddqQ+{!zTFUDYZ'
+        'dY+_f>_<JAO>{o-bT*0dEkXK=!VoyD9SN%Lux;)#Q~E#+4e@8iurY{A^+YgEAjf9h<F4{bO800j)FgeFr86$|`li>V_H86bt'
+        '-5_~{xjHW0Xrk1JRJCW<Du>yc?9bJa$+>_wVOW@M^l2S2-@t_D-WY|sEPj}?6>{mFrg`jJ02PSNy5FjEXqe*{FhXPaE;auJ*'
+        'DoC;o32}@5?KYJg9?p6Tp{L0%ZFq!=hgKjoKMG#f`30ED0BZuaTyv=*80Jy#FjrfBb3de)+S+f`ogO6+A(ezNVjTQ(Ebeb?-'
+        'd5pl}Or<Cz0uDJncu0!#w@rX{Vv&GxEFq*yZtY^|3j5)->4<!!bk`rbmV9G`Yk|GPT!6mz)hd5HbmhhkgBRt8_5EXah$oH#Z'
+        '^bUQTqZ_}<SA8Y7iQzLW5X;zPQT|#Ptx}<kND4D~h#06qdNiq<kAaCq|j3O_Ie5_RqM+)nSF=yHN01i=yeQ!N2!XPEe<JO;;'
+        '_Gg}|j-Ka4VV-ypY0-?C$?3bMucqKM5rpc-g9ilF9+v4r>1mOWkM}G{eC*Qwh04WhC2Q&GawD;M5<D6%-iW$R_TwCo?nnKvs'
+        'Xj>BbI@oSH5JchK>ME9ms*6i?tExT3w=;$Mlqlva;WrQLK;1PH%=(8ntrX2@Kd^X!Z;aRoVtw5)xmhl#)v!SB1)STnMy9$;y'
+        'i2f>}Km`2>x$sA0#-6?mxO}n#mo_!+gV=mD5l>$RQ&8z0tRh20B=lxt>sgrkxqQtdMntjxVo@mHiXi`9qkJh6?J=m?(iET;f'
+        'OacHe_Erfnw-0Jux((_f#<+eqLwk7@64DrVZLO<YuIClDBt@;B!>B?DN7fb&I7d<k?_i^A$$UT9T%)`b$!NYsFc4?WS$y(4m'
+        'bHQz5QU$BAx&^}BGa=`y#rvtrpj3~J}p}$nE(=~Dt0Kp?)|JKk_fRoA28fmh-=;F0O_aVMa|3^`(NwHu58fKTrw^;SSh(J=1'
+        'E1tFDtC#+9<D6n$I&fV@&q~eZQUKp4H@$9QYTf^{#%g5(`IvhZrp>~Auzj!uM#8s02&2HX6yv}=JB)Zj<F974k|GZknZSvcn'
+        'P%MlZ}x#_Fl~bL+GEGgF`($MT0nIqA<{nC5?oKqPUnQ?>~87>@;G7hyvAL97PC;<=7Sk)R`!!SebMu^Bw@%*N4EGq<3I*;(h'
+        'i)qc~xjsTlwf&=v)*R8=s<u_=}vKy_!SGdQcJjlNA%C76+l2csmT{O_ujyRb%UD8%l2RKEPAt?Gu+KTbC;9$j-LyRioqlY1l'
+        'sySa=|DwXA9n9Iz&+iLK?}V}BSwhsD)(?0zJ;)j1y~A>6{>TLm>P@vNw=L9XO;m%XFioz7%`$G52cJ(z|$HtoJE(|$vw`@;t'
+        '&b)ET3z2<Cqx&A?DZHfc;O4foYQbRLM;KWv#*8+hR+A{fBT}UMKN8^LrLM|=%pYaj`8dQ_`*3-X0;uB=;nJzGk0M{?|23>4l'
+        'Jz*ovZuFB|k`zT7-tO$qp-->_G5<P+t*L7l<M(dRhOk?}dJE3XFBpar!|<J6rdRyLq^gyi9K6dr9_hD>8oOVn3M70rg}BpH#'
+        'lwn&FA1{^GzDLn<a5Dl_y|jc<O`59BP5d{1r)d9?Qoq%$x?_`yPQ-JoH&0sMWnvK7#xilhUR2-4T`BUO(1%4wG?Oj7km()gU'
+        '}s*yy={F`Mgaa$@{I{_W(u*Z48P-?216|#GJzQrdIs8HPoZl*%Xz7b_R}X;*Tn&t_wH&5h_%YUYIH!+RTkTwK65ho>SE#sn&'
+        'NT;m=&2M4sZ(<VN;X@Q8IRFx$dVRFNW=1_NKoa61&hGB=o|6#=E_qX{bPs{dLhta1z%lBd2ok0jx6o~I*U>?q5H(Uq8rekzg'
+        'jCw2E3zy_F2nEltgfhqzM7yt2^R8;')),
+    "only": ("udf", (
+        'T>t<81poj4|NsC0{{R4Q{r~@?xBo{zNELE9VNtk}DCVPv2l?*g9)i;^#X39zOR;{*ii%AyqYc@ArsIqw5mVq<7{zsp;&=B&-'
+        'wK0C-6hULq-4hX{A{FC;knIv`YC8QLeSW(fNz3r%5xuV>4>&yFHBI+nH2oiYl2JR<{om$RXR$&fJG&#Zw?9}c~e{Hvz7{9=h'
+        'O^rI9(r=Q5_EU&S)+?37#49JeE~8(UR<MC?OqfWEwc|6$>?HZ2~J0^wF%aJMtTv-I@P5;o<N~R}r-utU-IxH7HLRL=b}J!Yw'
+        '&2e}yjilpZWRbC|{?vIg{nk(*nRK++7|%qKs4otFOtTG)?3w(j2pf+wzz#gq^!?{3$Vd=>ELDsBbQ!Gh#65Zi6k>K@<7ORzF'
+        '-3W-guILFy3nk%QP;begNVu>a>#>LJfoC@CthHQoS_@LriKsiHc#=sMf4jF%l%q^1l>J)_*+rSz}PqME^RM*kuaH067`JJ~H'
+        'u*TAeo(1u|D9(`X@{?%~0N21yCh?-a-$e6205eW<*QIvru6XPxk4@0WOGB&f%a+s_Xj<p$7t;WfDBuRJcFt6i8u!UkFf^n#X'
+        ')3Pk(Z)Og(j4+DL`XgW)am;*l=AqZ_%LB1*JX`Jk(^3>Jj`a{lc+wh*)?I>06wiIz(4?xwHaDfIpMvcK2~LZNc7NjR)d@bZp'
+        '^*e=!&hEE$2#@Vnkl}BXcWw1*=b~m-XG<w`$QcI@=R9F_T!8=cx1sjH{7cJ(-_BV%R+Id~=z7=&PH}&~Z`vOA^`LqUjt64+i'
+        'ZZkV12$qjd-PlR7U|50252<ApVTFU?SjXwT3=7XR?vW&I_(pfVCMZuU742ia~?G2Txq<nrYtI>CX8O{u>O|NGnW{P${nMHGD'
+        '|tB%SgA{`U~lYwf{E)U+R8^fQ+1dI8Ygz;$p!ake{7aC=lZrnv&;EsB~tF)~7%EM$tb-I(+U$53%pl}eg9g(@@o<Qp3Rb7ND'
+        '_9jYlI^F;7jwJ&o+>j_opwCe8#Sow~mHJm$1OTjQ^e72%*i2Op`(|*D6zJrJJx>s$lmH79bE;nU^G)p(py`98-Gwj|B{(_K2'
+        'Jl8zPr`oBa-_bv+yJcec9Bx@DII__J@oCt{@K8`6&^@d->0A^IHg?VFFeUODbQ)k!AX8slzHs<{^PWo^ogS(jn1390RY@Mm<'
+        '%CeKi`YGRX|%{LIn+q3(Wdb;Osd~UN(s@lXeF|tj~N}0-{wq4~0IrdgY|U0$Z>5*YHj)6AOG3w?KuGuSN;UJ7vxS+zD>$2nN'
+        '6{p-n_ayLY|64=@gTe{-@Vnq2e*5RHB4+;;Q6B@JBFwX^xSJ#6Ts+QVbITVa;}!lN6!<Wt>q^TsZ8cbM7MLKhK%e%!=(B-##'
+        'tqLB7Oxb-&I&X@O=1|p-9{DwgHc3TN@juDe_A}OoWL$GP)IVubH(-fvz6#r9>apwID1}fL*!1^U&B~~`_#6=*k_4yNs8)rMo'
+        '^;Ji{<k4teZRqLc%&ry;mOz2W${2d8wmeLY=IA?a)}+|AS(jVnqPiSL+jVNAx#rtP-gtSUevQI4KV0%Ou^Kh)z7__7vKr%e4'
+        'IkRp4Y%aUH_KFiu7jK=kbPPkRS?{=@O-ZT7-YkvZuljjUXZ1-d^-ij$d0#~X%D~6AQr%_II22LkbFs0bl0MTPPBT*^dZi3{D'
+        'PN`Ro+t%{6TpDK^A$16Kk2xd;Os&x9QrBQ>5yO4}eY4t1M-_Vm`})*&G@YNGj^8kaUK*8&CV50V??v`%PU~*5yO*ed`}nmp='
+        '{03wh@+Qqh(iq^4HjtY7(0qw++dphgfC65ss6@NvfdDZGfK6Dr3iwoeJHM){^kIjEH$vumUxDdM^Kuw-2ERm5YUb2iev(z0`'
+        '~nF&DXaR%S#02qA}Ev?DcI5Y(0S}mYn!o`W|DtgDi%mpB$gNHhv)MQ3M3+*CNwD(PRG017sH5oeM2F3>cyA=9FIN@OIWVA|C'
+        '>lB_3xSb$L0vFx5nUOFDV)JWjEz#Q^<c66)Y-|1BY^=1Q!#+Cn1i}ao)Lx99U%0j)yc^SJA^nW`N*N%6f@NW!nhyNT0=(j!5'
+        '6fI<={xYK3#Sk!LG)sm$aN{=1XAgbi?{W&VmOhFTDbS)iI{X^Z`8Jg%2#>^z~KKoxD>KB_tM?PrMIPT|IjIgx;+Yt#x67G5m'
+        '7^q_$+0fqOXAg90Hebnz`m;$F{~H7A4IE8v<YUBh{t2D{t3ru|wYn4oh=sjJ^0u=|v>a5^?ipk*Bxj*27YOw<3;C=EWmjFPN'
+        '~Lf-wuQt7b`VWu68{<ce^=msUo#L<+vys1T2pA5Rkc7-_ri!%tOC4td;DtLlg7FM3OgJImdG8g&EsztFG3YBQ3+VBkquP$B#'
+        'ItRy2<xI>?;zB>Ey4@3_K3Uk_EG@O3>FAhRpL>Et8z=u`G^-4;!Jkp5^nI8Di0ML|<7x3(%Lqvf)l3-jF5W*oJh?SWS50^}Q'
+        '9Evrr17doVpYnd2s%dSl2caaTNo@_;XH@;Y7=gkHq;cT^Xl?n0W0f5O%B0bVe~kz8pdWQkw%kRi%dD3)0G*7WuvZ(N=(E^fC'
+        'leg&*HcroR*G+Yv3!UpAQ~nhE!Wt{Z7SUMmwmcBRz(0AFmK9-VIjWUFmTKm7@5I_dU-?g{CjrZyipXStVB4^1{8h`%!gRFE8'
+        '`mgkL2uq>y&13i5%AWqQo9edW~sdW$aDvyUUG$BQetwQd&*1n<;l#o5!b?)xqvWU7fMl^%6!#OhE98Or(=5*0{;-<!Y6W(#h'
+        'x-_$D|c5w$-8x%v=<L1*(Jg-Q7#(a%(Yw^#~yod}YXNVhbtMpNoz=`i8Zf5ufU>jD9$k48>}azPtr+&U|CMM`W&F;^qd14g`'
+        '&J`=<5u$ImGP46PWvYJjM6KY|b)6m}u^uMO8RN&COpnX+_t{$nz^F==^=zPzI<2hk>&Fl&y$u7j?*X(tP{(PJ=H0T4af)e7N'
+        'he#8F_lasd!Y5C8(3y*KB4fTRXdhqm#ip7hsB#hCUCMkRxm-oJJ^%*xPy#+U%g%rZw&C064*y#g3yBGb0zW!J3wt6R?TwB*u'
+        ';>MyGn5|pzsouOj=Ho*<@QUD$ew2(_~SU#&;w@oqu!7BX8F=C>VZ?m>N@InBXv|vS73W3Tbc2eHyN*KNbknLn<${E#{B^8uP'
+        'T!&uX-B}^NX6mZ-&F=@z@3P)~zTTP)6LX$_c-cr<2WO%7%hhK4DQ2>J4THrK2=0**zL*ygT7(RwRKX%2?$3L`^2Y#f?t4QZm'
+        'Z5!D5IV&i5w5=PX9QrI&geL(=x!<r9QIyevL$<dGOf-uPA3)2?CTSWyun{J|;rwf+AmzxsXXX-^wxCY%<oy=v|IBlFs!W+2x'
+        'WcU8`TKxPTG5>&)grl9iJ^}RY92C9>tx8S_C^)&J*6DHr4UNckgdrklKPVe1BVxGHTO)e|DnUgRIZYf)8Q_h)gTZAxef(+bP'
+        'Bikj3se#j()RYa~@v*sUH6D5j+z)k<ojt^wk)*b#Hvx9QW(Az-=u9&hH5TZaE~PK1{D@Q0Nklz^S^|6IwVBupSo&ez3DyhDG'
+        '6Q^ziSi^Kr$(l%8CG0x+U8pVu0?dU7?aAjAd5ZLQ<oq~Gy4G{m1*qP=8i94c18P!S<)gV^~yMxqB7dUR0o0uq@pz3yo6;iO{'
+        '_u0fR%~OLh7HSGE+$C6*lk+bubKvngvNgys5aJyZ3p5NZNz<`k%cQ-X5zWkpIL9upNjX?@HiznZ#HsNZcVgiUG4R0#?T{p0`'
+        '$%5*hf99B8G@@b(OMpJTk9&gv&6AtdahCSa$PwhFc=`~x1}y|>GRBvH=!r;JA3T+Qu?_vezw>%O0Q1BbT%kEk-3{iB`MUZMO'
+        'n-lnX1=RxS_d2gz|e2~lx6`BBv$Zcm*dj}A3+x|T&NB')),
+    "packed": ("ntfs", (
+        'T>t<81poj4|NsC0{{VHAjs)VMar6VJ^U0KTLJs@iBicf$*JTS1`K73{mTw6T0xaY;>sz=Cfw&&W0qAMD=IOxD;RG?fh-CamY'
+        'B+j|N8f_)2zg=6cMLukwQcegvez9ag!hOog_0r>2@_^rfC%RA=QYn;7JbrZ3lLkm;)}es5&iP$n50U9ZrsnMwE$9vv$_Uuy}'
+        '~Nv&6{Ka+J;W@rERoWJ`wHKZgvCFxe`Gqgn`e0_RIfBq4{BSirb|i@(Z^pK)&uH_Cs*C-Yn<w+1EhN71EGr<z2{3d;4V`x2q'
+        '*)cROVwIsL1RsD42s`rFunDqyzm|G>tvKb;S;W}7+yLR<jpqI6n{1mgg{6cCoDH^J^YmN!vBEDH6B`O7^2KXZ>$);VoO_EG)'
+        'eV`I+sAYjnVe4#g9{_wer4;(9YhD;B!5jg5H%O<Vip}OC)yhp6mzhv$S1VwuW!61<Ec6--=2dQ7%cQ7~@W*Y1eWHk3?1IBPb'
+        '^{G%H@uksQ`(f9u6DIcV$WNZ|eIu|>y>?x!lc(sLSUq-$HxJ|fkoPTc*MJaYFX{_**q3G$bvEPVZYBG?1<kBPC1^nV+YVT7C'
+        'xxWCZX3J;Xn@;AqFf|5kfKg;Z%c|HrHe<2h*0L7CQK_BV{+LaEHxSVvGP$mhkL<v9+5Bu89-`3Am<(Fdk*k)b|u$vsodVkjr'
+        'l27KfJvWB(FjAjqfV*Nh53^S6!@GQ2|L%p?l~6ah`9OBm|Sv1Liyg_SVOyy8Ixpl1M7QnbU~gQxNV%l}AV@Rkz~n?JDpDs>6'
+        'h_eaGv1=ak}ZM6BW*h+9dkEJYYX{5v-ohrn)55apn;+A3E-qMUSsduN-^g*eF5A|$L!#Wi5TF6&jxecF*Y3qDA*$vmB}=o+;'
+        'L{vf!T9oWA3*t}aq(o8`sH<s)CZ@USbo9HDP!`9v`0#R%`20O*FM1-!l15;#|4B@<fXd#8%o)74tfVt&p=|?)Zq|X0=aeQ9x'
+        '>pTK#9_DdafdX7GZkk}u)bU!JS#^n=R@qW(D|9W1=(H%JODYc5c;1c5Hx6z(FodYh#4U>`YdjYK*7Dr(Qkki!PIY<RC#9j5p'
+        'aC1^9V7$l{JFZQovILc<30CGo&bG^G#MW(HRO<U1~C0~&mU;YR+F<a)_I5{b1}W`s|-3K8|(4V#=ADj#0qq>#4tX4({}<#(B'
+        'X<*!{9=5T?c}%sfqOActj%nB!E<5S?(zgXTB*aJ5G_>In;=QE(dS+*6HSarW|@KxjjYK`<1U%zn@jGWTiUNL98xTniOZ@{8H'
+        'ii7j~X9c2l;zxiD93_UEqc6*q?Nk%f+r3NIjS2zh--m5qk{QPNZ~8bC?sL}od8AJJ5e{C-<K1HXOgYPh!amDCce8n3zMsG~q'
+        'Y|75Oh6SR`Mr$3zedLgW=ZwbG05<!A<f?k+ifDBif&kj-b-5eEsa&O3;2-uTayru;0=**Q%Pthuvk4Stv>)73v`v`!a<G{X+'
+        'STAsPKxZ8F^y}ut#s*(`E@c2{7wk5+;YQ?xY~;jVz<x#f1W&;4g;7*&C=Lx)mnDgp9<ofHfs#dRgR<I}96f<;U;)+V!`P!%Y'
+        'D!EXY+p*Q(7-<exL#*)KaH0)N?S;<4#06DSLL6NNb-dyfi*2rS!!Uv#9QH|oqERF3W)#j(UR@dZfe|<Z!|K9V6+<LH7CZt^#'
+        '~V+^dMZIPgi`c%eb8<B$nW6{SsLX^)?-yiCYl0yq=g-4FHHcpCdR`k7~W)<N4SoxVOYfKp;?2e&QBr0?4F=iddF;R<U!>@hS'
+        'fPt(-54%&&+vW+S~YHn%rZkHUFT{)(u_nRHTti{K`VALNq9u@zjvH47KizwPrX`D(qEP=vJ#!BA7bqEMX^U)lE%k!hMp#Bw&'
+        'vAx6HRJkqFaHOMC+2zaJ_WEj**_PA#VwRP~S7S=jAga@RybvFE^zI6(9IbmL_XV(nhBun^B|I5}0%YB&Hus68l`*Y^~;(2sZ'
+        '_X}^akXq9)R9gIoGlfQ(6%*llD}rZC7bk>xBC4hwNAQ8x@JVyr%T?bF4YNqOiLSA4TsX`lLV2XC_oaX!+^G3=b(c?mjzSGXo'
+        '95j5JnRdZRVrtqW3MG-$D{k*G48hQ5;~cg_)`Uf)V9P?u-1EE3+69qfDi$l>8l4)dh7oaB;w6hLsK9@*oFzR+aq8fFyTsxO1'
+        ';EZTR|LGU$FBY_pi?T9LQ?W<6v1FEA|{mk~k{YuI=JzcLc;vo^J1n9u^k_5}CVfo#Y%$1xI2P#0zXVwFK=Om^st2Js0j{zAB'
+        'y$M&<GtBEzTM((TTOR?{j+Y{dm97Yo6%1S?DhElRK43Fs&Ro3?GW-01e9NH|}=W3OHZ^uja0#i$3z3Gl#QLcn+IZiK=OFAGa'
+        'i^IkPR^RJM5x+f3({Qf3FJ`VP(C7?{M{G7};_AUW0QO*@Mkki<f9~7|U58;`B;u4{TyOv}+e^9Q9{*G(!p(*UoKq3to6C!5%'
+        'SHN(ogl}TGz8%w6BsQS%O}`}a7ZHUP!{6`}Z@_ed4sS*>OF7GjCXq-*QyR*12#`7p4mXap@;pVA6E2zI7Ewrn)?)KV_V=1Xu'
+        'BWs&GqC-k#*$jL_n#`UVJYa23@#s&J>p9`B%;uGzkurr9EDYTfg1tYc<;s&X7<6(;|f>|@dHF<wUxcdF@w0xb5StOdon{v(E'
+        'y!+p>jx60cCzI{MxLN(<M+b4mkl;JyVpD#k81YRtb50pf48knXa_REI}u6b2J<&qHi2QMwOuo_vHDxD(IO3>i7Q;llXCXS@;'
+        'Xh|CK0452^fo-us#`E>^&gh4X`fz-7cGQ~33fHZcXIu<mcca7{-H(UB3VtzaFx&ao#LTv>+cW>Q$b>2|DH<mFoh2>Hj_t^E5'
+        '^D|F2sTOdOD-BUgIDP##dfXgau-?cmN#Jw(Gst-O(W<rn?4*w97_;Gky_zTVdl_*9Jsr-E2`<gH=R=_vkqRNpCJeISzE<pxm'
+        '%6%6XY!Yr_EP-^{6xv@GZo6E62yom5#Fd4fW1YQAiD%p?yndtT|7o)q#g19pZ%_K!#z$p*2>H97x8p(A(U|Et@t&tSk`d8+8'
+        '64eP)GWugY0W(RcJ0+3#P*4S%Oq#T^!qnFrkl?naSZPu{;w1&^PAx}aQ&%;zLa)?1N(d3d}n;)u4>JcGIY%?gMa@kQ=<6Ea='
+        'Sv%>Gd`?Y0;1LJ{uDEk|yezR28J?DIY}-wNH6x>phsCdR<MxzrJMiVH)`m3PCjk)lTZGt5Fifj31K2x{=0B)ws#}MIm1AL>4'
+        '1Iy#Wwd(UFQmiTcIcdq!vRUlhKPa|z#Dd<LoUN`Wx;mlk4Yj575M_M@>STS36#=-`DeieBMqvNtDvml%tUqRp!o+Y@i&;L0^'
+        '3al^aKae$sjfZ~k~u$v^$4L=@k8aJGm5yeGm_w71Z+SMYx)<4Dan--;0)6ME7b2k)KxF;V8%<O^JYp9BQ14Qx9D`{L0xx68+'
+        'jD$`?i`Hy7R$b5K>ZIogh>l7re(D;+l+z6>@7(ugp}42vakKoJC7!%b&tjll&gQ--tT8pBPy9EyBL6q6uVnDpo(uSqVQ8X;2'
+        'Hn)5yk`Zdd^DF&(j-Zu#3HmN66@ZfE&;tcnF&1Fy*`Dk(g8E5d&BG#=mn^;d__K7GLgNjCsAh~$AmX^`GRq7{s4RrQSKB2(P'
+        'oYY|M_d-W<#rDGi4TfG(&YziOCDizVK3>dk2c+?WKrFbx;4CF6dNNB2I!&@zX%F8p&NTcupAK=(IcTtLR!35lo84zk!q?s48'
+        'HU7%VNcm2ggF>mrpiV3qzoqj8u2{v;04Kr*p8^i81Xstr~`Nm8niTOq`@kM>efOvQUu*HqscHbCnBl>pqe**`tzZRf})50cL'
+        'q-ChX$)N+e!TywErq}ebcbj>OLD_rzHUU!wuj~@!xhJ#0xSL^(fu166b*`7(rWK17=(LZt~qVqS5!%1&(l><xwD!mbMe5vXC'
+        '-{!*W;9PFb$yecQB08+x8%r*$xO5KQ2uPKR(k8BocrY@dP*bJ7kbNoV3cum_nV8Q=qyF(YAe<%deY#98K-FHo((5^TXeUo2f'
+        '(n|_J(WWuuOtwp*>hOyZ|8-Qe?Il6+y;p!c`*MvbBOLPYa^^>tA^Y&nXrd&+IEI$w%XbV3_9#94ST#34Y)DwZ(m3>Z_D=6J$'
+        '<V7Tg~I4WOcv-HrMfpLwlHy6L2x4XVF39l`Wl*&Fbl7zyuO!uj$N9=DOzLV%o6f_iOaXHBw60CRn}gcxM7!gDB`<rFJoF4tB'
+        'VvhK5|d#!QUJdH0F(Yg26KV?-+o*%hYtjrB0G)!d@OekkoXv~-E|VYre?p^}R?Hmul!zu=mr81w;s+?~J%m`#}d*ss-)55y%'
+        '?`1O%CF$JZt?r*_xO-BsTkrAq`U>&;7u_qW@S%&FmQdqv}cC1<C<y!>^`N!I={QFWXbj==HAVT@wQ$6@8WC=Tf$4Fc&$y+V`'
+        '#2tD')),
+    "plain": ("ntfs", (
+        'T>t<81poj4|NsC0{{VHAjs)VMar6VJ^U0G@vxo391|vWJLz7OQb7IfAi`^DwE}Sv$#GzA3ai*Y>-8T_yGQ)3h!O!99!ZcFaC'
+        'EdhVG!!u8hu3S_B|N9JTB$IjWd8ML`ne}hrY;aG+yR+Dko2@aGpe}Cn!>M=Yvc>6Z=Vzb{Wz~4nxvQ$ws8TZ5}G1B3cK@k+h'
+        '_K8Mo)vWi8|#MUNe}#!e`(}_Lm2nKg^biU5rNFxgq#+LHHu<(9Py~*BYGp;Gg{6#O!dP8h2ZOgRm|(JZ<4BOP&kYEL?wOZ&?'
+        'Cg@l=rd%4_y~)1NS$A`*b>2PzZ+Z44VQ;#B|2BCB@PsD2qUve_z0tkz5P%KfwU%-=*+1=#2shp>&`;G$Qu{p9GoEYL(8-pmO'
+        'd@HTCl<~pP-cpfp{VIf&p$h?UskC0I0GT+xTlD*=N*9q9aeWhW)o>2Q_aH>}|H1gEiMHTQ=+y$Ob6OqMG<iYIn4wQ=vY)!Wv'
+        'kC+{B=uv#$pu8QrGIkgN@Bg>g{Z%32(b#naQO_KX1B=#p0xB;8<zru*N2zn}E!{oCQVE>=aF0abzB6^C@JWzP9YL0K#Sk9$_'
+        'km}ao<@sVC{@aoAo{gvs+cmx561{>@a#O(-9p%W_)P+J6;Ef3Zn+;V1sHI!oTDu3LQ8e_&;GQVx1P$Otc=*pQfLzz97dw9gV'
+        '!dMyCc&>b}W}NHB2gcoSYmZ*NY9IprZCj=XyS6AAOV;EPQqdnX~eigo3B84{P2{>}V-ntg`GN(|AuzI>KQY3{82@yQObRfB='
+        'cptVXr9UtlbuVmKgnuT?VMf+1&k(8eU_ZKU6IgZk*OgdT1uFwP#D8ZX=mpSH$5D7!>bGfo#QBn&#ImLQ&TYngABL%d41-_Ew'
+        'X4v1VVpYLZ5|972b;HBpBMxNFn=U7_7LQL^MCBW~z;nVvz=#yr&s4|J)Dg%nS%z{P6{pWNs>wRcAlW}rL{Cn~FhN%wxDeLXV'
+        '_*9wnB6s6$k2jjQmRWHQw%DP5t9(@T?-Knh62ZJ|x0DGt4EX(8rmZ=jjB;9V2_~9BJ846FBGB??Pj*BB6e!3(Qdu-QD`4%b<'
+        '9DZ5X@X*TdBEVpPtwX6WcHjv)}WwSdUKV25PinqE%eC=RZEgSqY%D)n7&pbHl&>!YXy(2La!wK8TMt@nf3gGO|Mff&_@3_2%'
+        '%X3oXzhdWA>TrnsYXJJKn9zE4un8fXYY|KsYD_7!62d*@PjazCKmR%0yU4|Kxh1b-`q5;olq+iw=8?{Zu99SY@jXN68jmvM_'
+        'QV!W*OQBs(~R<Mnaz$mZ<ICPUidD%*J2zg{VKrkx&)-<Pi9Dlem|_nh!_gM>SW%IZ9e6DxG|aX{<FNyExm^P?)>XU^7{%B>X'
+        'pG3_^go*^QnGxP0d5hbMZJ>zoRzt$THII1AY<<+g(yp++OpiE!dZ7ABKxK&4@^C(WZ>{vyW_qN%#p0ywcJfx>bg}E!e3tZj='
+        '4(|+W3W(3vuqY12l2i8rG=^8kf>ccl1a=%x$^!=D<c)nL>a!+e*VvoGOE^SnaX&O{O*;~&$b~vg5Dgs({Hpy2GpQIy<~Z^<#'
+        '6`(MN1R!4VkV`wd(pD7ZKYK^EKOe+2vmeZj9af;XG&bgo+14Zpzq8SUE)$^l0^lAD)jlS>|6KS+%fE%;Ng!n@)|D6_>GC*R<'
+        '<VpB7CIHUV^Dg)Vj0B<j*xCZ1rDm{@)`9wrRMK<?jKbw}ImvR*<VhYYQCtHjb2(nGItTZcWE19hOt-N9lGV6%}A8pdyP$-aO'
+        'V`4A0`2K>`F?Y?F$t{`e_whrO|1J73)B*Jh$QoxaGOMR$fD$P(_oza#3HbR(`!293-y{^In#`@tn<Q;l4oW-s+Ivqi51UXOC'
+        '`uCK<_VX2Skm8e%8$X3ae<HZ3UgGNF+95rhCF8XEFCl`ND3FAetX!_4s%l-Zmc-NDiEg}9UQ%DDG4xk>)mL5N$r0fr&2_1ow'
+        'I!#2_$I2&kkW-M98GoTYhnw9?>~HKGVm@ia^u)5QiO0o4_ziHCisY?8auSE|%Bmi59sj}#p+SNaV3q0;5uZBHV54!U-g}zQ('
+        'Sxj>ZPeaP=}hPxUrOwtp`L+y-xdm(eYUxqwbTUoCG&WIrYVaE7LPf1t=d)gi}&s7o~u4YR$fNgf_VP`WVq3YiT%rZmURI$MD'
+        '7Aw0FMl_X7ek<J(^7`aGE2Ut7kGYcq1$P<>S^y>8v6;!&x4c43^E6l8!+yLY1M{CN$6?$Wu_U)t7vD?%z0`iB}egfleYdA~c'
+        '&~+og+l*S4yjI({2_$@X}<9chIy`VlM8*8kD5K%wK!sBPF>j%+NacstkJZpD^&g)!fC1aOn)qqiBop`%n+SJCs*Y9F+xnCVi'
+        '+!+Kz}V@8&jP2L_8!erL0Pnlk!K81ZX2b?qn_6fZ-GW^VX#thS*v{6xcn~nk^sS3nL$B;o~oN8J;eOg*9SjPD7Ub%$E4J+^W'
+        'Q{cEAvAz)KVo<=8*0^n;U7e39z!Z{vwI@*M@O%qNwd1E(w#X8kkLi*B+LqE#m<+bqbW_sV{~Nd6Z8MO2I%c6JK10(Yij&6&K'
+        '-LFfpHx$z=X6#(c{R-kBqR<HcL-mv5SXF6u(T-j8Wryv4Mx`)%rF{(6pgi<?Q0T}*Qq<XYQkeG)G}g8xXz&WZJ3=RvPr<q5%'
+        'YC;i#LV!>^ZVxxY)!nR&1|{#-ok22mj9`7mcks^9aD~<Z!eXGgh=ftnv#kws)`q_;2K&z@3YJaLr-;oTZ^4=(E2}asaGqSf='
+        '6TsD>zw>aqdb_g|ilY;)<=v(KfyywAuR+N7PBaL)2ojrj5_T)`mJ)Vo!WC5Hf>j!#||W#75@Ow1z-YXe{|Y}I#ZKQ6uNZxZw'
+        'W%GK)~G!ch}T2M@mbB59DMyad7N!7mIGPkiHx$XKB`R&cdXOUb1W3ZBg<Gy=LyU9>HR^TU8cVe`9RExq*@ihLcePdZc-Z2c6'
+        '*@X}=Bih2zpStx$FWOXV&L1xnIz`CBr&F^CXzOT}y`n&!zQ{LLuUxHF073&-4;WrGj<`!~R8dwA3W}k2;WLQ;DWUHh10<e1v'
+        'kkKOEyid*8KC0d%;nn>>JRBs-<QjBB_5S3^yB(CUuo48c&d)*WHWXjl7sdilRf95rqkmZV06{|Z;O1O9UEu3=zJdNmHT#i3&'
+        'olt7@z72h>yaYUN}!&?Ev*%ACaF(>orv1no`hH8xc{T8hIrE|3Jz+r=c;t^*+v%pnNgBXU#R<@`9##Lar@v-cDY3D4GhGRBq'
+        'Rc%7{N-G5g3*=o3A+<AAy&sQ3np+4X<c4I4jwcdLUGA#Tytdh<RMQ(|_kS>)wg1qk`a+O7QiQY&=L9$O$n`Q1}J_$g!wJAlh'
+        '7Y~Qsz@Wj0?U#bs2OJ+il6Au3nllXCXS@;Xh|CK0452^fo-us#`E>^&gh4X`fz-7cGQ~33fHPZ%M0HQ-~#**oRLdPmPeQ2&I'
+        'Wjq@QHtV3>N6d?B1^O16WPOw45x&)<GGoTGLMdX+qUXfcM&^LZoQ&;$^s|OP$Q8%)Se9h!ddprZI|)LsrCm<6B=6uQRb;6&U'
+        '+M3to>>>PA&I?ZbCJSF+-?heuASje7ZQ^a!M?A(`?-w{1T9k~y>5TU{o`O<Rc<{&cHuBO{jpvN7rrh`e?*VY8O_-OfAhwjx^'
+        'c13^gE)Fb;k5Ir>zJMx$~n8BUgxWj)#5e28Y^!Tx>Mxz<*mClIh{!C>+$SfB94^wR=OG4=)3vv;@l(T_n40unRvJ92TFS_li'
+        '|-0jAfhV5)=EX1NU{D38JAA9jtA_VVv(IrGv?=+<oTpQgi!?hMu=C?lpru?iqrOp@koh%UFEvp+gQdhgw~!T41?|I&TI?k!d'
+        'duwDYC<^C#;G&3s;OzFZ79njz2ez3(!Uw{`7qv3T>*YK#yMY^dq^!Pac2t9ZBsrY(0m>Y!S70ZK7)qO`>13WufH^#L=v=ZUK'
+        '$OiboH@(Urt9X0kJFhJuO#CU|m?0OafQyDvYi&1wYSEuxKuy6&)n40*iy~R4+Y4w9{?D&|jzNOZzlK%{2eoayo_;l>i%|g?d'
+        'Hn|^TzagAJoB4m_;G}dqV)W5@UmLCN0zf!bO+6p=TD?4lf(;$H!h;HXGg2ax~)DVaUtE?&^Q)i$A8n1Zh_6eUC4@WRtLQx3;'
+        'B*&P1(13_yE0FuKci|Clj-Q*qf%xXHW6=NYRW%O>HICK$a^uhtU*;BA`l53{C%HVc+cYB&R@i!qvH?EcL%0$9e4-vOZgpWA4'
+        '9%814gmg1{<)diXEp!PTi2t{5Z*d@2~wtiz@hM<%#GJfVnp1}Un2F^h)`aDhj7Whf^Gp+&?&CDG7$&S(<v6AYFiF<p~p&vkw'
+        'RFIP6WIEf-?ZbE%B`hJqQxzv)8G;|D*@}ct$mX`^fvL@xYb*f&Gg=JXiKRkzSGsV~8Eo~T6=)zjnAjQw4<CCaKtz%}*nS_KI'
+        '>;PB3=U#Y)B{BJ`v+r87vvf-Ks9w-38`-M4rwU2_HWQ?L8_44lg9pL{Jb%4fs$>&Ka?r$|FOU28>^JKvJ7z5H%;ae#MGZ7B1'
+        'hff)i`(9jqY_u#`2sKcM_&irQ3VlT*ce7`^9SA?Ct<ziZzJ;r#V_+apy`jg3!E;kU)IfE_b_nF#_4f<t&0Rln0i+UE7R2Ny_'
+        'rYI1T72H#P+Dcq}2Jg5Gz4sg;h5Sq3x#5$EsrPDFI0$_*MA*cu{ujxlkn-Q9?qx*%}F+vpql3H*fq|Cj$~#WlJ+w@O(NNceV'
+        '{*-Tdi$8Z<YS%|U-gtR?ZeH0)nH?6`3=1&&F5F2ky!;MKh`?ng%ghJXnwPbk>UqV14y#s$xQ0Tr+c`$JNQ+A?kmt000GgHEw'
+        'd!$i(4dT5ow6ZWy`av>+!+VL%t8nf{mN*5rCWInIEEyqyv^e+bZqzw;i%HrO~%Q)0`Qg+*frZ1UR+72?<8Qp&sYVl?el$4cC'
+        'Fs>-`7n1M4QkTnP3-OctS_f#XOXRy{FzECbd!pjHp~e*qJ6q3wf;;_>qt2|0{q@@0x3&~%KSa@k<lQ&k?Am7`?L=Ih%2E%3f'
+        '%Iq5@}P3EZ|5`P|Hb=^)$ME~8pJyh`@1w+;oj|7v^iTQGEY92x28j9>T?8YW@s`tLA!_@fiVjqF3ly-$kU21!$tnIn%TbC6{'
+        'Zi6S`Ac^peatagr1erJY%O5ciMLk`UxhJ`QcjC6LvhkJUe~1^!4<Ntz>?_F#!ms_!cf2#Q~bT*xqIp%<{lZ!Sr_Y;0P|2JNd'
+        'TEPD1nc4nrmT+lSuj1I_WZblU@Y(*n~T%JJ(PICF2Pw*9{r6hz}#0e9^`adqRh3f5JZ#8r~$bjgb*ZkR+7t}K0CWsR?TvGIw'
+        '7|1gDvV;StoN?2~oM2{i=_0HVdMU8dL)sv&#a9VVcZi!6h3>jP5-BQ1iLuvR!eN(N4pYz2qzB^OFPu%j>tIj%tmcG=ek;&SA'
+        '#s|BgxJ&pHb8mpp)d(B*siKtMmekWauAX)i-*T=*re%x-i{{?N33Flm_vGyb96{Nu6LQCMhojqh)llhr8jTz)L63>0@*!x`l'
+        'Z-^om0R9|+mD|jYoy=sWDsm1LmMrKZrY*4lW=v8;cm^bMtYu25CWPQgpCX!4LcvH+A0Oe0JfPHJm4pZaaqPb7{3WOk@6>X_Z'
+        'h$jm`#}d*ss-)55y%?`1O%CF$JZt?nnS&hw0wN?F`-zsT*_+hE`ud34!7=yjTCc+!N0')),
+}
+
+
+#: What was put on them: the start of each SHA-256, as nothing here made it.
+_ON_THEM = {
+    "a": {
+        "a.txt": "64b377522a5c6b0a",
+        "empty": "e3b0c44298fc1c14",
+        "Folder/\u00dcn\u00ef \u0444\u0430\u0439\u043b.txt": "938137f16e73c941",
+        "Folder/hidden.txt": "0a0d720168736c25",
+        "Folder/deeper/run.exe": "365c44a4b2d736a2",
+    },
+    "both": {
+        "a.txt": "64b377522a5c6b0a",
+        "empty": "e3b0c44298fc1c14",
+        "Folder/hidden.txt": "0a0d720168736c25",
+        "Folder/\u00dcn\u00ef \u0444\u0430\u0439\u043b.txt": "938137f16e73c941",
+        "Folder/deeper/run.exe": "365c44a4b2d736a2",
+    },
+    "compact": {
+        "a.txt": "64b377522a5c6b0a",
+        "a.txt:b.exe": "0f92432405f6a6b7",
+        "a.txt:Zone.Identifier": "eacd09517ce90d34",
+        "Folder/\u00dcn\u00ef \u0444\u0430\u0439\u043b.txt": "938137f16e73c941",
+        "Folder/deeper/run.exe": "365c44a4b2d736a2",
+        "empty": "e3b0c44298fc1c14",
+        "Folder/hidden.txt": "0a0d720168736c25",
+        "xpress4k text": "8c6b1382c3fdc91e",
+        "xpress4k short": "fc6e41e7e4d62779",
+        "xpress4k raw": "5fccdb99aba83468",
+        "lzx text": "66a74dd4eb4df52c",
+        "lzx short": "fc6e41e7e4d62779",
+        "xpress16k text": "a6c0f2e84b29bfb2",
+        "xpress16k short": "fc6e41e7e4d62779",
+    },
+    "only": {
+        "a.txt": "64b377522a5c6b0a",
+        "empty": "e3b0c44298fc1c14",
+        "Folder/hidden.txt": "0a0d720168736c25",
+        "Folder/\u00dcn\u00ef \u0444\u0430\u0439\u043b.txt": "938137f16e73c941",
+        "Folder/deeper/run.exe": "365c44a4b2d736a2",
+    },
+    "packed": {
+        "a.txt": "64b377522a5c6b0a",
+        "a.txt:b.exe": "0f92432405f6a6b7",
+        "a.txt:Zone.Identifier": "eacd09517ce90d34",
+        "Folder/\u00dcn\u00ef \u0444\u0430\u0439\u043b.txt": "938137f16e73c941",
+        "Folder/deeper/run.exe": "365c44a4b2d736a2",
+        "empty": "e3b0c44298fc1c14",
+        "Folder/hidden.txt": "0a0d720168736c25",
+    },
+    "plain": {
+        "a.txt": "64b377522a5c6b0a",
+        "a.txt:b.exe": "0f92432405f6a6b7",
+        "a.txt:Zone.Identifier": "eacd09517ce90d34",
+        "Folder/\u00dcn\u00ef \u0444\u0430\u0439\u043b.txt": "938137f16e73c941",
+        "Folder/deeper/run.exe": "365c44a4b2d736a2",
+        "empty": "e3b0c44298fc1c14",
+        "Folder/hidden.txt": "0a0d720168736c25",
+        "pieces": "b149dea3c7354264",
+        "holes": "2b70299d01c3363b",
+    },
+}
+
+
+def _volume_made(name):
+    kind, packed = _VOLUMES_MADE[name]
+    return kind, lzma.decompress(base64.b85decode(packed))
+
+
+def _on_image(kind, data):
+    """{name: (its bytes, whether it is hidden)}, and what was wrong."""
+    problems, handle, out = [], io.BytesIO(data), {}
+    read = lambda at, size: (handle.seek(at), handle.read(size))[1]
+    for member in vdisk_module.members(kind, read, len(data), problems):
+        source = member.unpack(read) if member.unpack else disk_module.ExtentReader(handle, member.extents, len(data))
+        out[member.name] = source.read(1 << 24), member.hidden
+    return out, problems
+
+
+@pytest.mark.parametrize("name", sorted(_VOLUMES_MADE))
+def test_every_file_on_a_real_volume_is_read(name):
+    found, problems = _on_image(*_volume_made(name))
+    assert not problems
+    assert {n: hashlib.sha256(body).hexdigest()[:16] for n, (body, _) in found.items()} == _ON_THEM[name]
+    hidden = {n for n, (_, unseen) in found.items() if unseen}
+    assert hidden == ({"a.txt:b.exe", "Folder/hidden.txt"} if "a.txt:b.exe" in found else set())
+
+
+def _mbr(raw_parts, logical=0, sector=512):
+    """A disk with the volumes on it, `logical` of them in an extended one."""
+    parts, at = [], 64
+    for kind, data in raw_parts:
+        data += bytes(-len(data) % sector)
+        parts.append([kind, at, data])
+        at += len(data) // sector + 64
+    disk = bytearray(at * sector)
+    entry = lambda kind, first, count: struct.pack("<4xB3xII", kind, first, count)
+    main = parts[:len(parts) - logical]
+    table = b"".join(entry(k, a, len(d) // sector) for k, a, d in main)
+    if logical:
+        outer = parts[-logical][1] - 32
+        table += entry(5, outer, at - outer)
+        for n, (kind, first, data) in enumerate(parts[-logical:], len(main)):
+            own = entry(kind, 32, len(data) // sector)
+            if n + 1 < len(parts):
+                own += entry(5, parts[n + 1][1] - 32 - outer, len(parts[n + 1][2]) // sector + 32)
+            begins = (first - 32) * sector
+            disk[begins + 446:begins + 446 + len(own)] = own
+            disk[begins + 510:begins + 512] = b"\x55\xaa"
+    disk[446:446 + len(table)] = table
+    disk[510:512] = b"\x55\xaa"
+    for _, first, data in parts:
+        disk[first * sector:first * sector + len(data)] = data
+    return bytes(disk)
+
+
+def _gpt(volumes, sector=512):
+    body, table, at = b"", b"", 40
+    for data in volumes:
+        data += bytes(-len(data) % sector)
+        count = len(data) // sector
+        table += struct.pack("<16s16sQQ80x", b"T" * 16, b"U" * 16, at, at + count - 1)
+        body += data
+        at += count
+    head = struct.pack("<8s64xQII", b"EFI PART", 2, max(4, len(volumes)), 128)
+    front = bytearray(40 * sector)
+    front[446:462] = struct.pack("<4xB3xII", 0xEE, 1, 0xFFFFFFFF)
+    front[510:512] = b"\x55\xaa"
+    front[sector:sector + len(head)] = head
+    front[2 * sector:2 * sector + len(table)] = table
+    return bytes(front) + body + bytes(40 * sector)
+
+
+def _vhd_foot(size, kind, at=0xFFFFFFFFFFFFFFFF):
+    return struct.pack(">8sII Q 24x Q 4x I 448x", b"conectix", 2, 0x10000, at, size, kind)
+
+
+def _vhd_made(raw, block=0, kind=3):
+    """A VHD of fixed size, or with `block` one that grows."""
+    raw += bytes(-len(raw) % 512)
+    if not block:
+        return raw + _vhd_foot(len(raw), 2)
+    count = -(-len(raw) // block)
+    before = -(-(block // 4096) // 512) * 512
+    table, body, at = b"", b"", 1536 + -(-count * 4 // 512) * 512
+    for n in reversed(range(count)):        # in any order but their own
+        piece = raw[n * block:(n + 1) * block]
+        if any(piece):
+            table = struct.pack(">I", (at + len(body)) // 512) + table
+            body += b"\xff" * before + piece.ljust(block, b"\0")
+        else:
+            table = b"\xff" * 4 + table
+    foot = _vhd_foot(len(raw), kind, 512)
+    head = struct.pack(">8sQQIII988x", b"cxsparse", 0xFFFFFFFFFFFFFFFF, 1536, 0x10000, count, block)
+    return foot + head + table.ljust(at - 1536, b"\xff") + body + foot
+
+
+def _vhdx_made(raw, block=1 << 20, sector=512, flags=0, log=b""):
+    """`block` is allowed to be smaller than Windows has them, for the entry
+    after so many of them to be reached with a small disk."""
+    mib, ratio = 1 << 20, (sector << 23) // block
+    count = -(-len(raw) // block)
+    table, body = [], b""
+    for n in range(count):
+        if n and n % ratio == 0:
+            table.append(0)
+        piece = raw[n * block:(n + 1) * block]
+        table.append((3 * mib + len(body)) | (7 if flags & 2 else 6) if any(piece) else 0)
+        body += piece.ljust(block, b"\0").ljust(mib, b"\0") if any(piece) else b""
+    guid = vdisk_module
+    out = bytearray(3 * mib)
+    out[:8] = b"vhdxfile"
+    for at, order in ((65536, 4), (131072, 5)):
+        out[at:at + 80] = struct.pack("<4s4xQ32x16s16x", b"head", order, log if order == 5 else b"").ljust(80, b"\0")
+    regions = struct.pack("<16sQII16sQII", guid._BLOCKS, mib, mib, 1, guid._METADATA, 2 * mib, mib, 1)
+    for at in (196608, 262144):
+        out[at:at + 16 + len(regions)] = struct.pack("<4s4xI4x", b"regi", 2) + regions
+    items = [(guid._PARAMETERS, struct.pack("<II", block, flags)), (guid._SIZE, struct.pack("<Q", len(raw))),
+             (guid._SECTOR_SIZE, struct.pack("<I", sector))]
+    listed, at = b"", 65536
+    for name, value in items:
+        listed += struct.pack("<16sIII4x", name, at, len(value), 6)
+        out[2 * mib + at:2 * mib + at + len(value)] = value
+        at += 512
+    out[2 * mib:2 * mib + 32 + len(listed)] = struct.pack("<8s2xH20x", b"metadata", len(items)) + listed
+    out[mib:mib + len(table) * 8] = struct.pack(f"<{len(table)}Q", *table)
+    return bytes(out) + body
+
+
+_CARRIERS = {
+    "raw": ("disk", lambda raw: raw), "vhd fixed": ("vhd", _vhd_made), "vhd grows": ("vhd", lambda raw: _vhd_made(raw, 65536)),
+    "vhdx": ("vhdx", _vhdx_made)}
+
+
+@pytest.mark.parametrize("carrier", sorted(_CARRIERS))
+@pytest.mark.parametrize("table", ["mbr", "logical", "gpt"])
+def test_volumes_on_a_disk_are_read_whatever_it_is_kept_in(carrier, table):
+    made = {name: _volume_made(name)[1] for name in ("plain", "a", "only")}
+    data = _gpt(list(made.values())) if table == "gpt" else _mbr([(7, v) for v in made.values()], 2 * (table == "logical"))
+    kind, keep = _CARRIERS[carrier]
+    found, problems = _on_image(kind, keep(data))
+    assert not problems
+    assert {n: hashlib.sha256(b).hexdigest()[:16] for n, (b, _) in found.items()} == {
+        f"partition {number}/{n}": h for number, name in enumerate(made, start=1) for n, h in _ON_THEM[name].items()}
+
+
+def test_a_disk_that_is_one_volume_and_one_of_large_sectors():
+    kind, volume = _volume_made("packed")
+    for data in (_vhd_made(volume), _vhd_made(volume, 1 << 21)):
+        assert len(_on_image("vhd", data)[0]) == len(_ON_THEM["packed"])
+    for data in (_mbr([(7, volume)], sector=4096), _gpt([volume], sector=4096)):
+        found, problems = _on_image("vhdx", _vhdx_made(data, sector=4096))
+        assert len(found) == len(_ON_THEM["packed"]) and not problems
+
+
+def test_a_vhdx_has_an_entry_more_after_so_many_blocks(monkeypatch):
+    _, volume = _volume_made("a")
+    monkeypatch.setattr(vdisk_module, "_MIB", 1 << 12)
+    real = vdisk_module._in_blocks
+    asked = []
+    monkeypatch.setattr(vdisk_module, "_in_blocks", lambda size, block, where, read: (asked.append(where), real(
+        size, block, where, read))[1])
+    data = _vhdx_made(bytes(3 << 20) + volume)
+    monkeypatch.setattr(vdisk_module, "_MIB", 1 << 20)
+    _on_image("vhdx", data)
+    where = asked[0]
+    # Blocks of 1 MiB with sectors of 512 bytes: after 4,096 of them.
+    table = struct.pack("<5000Q", *[(n << 20) | 6 for n in range(5000)])
+    at = 1 << 20
+    longer = bytearray(data)
+    longer[at:at + len(table)] = table
+    _on_image("vhdx", bytes(longer))
+    where = asked[1]
+    assert [where(n) >> 20 for n in (0, 4095, 4096, 4098)] == [0, 4095, 4097, 4099] and where(200_000) == -1
+
+
+def test_what_a_disk_does_not_have_is_said():
+    _, volume = _volume_made("a")
+    raw = _mbr([(7, volume)])
+    for data, kind, said in (
+            (_vhd_made(raw, 65536, kind=4), "vhd", "difference"), (_vhdx_made(raw, flags=2), "vhdx", "difference"),
+            (_vhdx_made(raw, log=b"L" * 16), "vhdx", "log"), (_vhd_made(raw, 65536)[:-512], "vhd", "end is missing")):
+        found, problems = _on_image(kind, data)
+        assert len(found) == len(_ON_THEM["a"]) and len(problems) == 1 and said in problems[0]
+    for mark, said in ((b"\xeb\x58\x90-FVE-FS-", "BitLocker"), (b"\0\0\0ReFS", "ReFS"), (b"x" * 600, "no file system")):
+        found, problems = _on_image("disk", _mbr([(7, mark + bytes(9000)), (7, volume)]))
+        assert len(found) == len(_ON_THEM["a"]) and len(problems) == 1 and said in problems[0]
+    linux = bytearray(9000)
+    linux[1080:1082] = b"\x53\xef"
+    assert "Linux" in _on_image("disk", _mbr([(0x83, bytes(linux))]))[1][0]
+    assert _on_image("disk", _mbr([(7, bytes(9000))])) == ({}, [])
+
+
+@pytest.mark.parametrize("change, said", [
+    (lambda d: d[:-512] + _vhd_foot(1 << 20, 9), "type 9"), (lambda d: d[:512] + bytes(8) + d[520:], "header of its blocks"),
+    (lambda d: d[:544] + struct.pack(">I", 1000) + d[548:], "blocks of 1000 bytes"),
+    (lambda d: bytes(len(d)), "no footer")])
+def test_a_vhd_that_cannot_be_says_why(change, said):
+    data = change(_vhd_made(_mbr([(7, _volume_made("a")[1])]), 65536))
+    found, problems = _on_image("vhd", data)
+    assert not found and len(problems) == 1 and said in problems[0]
+
+
+def test_partitions_that_lead_to_one_another_end():
+    disk = bytearray(_mbr([(7, bytes(5120)), (7, bytes(5120))], logical=1))
+    outer = struct.unpack_from("<I", disk, 446 + 16 + 8)[0]
+    # The next of the inner ones is the first again, and then ever further.
+    disk[outer * 512 + 462:outer * 512 + 478] = struct.pack("<4xB3xII", 5, 0, 10)
+    assert _on_image("disk", bytes(disk)) == ({}, [])
+    disk[outer * 512 + 462:outer * 512 + 478] = struct.pack("<4xB3xII", 5, 1, 10)
+    assert _on_image("disk", bytes(disk))[0] == {}
+    many = _gpt([bytes(512)] * 200)
+    found, problems = _on_image("disk", many)
+    assert not found and any("more than 128 partitions" in p for p in problems)
+
+
+@pytest.mark.parametrize("entries, good", [
+    ([(0, 7, 1, 10)], True), ([(0x80, 7, 1, 10), (0, 7, 11, 5)], True), ([], False), ([(1, 7, 1, 10)], False),
+    ([(0, 7, 0, 10)], False), ([(0, 7, 1, 0)], False), ([(0, 0, 1, 10)], False), ([(0, 7, 900, 10)], False)])
+def test_what_is_taken_for_a_table_of_partitions(entries, good):
+    head = bytearray(512)
+    for n, (active, kind, first, count) in enumerate(entries):
+        head[446 + n * 16:462 + n * 16] = struct.pack("<B3xB3xII", active, kind, first, count)
+    assert not vdisk_module.is_disk(bytes(head), 100 * 512)
+    head[510:] = b"\x55\xaa"
+    assert vdisk_module.is_disk(bytes(head), 100 * 512) == good
+
+
+# Which kind of image a file is.
+
+def _carried(name="run.bat", body=b"powershell -w hidden -enc " + _ENCODED.encode()):
+    return build_fat([(name, body, False)])
+
+
+@pytest.mark.parametrize("name, start, family", [
+    ("a.vhd", b"", "vhd"), ("a.dat", b"", "vhd"), ("a.vhd", b"MZ", "pe"), ("a.vhd", b"PK\x03\x04", "zip"),
+    ("a.iso", b"MZ", "pe"), ("a.img", b"PK\x03\x04", "zip")])
+def test_an_image_is_opened_whatever_its_first_bytes_are(write, name, start, family):
+    data = bytearray(_vhd_made(_mbr([(6, _carried())])) if family == "vhd" or name == "a.vhd"
+                     else build_iso([("run.bat", b"powershell -w hidden -enc " + _ENCODED.encode(), False)]))
+    data[:len(start)] = start
+    report = analyse(write(name, bytes(data)))
+    assert report.data["filetype"]["family"] == family
+    assert [c.severity for c in report.children if c.filename == "run.bat"] == ["medium"]
+    if start:       # under another name it is what it starts like
+        assert "disk_image" not in (analyse(write("b.bin", bytes(data))).data.get("archive") or {})
+
+
+def test_a_raw_disk_and_each_volume_are_known(write):
+    for name in ("plain", "a"):
+        kind, volume = _volume_made(name)
+        report = analyse(write("a.img", volume))
+        assert report.data["filetype"]["family"] == kind and len(report.children) >= 4
+    for data in (_mbr([(7, volume)]), _gpt([volume])):
+        report = analyse(write("a.img", data))
+        assert report.data["filetype"]["family"] == "disk" and len(report.children) >= 4
+
+
+def test_a_stream_and_a_file_in_a_hidden_folder_are_not_shown(write):
+    report = analyse(write("a.ntfs", _volume_made("plain")[1]))
+    assert any(f["key"] == "disk_hidden_files" and "2 hidden" in f["detail"] for f in report.findings)
+    entries = {e["name"]: e for e in report.data["archive"]["entries"]}
+    assert entries["a.txt:b.exe"]["hidden"] and "b.exe" in [c.filename for c in report.children]
+    for builder in (build_iso, build_fat):
+        # What Windows puts on every disk does not count, and nothing else
+        # that is there is passed over.
+        report = analyse(write("a.img", builder([("System Volume Information/WPSettings.dat", b"x", True), ("a.txt", b"x", False)])))
+        assert not any(f["key"] == "disk_hidden_files" for f in report.findings)
+        report = analyse(write("a.img", builder([("System Volume Information/run.dll", b"x", True), ("a.lnk", b"x", False)])))
+        assert any(f["key"] == "disk_image_lure" for f in report.findings)
+
+
+@pytest.mark.parametrize("kind", ["iso", "fat"])
+def test_what_is_in_a_folder_that_is_not_shown_is_not_shown(kind):
+    data = bytearray((build_iso if kind == "iso" else build_fat)([("dir/a.dll", b"x", False), ("b.txt", b"x", False)]))
+    if kind == "iso":
+        for at in range(16 * 2048, len(data) - 40):
+            if data[at + 25] == 2 and data[at] >= 34 and data[at + 33:at + 36] in (b"DIR", b"dir", b"\0d\0"):
+                data[at + 25] |= 1
+    else:
+        at = next(n for n in range(0, len(data), 32) if data[n + 11] == 0x10 and data[n] != 0x2E)
+        data[at + 11] |= 2
+    found, _ = _on_image(kind, bytes(data))
+    assert {n: hidden for n, (_, hidden) in found.items()} == {"dir/a.dll": True, "b.txt": False}
+
+
+def test_a_fat_without_its_name_is_known_on_a_disk():
+    volume = bytearray(_carried())
+    volume[54:62] = bytes(8)
+    assert disk_module.is_fat(bytes(volume[:512]))
+    assert list(_on_image("disk", _mbr([(6, bytes(volume))]))[0]) == ["run.bat"]
+    assert not disk_module.is_fat(bytes(512)) and not disk_module.is_fat(b"\xeb" + bytes(511))
+
+
+def test_a_match_of_a_short_string_outside_a_member_does_not_count():
+    match = {"rule": "r", "severity": "medium", "meta": {}, "strings": [
+        {"identifier": "$mz", "offsets": [5, 1000], "lengths": [2, 2]}, {"identifier": "$long", "offsets": [1010], "lengths": [9]}]}
+    rules_module._place(match, {"member_extents": [(1000, 20), (1015, 100)]})
+    assert match["inside_members"] and match["severity"] == "low"
+    match["severity"], match["inside_members"] = "medium", None
+    match["strings"][1]["offsets"] = [1200]
+    rules_module._place(match, {"member_extents": [(1000, 20), (1015, 100)]})
+    assert not match["inside_members"] and match["severity"] == "medium"
+
+
+# UDF, written here to have what the tool that made the volumes above does not.
+
+class _UdfWriter:
+    """A small UDF image. `metadata` puts all that describes the files in a
+    partition of its own, as revision 2.50 has it; `how` is the way the places
+    of a file are written: 0 short, 1 long, 3 the file in its own entry."""
+
+    BLOCK = 2048
+
+    def __init__(self, metadata=False, how=0, long_entry=False):
+        self.metadata, self.how, self.long_entry = metadata, how, long_entry
+        self.part = {}           # block of the partition: bytes
+        self.free = 700          # where files go
+        self.next = 0            # where descriptions go
+
+    @staticmethod
+    def tag(kind, at, body):
+        head = struct.pack("<HHBBHHHI", kind, 3, 0, 0, 0, 0, 0, at)
+        return head[:4] + bytes([sum(head) & 0xFF]) + head[5:] + body
+
+    def described(self, kind, make):
+        at = self.next
+        self.next += 1
+        self.part[at + (600 if self.metadata else 0)] = self.tag(kind, at, make(at))
+        return at
+
+    def reserve(self):
+        self.next += 1
+        return self.next - 1
+
+    def ad(self, length, block, kind=0, long=True, part=0):
+        return struct.pack("<IIH6x" if long else "<II", length | kind << 30, block, *([part] if long else []))
+
+    def entry(self, places, size, folder=False, how=None, at=None):
+        how = self.how if how is None else how
+        front = bytes(8 + 2 + 1) + bytes([4 if folder else 5]) + bytes(6) + struct.pack("<H", how) + bytes(20) + struct.pack("<Q", size)
+        middle = bytes(208 - 64 if self.long_entry else 168 - 64)
+        body = front + middle + struct.pack("<II", 0, len(places)) + places
+        kind = 266 if self.long_entry else 261
+        if at is None:
+            return self.described(kind, lambda at: body)
+        self.part[at + (600 if self.metadata else 0)] = self.tag(kind, at, body)
+        return at
+
+    def file(self, data, pieces=1):
+        if self.how == 3:
+            return self.entry(data, len(data))
+        places, step = b"", -(-len(data) // pieces // self.BLOCK) * self.BLOCK or self.BLOCK
+        for at in range(0, len(data), step):
+            piece = data[at:at + step]
+            for n in range(0, len(piece), self.BLOCK):
+                self.part[self.free + n // self.BLOCK] = piece[n:n + self.BLOCK]
+            places += self.ad(len(piece), self.free, long=self.how == 1)
+            self.free += -(-len(piece) // self.BLOCK) + 1
+        return self.entry(places, len(data))
+
+    def folder(self, at, entries):
+        """`entries`: (name, block of its entry, flags)."""
+        body = b""
+        for name, block, flags in entries:
+            raw = (b"\x08" + name.encode("latin-1")) if name.isascii() else b"\x10" + name.encode("utf-16-be")
+            own = struct.pack("<HBB", 1, flags, len(raw)) + self.ad(self.BLOCK, block, part=int(self.metadata)) + struct.pack("<H", 0) + raw
+            own = self.tag(257, 0, own)
+            body += own + bytes(-len(own) % 4)
+        return self.entry(body, len(body), folder=True, how=3, at=at)
+
+    def done(self, root):
+        files = self.described(256, lambda at: bytes(400 - 16) + self.ad(self.BLOCK, root, part=int(self.metadata)))
+        maps = struct.pack("<BBHH", 1, 6, 1, 0)
+        if self.metadata:
+            maps += struct.pack("<BB2xB23s8xHHIII12x", 2, 64, 0, b"*UDF Metadata Partition", 1, 0, 500, 501, 0xFFFFFFFF)
+            for at in (500, 501):
+                self.part[at] = self.tag(266 if self.long_entry else 261, at, b"")
+                places = self.ad(300 * self.BLOCK, 600, long=False) if at == 501 else b""
+                own, self.metadata = self.metadata, False
+                self.entry(places, 300 * self.BLOCK, how=0, at=at)
+                self.metadata = own
+        volume = struct.pack("<I", 9) + bytes(212 - 20) + struct.pack("<I", self.BLOCK) + bytes(248 - 216) + self.ad(
+            self.BLOCK, files, part=int(self.metadata)) + struct.pack("<II", len(maps), 1 + self.metadata) + bytes(440 - 272) + maps
+        old = struct.pack("<I2xH", 1, 0) + bytes(188 - 24) + struct.pack("<II", 5, 1)
+        partition = struct.pack("<I2xH", 2, 0) + bytes(188 - 24) + struct.pack("<II", 300, 2000)
+        size = 300 + max(self.part) + 2
+        image = bytearray(size * self.BLOCK)
+
+        def put(block, data):
+            image[block * self.BLOCK:block * self.BLOCK + len(data)] = data
+        for n, mark in enumerate((b"\0BEA01\1", b"\0NSR03\1", b"\0TEA01\1"), 16):
+            put(n, mark)
+        put(256, self.tag(2, 256, struct.pack("<IIII", 8 * self.BLOCK, 32, 8 * self.BLOCK, 48)))
+        for first in (32, 48):
+            for n, (kind, body) in enumerate(((5, partition), (5, old), (6, volume), (8, b""))):
+                put(first + n, self.tag(kind, first + n, body))
+        for block, data in self.part.items():
+            put(300 + block, data)
+        return bytes(image)
+
+
+@pytest.mark.parametrize("metadata", [False, True])
+@pytest.mark.parametrize("how", [0, 1, 3])
+@pytest.mark.parametrize("long_entry", [False, True])
+def test_a_udf_image_is_read_however_it_is_laid_out(metadata, how, long_entry):
+    if metadata and not how:
+        how = 1         # a short place is one in the metadata itself
+    writer = _UdfWriter(metadata, how, long_entry)
+    root, inner = writer.reserve(), writer.reserve()
+    bodies = {"a.txt": b"some text", "\u0444.exe": b"MZ" + bytes(range(256)) * (7 if how == 3 else 90), "folder/deep.dll": b"deep"}
+    one, two, three = writer.file(bodies["a.txt"]), writer.file(bodies["\u0444.exe"], pieces=3), writer.file(bodies["folder/deep.dll"])
+    writer.folder(inner, [("", root, 10), ("deep.dll", three, 0)])
+    writer.folder(root, [("", root, 10), ("a.txt", one, 0), ("gone.txt", one, 4), ("\u0444.exe", two, 1), ("folder", inner, 3)])
+    data = writer.done(root)
+    found, problems = _on_image("udf", data)
+    assert {n: body for n, (body, _) in found.items()} == bodies and not problems
+    assert {n for n, (_, hidden) in found.items() if hidden} == {"\u0444.exe", "folder/deep.dll"}
+    # The first list of descriptions gone, the second is read.
+    broken = bytearray(data)
+    broken[32 * 2048:40 * 2048] = bytes(8 * 2048)
+    assert set(_on_image("udf", bytes(broken))[0]) == set(bodies)
+    broken[48 * 2048:56 * 2048] = bytes(8 * 2048)
+    assert _on_image("udf", bytes(broken)) == ({}, ["udf: it does not say where its files are"])
+    broken[256 * 2048] = 9
+    assert "was not found" in _on_image("udf", bytes(broken))[1][0]
+
+
+def test_places_of_a_udf_file_that_go_on_elsewhere_or_are_nowhere():
+    writer = _UdfWriter()
+    root = writer.reserve()
+    writer.part[900] = b"A" * 2048
+    writer.part[902] = b"B" * 100
+    more = writer.ad(2048, 0, kind=1, long=False) + writer.ad(100, 902, long=False)
+    writer.part[950] = writer.tag(258, 950, struct.pack("<II", 0, len(more)) + more)
+    file = writer.entry(writer.ad(2048, 900, long=False) + writer.ad(2048, 950, kind=3, long=False), 4196)
+    odd = writer.entry(b"", 5, how=2)
+    writer.part[960] = writer.tag(258, 960, struct.pack("<II", 0, 8) + writer.ad(2048, 960, kind=3, long=False))
+    loops = writer.entry(writer.ad(2048, 960, kind=3, long=False), 5000)
+    writer.folder(root, [("a", file, 0), ("odd", odd, 0), ("loops", loops, 0), ("nowhere", 55, 0), ("again", root, 2)])
+    found, problems = _on_image("udf", writer.done(root))
+    assert found["a"][0] == b"A" * 2048 + bytes(2048) + b"B" * 100
+    assert found["odd"][0] == found["loops"][0] == b"" and "nowhere" not in found
+    assert len(problems) == 3 and "twice" in "".join(problems) and "not where the tree says" in "".join(problems)
+
+
+def test_a_udf_tree_and_an_iso_one_that_disagree(write):
+    """Windows shows the UDF one. Until v0.7.52 only the other was read."""
+    writer = _UdfWriter()
+    root = writer.reserve()
+    evil, same = writer.file(b"powershell -w hidden -enc " + _ENCODED.encode()), writer.file(b"the same")
+    writer.folder(root, [("run.bat", evil, 0), ("same.txt", same, 0)])
+    udf = bytearray(writer.done(root))
+    iso = build_iso([("readme.txt", b"nothing to see", False), ("same.txt", b"another", False)], joliet=False)
+    ends = 16 * 2048
+    while iso[ends + 1:ends + 6] == b"CD001":
+        ends += 2048
+    marks = bytes(udf[16 * 2048:19 * 2048])
+    assert not any(iso[ends:19 * 2048]) or len(iso) < 32 * 2048
+    # The ISO is kept as it is, moved up behind the UDF's own descriptions.
+    both = bytearray(udf)
+    both[16 * 2048:ends] = iso[16 * 2048:ends]
+    both[ends:ends + len(marks)] = marks
+    shift = 60
+    both[shift * 2048:shift * 2048 + len(iso) - ends] = iso[ends:]
+    move = shift - ends // 2048
+    where = struct.unpack_from("<I", both, 16 * 2048 + 158)[0]
+    struct.pack_into("<I", both, 16 * 2048 + 158, where + move)
+    at = (where + move) * 2048
+    while both[at]:
+        struct.pack_into("<I", both, at + 2, struct.unpack_from("<I", both, at + 2)[0] + move)
+        at += both[at]
+    report = analyse(write("a.iso", bytes(both)))
+    entries = sorted((e["name"].lower(), e.get("not_shown", False)) for e in report.data["archive"]["entries"])
+    assert entries == [("readme.txt", True), ("run.bat", False), ("same.txt", False), ("same.txt", True)]
+    assert next(c for c in report.children if c.filename == "run.bat").severity == "medium"
+
+
+# What a volume can be made to say.
+
+def test_the_runs_of_an_ntfs_file():
+    runs = ntfs_module._runs
+    assert runs(b"\x21\x18\x34\x56\x00") == [(0x5634, 0x18)]
+    assert runs(b"\x11\x30\x20\x01\x60\x11\x10\x30\x11\x05\xf0\0") == [(0x20, 0x30), (-1, 0x60), (0x50, 0x10), (0x40, 5)]
+    assert runs(b"\x11\x05\xf0\0") == runs(b"\x11\x00\x05") == runs(b"\x21\x05") == runs(b"\x90\x05") == runs(b"") == []
+
+
+def test_lznt1_as_it_is_described():
+    out = ntfs_module.unpacked
+    # The example of MS-XCA, and one chunk kept as it is.
+    packed = bytes.fromhex("38b08846232000204720410010a24701a045204400084501507900c045200524138805b4024a44ef0358028c091601484500be"
+                           "009e000401189000")
+    plain = b"F# F# G A A G F# E D D E F# F# E E F# F# G A A G F# E D D E F# E D D E E F# D E F# G F# D E F# G F# E D E A F# F# G A A G F# E D D E F# E D D\0"
+    assert out(packed, 4096) == plain
+    assert out(b"\x02\x30abc\0\0", 100) == b"abc"
+    assert out(b"\x02\x30abc" + b"\x02\x30xyz", 5000) == b"abc" + b"xyz"
+    # Packed, short, and with another behind it: a chunk is 4 KiB all the same.
+    assert out(b"\x01\xb0\x00a" + b"\x00\x30z", 5000) == b"a" + bytes(4095) + b"z"
+    # One that says to have more than that.
+    over = b"\x02a\xff\x0fbcdefg"          # an "a", copies of it up to the end, and six more
+    assert out(struct.pack("<H", 0xB000 | len(over) - 1) + over + b"\x00\x30z", 9000) == b"a" * 4096 + b"z"
+    assert out(b"\x02\xb0\x01\x00\x00", 100) == b"" and out(packed[:20], 4096) == plain[:len(out(packed[:20], 4096))]
+
+
+def test_xpress_ends_where_it_stops_making_sense():
+    xpress = wof_module.xpress
+    assert xpress(b"", 100) == xpress(bytes(300), 100) == xpress(b"\x11" * 300, 100) == b""
+    lengths = bytearray(256)
+    lengths[ord("a") // 2] = 0x10           # one code: 0 for "a"
+    lengths[128 + 7] = 0x10                 # and 1 for a copy of 15 and more, from one back
+    word = lambda bits: struct.pack("<H", int(bits.ljust(16, "0"), 2))
+    data = bytes(lengths) + word("01") + word("") + b"\x05"
+    assert xpress(data, 1000)[:24] == b"a" * 24 and len(xpress(data[:259], 1000)) == 0
+    data = bytes(lengths) + word("01") + word("") + b"\xff" + struct.pack("<H", 600)
+    assert xpress(data, 604) == b"a" * 604
+    assert xpress(bytes(lengths) + word("1") + word("") + b"\x05", 100) == b""     # from before the start
+
+
+def test_volumes_survive_anything():
+    """Every way in, with bytes changed where they matter."""
+    rng = random.Random(52)
+    whole = [(kind, data) for kind, data in map(_volume_made, _VOLUMES_MADE)]
+    whole += [("vhd", _vhd_made(_mbr([(7, _volume_made("packed")[1])]), 65536)), ("vhdx", _vhdx_made(_gpt([_volume_made("plain")[1]])))]
+    started = time.monotonic()
+    for kind, data in whole:
+        used = [at for at in range(0, len(data), 512) if any(data[at:at + 512])]
+        for _ in range(60):
+            body = bytearray(data)
+            for _ in range(rng.randrange(1, 6)):
+                at = rng.choice(used[:rng.choice([4, 20, len(used)])]) + rng.randrange(500)
+                body[at:at + 4] = rng.choice([rng.randbytes(4), b"\xff" * 4, bytes(4)])
+            _on_image(kind, bytes(body[:rng.choice([len(body)] * 9 + [rng.randrange(len(body))])]))
+    assert time.monotonic() - started < 120
+
+
+@pytest.mark.parametrize("name", ["packed", "compact", "plain"])
+def test_a_file_is_the_same_read_a_little_at_a_time(name):
+    """Which is how it is unpacked."""
+    kind, data = _volume_made(name)
+    whole, _ = _on_image(kind, data)
+    handle = io.BytesIO(data)
+    read = lambda at, size: (handle.seek(at), handle.read(size))[1]
+    for size in (1, 777, 4096, 70_000):
+        for member in vdisk_module.members(kind, read, len(data), []):
+            with (member.unpack(read) if member.unpack else disk_module.ExtentReader(handle, member.extents, len(data))) as source:
+                if size == 1:
+                    assert source.read(1) + source.read(2) == whole[member.name][0][:3]
+                    continue
+                assert b"".join(iter(lambda: source.read(size), b"")) == whole[member.name][0]
+
+
+@pytest.mark.parametrize("name", sorted(_VOLUMES_MADE))
+def test_where_a_file_is_said_to_be_is_where_it_is(name):
+    """What a rule finds there is that file's and not the volume's."""
+    kind, data = _volume_made(name)
+    whole, _ = _on_image(kind, data)
+    kept = _mbr([(7, data)])
+    for prefix, kind, body in ((b"", kind, data), (b"", "disk", kept), (b"", "vhd", _vhd_made(kept, 65536))):
+        for member in vdisk_module.members(kind, lambda at, size: body[at:at + size], len(body), []):
+            if member.extents and member.extents[0][0] >= 0 and name not in ("packed", "compact"):
+                start, length = member.extents[0]
+                size = min(length, 510 - start % 512)       # where the end of a sector is not in between
+                assert body[start:start + size] == whole[member.name][0][:size]
+
+
+def test_a_view_joins_what_lies_together():
+    raw = bytes(range(200))
+    where = {0: 100, 1: 110, 2: -1, 3: -1, 4: 0}
+    view = vdisk_module._in_blocks(45, 10, lambda n: where[n], lambda at, size: raw[at:at + size])
+    assert view.places(0, 99) == [(100, 20), (-1, 20), (0, 5)]
+    assert view.places(5, 20) == [(105, 15), (-1, 5)] and view.places(45, 1) == view.places(-1, 5) == view.places(3, 0) == []
+    part = view.part(15, 100)
+    assert part.size == 30 and part.places(0, 30) == [(115, 5), (-1, 20), (0, 5)] and view.part(15, 7).size == 7
+    assert part.read(3, 4) == bytes([118, 119, 0, 0])
+
+
+def test_a_partition_ends_where_the_table_says():
+    data = _gpt([bytes(1024), bytes(2048)])
+    view = vdisk_module._plain(lambda at, size: data[at:at + size], len(data))
+    assert list(vdisk_module._partitions(view, [])) == [(40 * 512, 1024), (42 * 512, 2048)]
+    data = _mbr([(7, bytes(1024)), (7, bytes(2048)), (7, bytes(512))], logical=2)
+    view = vdisk_module._plain(lambda at, size: data[at:at + size], len(data))
+    assert [size for _, size in vdisk_module._partitions(view, [])] == [1024, 2048, 512]
+
+
+def _named(parent, name, space, flags=0):
+    raw = name.encode("utf-16-le")
+    return ntfs_module._Attribute(0x30, "", content=struct.pack("<Q48xI4xBB", parent, flags, len(name), space) + raw)
+
+
+def test_the_name_of_an_ntfs_file_is_the_one_windows_shows():
+    long, short = _named(7 | 3 << 48, "A long name.txt", 1, 2), _named(7, "ALONGN~1.TXT", 2)
+    for order in ([long, short], [short, long]):
+        assert ntfs_module._names([(1, a) for a in order]) == (7, "A long name.txt", 2)
+    assert ntfs_module._names([(1, short)]) == (7, "ALONGN~1.TXT", 0)
+    assert ntfs_module._names([]) == ntfs_module._names([(1, ntfs_module._Attribute(0x30, "", content=bytes(60)))]) == (5, "", 0)
+
+
+def test_a_file_of_the_volumes_own_and_one_in_no_folder():
+    kind, data = _volume_made("plain")
+    at = next(n for n in range(len(data)) if data.startswith("empty".encode("utf-16-le"), n) and data[n - 2] == 5) - 66
+    body = bytearray(data)
+    assert struct.unpack_from("<Q", body, at)[0] & 0xFFFFFFFFFFFF == 5
+    for parent, there in ((5, True), (11, False), (99999, True)):
+        struct.pack_into("<Q", body, at, parent | 1 << 48)
+        found, _ = _on_image(kind, bytes(body))
+        assert ("empty" in found) == there and "a.txt" in found
+
+
+def test_an_ntfs_record_that_was_not_all_written_is_not_read():
+    kind, data = _volume_made("plain")
+    records = [n for n in range(0, len(data), 512) if data[n:n + 5] == b"FILE0"]
+    body = bytearray(data)
+    at = next(n for n in records if "a.txt".encode("utf-16-le") in data[n:n + 1024])
+    body[at + 1022] ^= 1
+    found, _ = _on_image(kind, bytes(body))
+    assert "a.txt" not in found and "empty" in found
+    # Deleted, by its flag.
+    body = bytearray(data)
+    body[at + 22] &= 0xFE
+    assert "a.txt" not in _on_image(kind, bytes(body))[0]
+
+
+@pytest.mark.parametrize("at, value", [(11, b"\x03\x02"), (13, b"\0"), (64, b"\0"), (64, b"\xf8"), (48, b"\xff" * 8), (3, b"NTFT")])
+def test_an_ntfs_volume_that_cannot_be_says_so(at, value):
+    body = bytearray(_volume_made("plain")[1])
+    body[at:at + len(value)] = value
+    problems = []
+    assert not list(ntfs_module.members(lambda o, n: bytes(body[o:o + n]), len(body), problems)) and len(problems) == 1
+    assert problems[0].startswith("ntfs: ")
+
+
+def _exfat(entries, chains=()):
+    """exFAT with clusters of 512 bytes. `entries` of its first folder: (name,
+    flags, in a row, bytes written, size, first cluster, what is in it)."""
+    body = b""
+    clusters = {}
+    for name, flags, row, written, size, first, content in entries:
+        raw = name.encode("utf-16-le")
+        names = [raw[n:n + 30].ljust(30, b"\0") for n in range(0, len(raw), 30)]
+        body += struct.pack("<BB2xH26x", 0x85, 1 + len(names), flags)
+        body += struct.pack("<BBxB4xQ4xIQ", 0xC0, 1 | 2 * row, len(name), written, first, size)
+        body += b"".join(b"\xc1\0" + part for part in names)
+        for n in range(0, len(content), 512):
+            clusters[first + n // 512] = content[n:n + 512]
+    clusters[2], clusters[3] = body[:512], body[512:]
+    table = {2: 3, 3: 0xFFFFFFFF, **dict(chains)}
+    image = bytearray(512 * 100)
+    image[:512] = (b"\xeb\x76\x90EXFAT   ".ljust(80, b"\0") + struct.pack("<IIIII", 10, 2, 20, 60, 2)).ljust(512, b"\0")
+    image[108:110] = b"\x09\x00"
+    for cluster, following in table.items():
+        struct.pack_into("<I", image, 10 * 512 + cluster * 4, following)
+    for cluster, content in clusters.items():
+        image[(18 + cluster) * 512:(18 + cluster) * 512 + len(content)] = content
+    return bytes(image)
+
+
+def test_exfat_files_in_a_row_and_in_a_chain():
+    text = bytes(range(256)) * 5
+    apart = {10: 12, 12: 11, 11: 0xFFFFFFFF, 30: 31, 31: 30, 40: 0}
+    data = _exfat([
+        ("row.bin", 0x20, True, 1280, 1280, 20, text), ("a rather long name that takes some entries.bin", 0x22, False, 1280, 1280, 10, text),
+        ("unwritten", 0x20, True, 100, 1000, 25, b"x" * 512), ("loop", 0x20, False, 5000, 5000, 30, text[:1024]),
+        ("short", 0x20, False, 1024, 1024, 40, text[:512]), ("over", 0x20, True, 90000, 90000, 60, text[:512]),
+        ("none", 0x20, True, 10, 10, 0, b""), ("dir", 0x12, True, 512, 512, 2, b"")], apart)
+    found, problems = _on_image("exfat", data)
+    assert found["row.bin"] == (text, False) and found["unwritten"][0] == b"x" * 100 + bytes(900)
+    chained, hidden = found["a rather long name that takes some entries.bin"]
+    assert hidden and chained == text[:512] + text[1024:].ljust(512, b"\0") + text[512:768]
+    assert found["loop"][0] == text[:1024] and found["short"][0] == text[:512] and found["none"][0] == b""
+    assert found["over"][0] == data[78 * 512:80 * 512]
+    assert sum("ends before its size" in p for p in problems) == 4
+    assert sum("loops" in p for p in problems) == 1 and sum("twice" in p for p in problems) == 1
+
+
+def test_udf_descriptions_in_pieces_are_put_together():
+    volume = udf_module._Volume.__new__(udf_module._Volume)
+    volume.block, volume.partitions, volume.maps = 512, {0: (10, 100)}, [(0, None), (0, [(1000, 512), (-1, 512), (9000, 1024)])]
+    assert volume.place(0, 5, 2000) == [(15 * 512, 2000)] and volume.place(0, 99, 2000) == [(109 * 512, 512)]
+    assert volume.place(0, 100, 1) == volume.place(2, 0, 1) == volume.place(-1, 0, 1) == []
+    assert volume.place(1, 0, 5000) == [(1000, 512), (-1, 512), (9000, 1024)]
+    assert volume.place(1, 1, 600) == [(-1, 512), (9000, 88)] and volume.place(1, 3, 100) == [(9512, 100)]
+    assert volume.place(1, 5, 2000, plain=True) == [(15 * 512, 2000)]
+
+
+def test_a_program_behind_thousands_of_texts_on_a_disk_is_opened(write, monkeypatch):
+    """The last of 21,000 files on an ISO. A list of its own, for the time an
+    image of so many takes to make."""
+    texts = [disk_module.Member(f"{n}.txt", 5, [(0, 5)]) for n in range(21_000)]
+    data = _carried()
+    monkeypatch.setitem(vdisk_module._VOLUMES, "fat", lambda read, size, problems: iter(
+        [*texts, *disk_module.fat_members(read, size, problems)]))
+    report = analyse(write("a.img", data))
+    assert report.children[0].filename == "run.bat" and report.children[0].severity == "medium"
+    assert report.data["archive"]["truncated"] and report.data["archive"]["member_count"] < 1001
+
+
+def test_a_packed_stream_in_pieces_is_read_at_any_place():
+    source = wof_module._Source(lambda at, size: bytes(range(at, at + size)), [(10, 5), (-1, 3), (100, 4)])
+    whole = bytes([10, 11, 12, 13, 14, 0, 0, 0, 100, 101, 102, 103])
+    assert source.size == 12
+    assert all(source.at(a, n) == whole[a:a + n] for a in range(13) for n in range(1, 14))
+
+
+def test_a_file_that_windows_encrypted_is_said_to_be(write):
+    body = bytearray(_volume_made("plain")[1])
+    at = next(n for n in range(0, len(body), 1024) if body[n:n + 4] == b"FILE" and not body[n + 22] & 2
+              and "run.exe".encode("utf-16-le") in body[n:n + 1024])
+    place = at + struct.unpack_from("<H", body, at + 20)[0]
+    while struct.unpack_from("<I", body, place)[0] != 0x80:
+        place += struct.unpack_from("<I", body, place + 4)[0]
+    body[place + 13] |= 0x40
+    report = analyse(write("a.ntfs", bytes(body)))
+    entry = next(e for e in report.data["archive"]["entries"] if e["name"].endswith("run.exe"))
+    assert entry["encrypted"] and not entry["staged"] and report.data["archive"]["encrypted_members"] == 1
+    assert "run.exe" not in [c.filename for c in report.children]
+    assert any("encrypted" in f["key"] or "password" in f["key"] for f in report.findings)

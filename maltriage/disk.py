@@ -20,9 +20,9 @@ nothing else:
     with their long names. The hidden attribute is the same one Explorer
     reads.
 
-Three more are recognised and not opened: UDF (a pure UDF image has no ISO
-9660 tree to fall back on), VHD and VHDX. Each would need a reader of its own,
-NTFS for most VHDs, and saying so is better than an image that looks empty.
+The others have files of their own since v0.7.52: UDF (`udf.py`), NTFS
+(`ntfs.py`), exFAT (`exfat.py`), and the disks these are on, VHD and VHDX with
+their partitions (`vdisk.py`), which is where all of them are put together.
 
 Nothing a volume says about itself is believed. Every offset, size, cluster
 number and count is checked against the image before it is used, cluster
@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass, field
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator
 
 SECTOR = 2048
 ISO_START = 16 * SECTOR
@@ -50,14 +50,28 @@ _JOLIET = (b"%/@", b"%/C", b"%/E")
 Reader = Callable[[int, int], bytes]
 
 
+#: Where an extent starts that is nowhere in the file: zeros, as Windows reads it.
+HOLE = -1
+
+
 @dataclass
 class Member:
-    """One file in an image, and where its bytes are."""
+    """One file in an image, and where its bytes are.
+
+    `unpack` is for one that is not kept as it is: it turns a way to read the
+    volume into something with a `read` of its own. `of` is the file that a
+    named stream belongs to.
+    """
 
     name: str
     size: int
     extents: list[tuple[int, int]] = field(default_factory=list)
     hidden: bool = False
+    encrypted: bool = False
+    of: str = ""
+    #: In a part of the image that Windows does not show.
+    unshown: bool = False
+    unpack: Callable[[Reader], Any] | None = None
 
 
 class ExtentReader:
@@ -70,8 +84,8 @@ class ExtentReader:
 
     def __init__(self, handle, extents: list[tuple[int, int]], image_size: int):
         self._handle = handle
-        self._extents = [(start, max(0, min(length, image_size - start)))
-                         for start, length in extents if 0 <= start < image_size]
+        self._extents = [(start, length if start == HOLE else max(0, min(length, image_size - start)))
+                         for start, length in extents if HOLE <= start < image_size]
         self._index = 0
         self._offset = 0
 
@@ -85,8 +99,12 @@ class ExtentReader:
                 self._offset = 0
                 continue
             want = left if size < 0 else min(left, size - len(out))
-            self._handle.seek(start + self._offset)
-            block = self._handle.read(want)
+            if start == HOLE:
+                want = min(want, 1 << 20)
+                block = bytes(want)
+            else:
+                self._handle.seek(start + self._offset)
+                block = self._handle.read(want)
             if not block:
                 self._index = len(self._extents)
                 break
@@ -153,11 +171,11 @@ def iso_members(read: Reader, size: int, problems: list[str]) -> Iterator[Member
 
 def _iso_tree(read: Reader, size: int, block_size: int, root_lba: int, root_length: int,
               joliet: bool, problems: list[str]) -> Iterator[Member]:
-    pending = [("", root_lba, root_length, 0)]
+    pending = [("", root_lba, root_length, False, 0)]
     seen: set[int] = set()
     directories = 0
     while pending:
-        prefix, lba, length, depth = pending.pop()
+        prefix, lba, length, unseen, depth = pending.pop()
         if lba in seen:
             problems.append("iso: a directory appears twice in the tree; it was read once")
             continue
@@ -195,13 +213,15 @@ def _iso_tree(read: Reader, size: int, block_size: int, root_lba: int, root_leng
             name = _iso_name(raw, joliet)
             extent, data_length, flags = _u32(entry, 2), _u32(entry, 10), entry[25]
             if flags & 0x02:
-                pending.append((prefix + name + "/", extent, data_length, depth + 1))
+                # What is in a folder that is not shown is not shown either.
+                pending.append((prefix + name + "/", extent, data_length,
+                                unseen or bool(flags & 0x01), depth + 1))
                 continue
             offset = extent * block_size
             if offset + data_length > size:
                 problems.append(f"iso: {prefix + name!r} runs past the end of the image")
             yield Member(prefix + name, data_length, [(offset, data_length)],
-                         hidden=bool(flags & 0x01))
+                         hidden=unseen or bool(flags & 0x01))
 
 
 # FAT
@@ -228,6 +248,18 @@ def _lfn_checksum(entry: bytes) -> int:
     for byte in entry[0:11]:
         total = (((total & 1) << 7) + (total >> 1) + byte) & 0xFF
     return total
+
+
+def is_fat(boot: bytes) -> bool:
+    """Whether a first sector's numbers are those of a FAT volume, for one
+    without the name of its kind, which nothing needs."""
+    if len(boot) < 512 or boot[0] not in (0xEB, 0xE9):
+        return False
+    try:
+        volume = _Fat(lambda at, size: boot[at:at + size] if at == 0 else b"", 1 << 62, [])
+    except (ValueError, struct.error):
+        return False
+    return boot[21] in (0xF0, *range(0xF8, 0x100)) and volume.clusters > 0
 
 
 class _Fat:
@@ -338,11 +370,11 @@ def fat_members(read: Reader, size: int, problems: list[str]) -> Iterator[Member
     except ValueError as exc:
         problems.append(str(exc))
         return
-    pending = [("", volume.root_cluster, 0)]
+    pending = [("", volume.root_cluster, False, 0)]
     seen: set[int] = set()
     directories = 0
     while pending:
-        prefix, cluster, depth = pending.pop()
+        prefix, cluster, unseen, depth = pending.pop()
         if cluster in seen:
             problems.append("fat: a directory appears twice in the tree; it was read once")
             continue
@@ -385,7 +417,7 @@ def fat_members(read: Reader, size: int, problems: list[str]) -> Iterator[Member
             start = _u16(entry, 26) | (_u16(entry, 20) << 16 if volume.bits == 32 else 0)
             if attributes & 0x10:
                 if start >= 2:
-                    pending.append((prefix + name + "/", start, depth + 1))
+                    pending.append((prefix + name + "/", start, unseen or bool(attributes & 0x02), depth + 1))
                 continue
             length = _u32(entry, 28)
             needed = (length + volume.cluster_bytes - 1) // volume.cluster_bytes
@@ -393,7 +425,7 @@ def fat_members(read: Reader, size: int, problems: list[str]) -> Iterator[Member
             if len(clusters) < needed:
                 problems.append(f"fat: the cluster chain of {prefix + name!r} ends before its size")
             yield Member(prefix + name, length, volume.extents(clusters, length),
-                         hidden=bool(attributes & 0x02))
+                         hidden=unseen or bool(attributes & 0x02))
 
 
 READERS = {"iso": iso_members, "fat": fat_members}

@@ -26,6 +26,8 @@ import sys
 from array import array
 
 FRAME = 32768
+#: The size of a file that calls are translated for in an image file.
+_WIM_SIZE = 12_000_000
 _NUM_CHARS = 256
 _PRETREE_SIZE = 20
 _LENGTH_SIZE = 249
@@ -265,13 +267,16 @@ def _matches(bits: _Bits, out: bytearray, end: int, window: int, main: Tree, lon
 
 
 def decompress(data: bytes, length: int, window_bits: int, reset_frames: int,
-               limit: int) -> tuple[bytes, list[str]]:
+               limit: int, wim: bool = False) -> tuple[bytes, list[str]]:
     """The first `min(length, limit)` bytes of an LZX stream, and problems.
 
     `window_bits` is 15 to 21; `reset_frames` is how many 32 KiB frames pass
     between resets, 0 for none. Raises `LzxError` only for parameters that
     cannot describe a stream; a stream that goes wrong part way returns what
     was decoded before it did, with the reason.
+
+    `wim` is for the variant of image files and of `compact /exe:lzx`: a block
+    says its size in fewer bits, and calls are always translated.
     """
     if window_bits not in _SLOTS:
         raise LzxError(f"window of 2^{window_bits} bytes is not an LZX window")
@@ -306,7 +311,7 @@ def decompress(data: bytes, length: int, window_bits: int, reset_frames: int,
                 last = [1, 1, 1]
                 header_read = False
             if not header_read:
-                intel_size = bits.read(16) << 16 | bits.read(16) if bits.read(1) else 0
+                intel_size = _WIM_SIZE if wim else bits.read(16) << 16 | bits.read(16) if bits.read(1) else 0
                 header_read = True
 
             frame_start = frame * FRAME
@@ -314,7 +319,10 @@ def decompress(data: bytes, length: int, window_bits: int, reset_frames: int,
             while len(out) < frame_end:
                 if block_left == 0:
                     kind = bits.read(3)
-                    block_left = bits.read(16) << 8 | bits.read(8)
+                    if wim:
+                        block_left = FRAME if bits.read(1) else bits.read(16)
+                    else:
+                        block_left = bits.read(16) << 8 | bits.read(8)
                     aligned = None
                     if kind == 2:
                         aligned = _tree([bits.read(3) for _ in range(_ALIGNED_SIZE)], "aligned")

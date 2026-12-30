@@ -14,8 +14,8 @@ from .base import HeaderExtractor
 from .config import config_int, config_list
 from .models import mk_finding
 from .pe import certificate_range, section_spans
-from . import icon, images, installers, pdf
-from .resources import handle_reader
+from . import icon, images, installers, pdf, vdisk
+from .resources import Read, handle_reader
 
 #: Families whose magic number is too weak to name a file on. The signature
 #: counts only if the structure behind it checks out against the file; if it
@@ -23,13 +23,28 @@ from .resources import handle_reader
 VALIDATORS = {"ico": icon.is_icon,
               # `BZh`, how much is packed at a time, and one of two marks.
               "bzip2": lambda header, size: header[3:4] in b"123456789" and header[4:10] in (
-                  b"1AY&SY", b"\x17\x72\x45\x38\x50\x90")}
+                  b"1AY&SY", b"\x17\x72\x45\x38\x50\x90"),
+              "disk": vdisk.is_disk}
 
 
 #: What a ZIP is called when it is to be opened as one. A file of another name
 #: that ends in a ZIP keeps its own type, and has it opened as well.
 _ZIPS = frozenset(".zip .jar .apk .docx .docm .dotx .dotm .xlsx .xlsm .xlsb .xlam .pptx .pptm .ppsx "
                   ".ppsm .odt .ods .odp .epub .xpi .vsix .nupkg .appx .msix .whl".split())
+
+
+#: What Windows opens as a disk by its name alone, and the marks it needs then.
+_DISCS = {b"CD001": "iso", b"BEA01": "udf"}
+
+
+def _image_by_name(suffix: str, header: bytes, read: Read | None, size: int) -> str | None:
+    """What kind of disk image a file is to whoever opens it, whatever it
+    starts with: the first sectors of one can hold anything."""
+    if suffix in (".iso", ".img"):
+        return _DISCS.get(header[32769:32774])
+    if suffix in (".vhd", ".vhdx"):
+        return "vhd" if read is not None and vdisk.vhd_footer(read, size) is not None else None
+    return None
 
 
 #: The furthest a signature may make the pipeline read for its header. A
@@ -102,6 +117,18 @@ class FileTypeExtractor(HeaderExtractor):
                     label, family = "ZIP archive, last of several parts", "zip"
                 elif installers.joined_zip(read, size):
                     label, family = "ZIP archive, with something before it", "zip"
+        if size and family not in vdisk.KINDS or family == "disk":
+            image = _image_by_name(path.suffix.lower(), header, ctx.get("read"), size or 0)
+            if family in ("unknown", "disk"):
+                # A VHD of fixed size has its mark at its end, and one is that
+                # under any name.
+                if image is None and size:
+                    image = _image_by_name(".vhd", header, ctx.get("read"), size)
+                if image:
+                    label, family = {"vhd": "VHD disk image", "iso": "ISO 9660 disk image",
+                                     "udf": "UDF disk image"}[image], image
+            elif image:
+                ctx["disk_image"] = image
         ctx["family"] = family
         # Published here because phase 1 is the only phase that runs before
         # the entropy stream, and because this range is knowable from the

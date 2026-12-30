@@ -423,7 +423,7 @@ precision and recall, so it comes before the classifier rather than after.
 - [x] Script files: PowerShell, VBScript, JScript, HTA, WSF, batch and shell, and the shapes of a dropper in them *(v0.7.2)*
 - [x] Shortcut files (`.lnk`) and what they run *(v0.7.3)*
 - [x] Disk images as containers: ISO 9660 with Joliet, and FAT12/16/32 *(v0.7.5)*
-- [ ] UDF-only images, and VHD/VHDX (recognised since v0.7.5, not opened: they need UDF and NTFS readers)
+- [x] UDF images, and VHD/VHDX with their partitions and NTFS and exFAT volumes *(v0.7.52)*
 - [x] Objects embedded in RTF *(v0.7.9)*
 - [x] Files embedded in OneNote sections *(v0.7.11)*
 - [x] Compiled HTML Help opened, with an LZX decoder *(v0.7.16)*

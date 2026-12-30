@@ -57,23 +57,15 @@ from typing import Any
 from .base import RandomAccessExtractor
 from .config import config_bool, config_int, config_list
 from .models import machine_fault, mk_finding, reason
-from . import cab, chm, disk, inno, installers, msi, nsis, onenote, pyinstaller, rar, resources, rtf, sevenzip, sfx, volumes, xlm, zips
+from . import (cab, chm, disk, inno, installers, msi, nsis, onenote, pyinstaller, rar, resources, rtf, sevenzip, sfx,
+               vdisk, volumes, xlm, zips)
 from .embedded import Decoded
 
 #: Families this extractor will open. 7z and RAR were thought to need a
 #: third-party decompressor, an optional dependency that unpacks hostile
 #: input, until v0.7.39 and v0.7.46.
-ARCHIVE_FAMILIES = ("zip", "gzip", "tar", "iso", "fat", "rtf", "onenote", "chm", "cab",
+ARCHIVE_FAMILIES = ("zip", "gzip", "tar", *vdisk.KINDS, "rtf", "onenote", "chm", "cab",
                     "7z", "xz", "bzip2", "zstd", "rar")
-
-#: Recognised, not opened. Reported so the absence of member analysis has a
-#: reason attached rather than looking like an archive with nothing in it.
-UNSUPPORTED_FAMILIES = ("udf", "vhd", "vhdx")
-_UNSUPPORTED_REASONS = {
-    "udf": "it is a UDF image with no ISO 9660 tree, and this tool reads ISO 9660 and FAT",
-    "vhd": "a virtual disk holds a partitioned volume, usually NTFS, which this tool does not read",
-    "vhdx": "a virtual disk holds a partitioned volume, usually NTFS, which this tool does not read",
-}
 
 FINDING_KEY = "archive_member"
 
@@ -587,7 +579,7 @@ class ArchiveExtractor(RandomAccessExtractor):
         if not config_bool(config, "archive_recursion", True):
             return False
         family = ctx.get("family")
-        return (family in ARCHIVE_FAMILIES or family in UNSUPPORTED_FAMILIES
+        return (family in ARCHIVE_FAMILIES or bool(ctx.get("disk_image"))
                 or ctx.get("container") in ("pyinstaller", "msi") or bool(ctx.get("resource_archives"))
                 or bool(ctx.get("embedded_programs")) or bool(ctx.get("written_files"))
                 or bool(ctx.get("overlay_archives")))
@@ -610,12 +602,6 @@ class ArchiveExtractor(RandomAccessExtractor):
             "truncated": False,
         }
 
-        if family in UNSUPPORTED_FAMILIES:
-            data["parse_errors"].append(
-                f"{family}: recognised but not opened, because "
-                f"{_UNSUPPORTED_REASONS[family]}")
-            return data
-
         if depth >= budget.max_depth:
             budget.note(f"depth limit of {budget.max_depth} reached")
             data["too_deep"] = True
@@ -632,7 +618,12 @@ class ArchiveExtractor(RandomAccessExtractor):
                 "and not unpacked")
 
         try:
-            if family == "zip":
+            if ctx.get("disk_image"):
+                # Something else by how it starts, and a disk image to Windows.
+                self._disk(path, ctx["disk_image"], Path(staging) if staging else None, budget, data)
+            if data["truncated"]:
+                pass
+            elif family == "zip":
                 self._zip(self._whole(None, data) or self._cut_zip(data) or path,
                           Path(staging) if staging else None, budget, data)
             elif family == "gzip":
@@ -686,9 +677,9 @@ class ArchiveExtractor(RandomAccessExtractor):
                                               "programs"):
                         data["format"] = "text"
                     self._written_files(ctx, Path(staging) if staging else None, budget, data)
-            elif family in disk.READERS:
+            elif family in vdisk.KINDS:
                 self._disk(path, family, Path(staging) if staging else None, budget, data)
-            else:
+            elif family == "tar":
                 self._tar(path, Path(staging) if staging else None, budget, data)
         except Exception as exc:
             # A container that will not open is a fact about the sample, not a
@@ -1111,40 +1102,56 @@ class ArchiveExtractor(RandomAccessExtractor):
         if text:
             self._text(prefix + "archive settings.txt", text, staging, budget, data)
 
-    def _disk(self, path: Path, family: str, staging: Path | None, budget: Budget,
+    def _disk(self, path: Path, kind: str, staging: Path | None, budget: Budget,
               data: dict[str, Any]) -> None:
-        """An ISO 9660 or FAT image, read by `disk.py` through one handle.
+        """A disk image of any kind, read by `vdisk.py` through one handle.
 
-        The image says where every member is; `disk.py` checks each offset
-        against the image and `ExtentReader` cannot read outside it. The
-        hidden flag is kept, because which files Explorer shows is the
-        point of the shape below.
+        The image says where every member is; each offset is checked against
+        the image and `ExtentReader` cannot read outside it. The hidden flag
+        is kept, because which files Explorer shows is the point of the shape
+        `_disk_findings` looks for.
         """
+        data["disk_image"] = kind
         size = path.stat().st_size
         extents = data.setdefault("_member_extents", [])
         with path.open("rb") as image:
-            def read(offset: int, length: int) -> bytes:
-                image.seek(offset)
-                return image.read(max(0, length))
+            read = _reader(image)
             found, stopped = [], False
-            for member in _until_it_breaks(
-                    disk.READERS[family](read, size, data["parse_errors"]), data):
-                if budget.out_of_time() or not budget.take_listing():
+            for member in _until_it_breaks(vdisk.members(kind, read, size, data["parse_errors"]), data):
+                # Listed to the end before any is opened, so that what runs is
+                # opened first wherever it is: a thousand texts in front of a
+                # program were all there was to see of a disk (v0.7.52).
+                if budget.out_of_time() or len(found) >= _MOST_ON_DISK:
                     stopped = True
                     break
                 found.append(member)
             for member in _Queue(found, budget, data):
+                if not budget.take_listing():
+                    data["truncated"] = True
+                    break
                 data["member_count"] += 1
                 entry = {
                     "name": _display(member.name),
                     "declared_size": member.size,
                     "compressed_size": None,
-                    "encrypted": False,
+                    "encrypted": member.encrypted,
                     "hidden": member.hidden,
                 }
-                extents.extend(member.extents)
-                self._stage(disk.ExtentReader(image, member.extents, size),
-                            member.name, entry, staging, budget, data)
+                if member.unshown:
+                    entry["not_shown"] = True
+                extents.extend((start, length) for start, length in member.extents if start != disk.HOLE)
+                if member.encrypted:
+                    data["encrypted_members"] += 1
+                    entry["staged"] = False
+                    data["entries"].append(entry)
+                    continue
+                place = member.name
+                if member.of:
+                    # A stream of a file, which has a name like `a.txt:b.exe`.
+                    place = f"{member.of} stream/{re.split(r'[:/]', member.name)[-1] or 'stream'}"
+                self._stage(member.unpack(read) if member.unpack else
+                            disk.ExtentReader(image, member.extents, size),
+                            place, entry, staging, budget, data)
                 if data["truncated"] or budget.out_of_time():
                     data["truncated"] = True
                     return
@@ -2017,6 +2024,13 @@ class ArchiveExtractor(RandomAccessExtractor):
 _LURE_EXTENSIONS = (".lnk",)
 
 
+#: Files of a disk image that are listed, of which the budget opens a part.
+_MOST_ON_DISK = 500_000
+_WINDOWS_OWN = re.compile(
+    r"(?i)(?:partition \d+/)?(?:system volume information/(?:wpsettings\.dat|indexervolumeguid|tracking\.log)"
+    r"|\$recycle\.bin/(?:s-[\d-]+/)?desktop\.ini)")
+
+
 def _disk_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, Any]]:
     """What a disk image shows and what it hides.
 
@@ -2024,10 +2038,11 @@ def _disk_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, Any]]
     is the visible file, and what it starts sits beside it with the hidden
     flag set, so a person who mounts the image sees one icon and opens it.
     """
-    if data.get("format") not in disk.READERS:
+    if not data.get("disk_image"):
         return []
     entries = data.get("entries") or []
-    hidden = [e for e in entries if e.get("hidden")]
+    # Not what Windows itself hides on every disk it formats.
+    hidden = [e for e in entries if e.get("hidden") and not _WINDOWS_OWN.fullmatch(str(e.get("name") or ""))]
     visible = [e for e in entries if not e.get("hidden")]
     lures = [e for e in visible
              if str(e.get("name") or "").lower().endswith(_LURE_EXTENSIONS)]

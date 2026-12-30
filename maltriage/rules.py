@@ -7,6 +7,7 @@ and match context carries offsets and never the matched bytes.
 """
 
 from __future__ import annotations
+import bisect
 import logging
 import time
 from pathlib import Path
@@ -427,6 +428,22 @@ def _lower(match: dict[str, Any]) -> None:
         match["severity"] = "low"
 
 
+def _joined(extents: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """(start, end) of each stretch, in order and without overlaps."""
+    out: list[tuple[int, int]] = []
+    for start, length in sorted(extents):
+        if out and start <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], start + length))
+        else:
+            out.append((start, start + length))
+    return out
+
+
+def _inside(offset: int, stretches: list[tuple[int, int]]) -> bool:
+    at = bisect.bisect_right(stretches, (offset, 1 << 63)) - 1
+    return at >= 0 and offset < stretches[at][1]
+
+
 def _place(match: dict[str, Any], ctx: dict[str, Any]) -> None:
     """Where a match is, when that changes what it means.
 
@@ -447,8 +464,14 @@ def _place(match: dict[str, Any], ctx: dict[str, Any]) -> None:
         _lower(match)
         return
     extents = ctx.get("member_extents") or []
-    offsets = [offset for string in match.get("strings") or [] for offset in string["offsets"]]
-    if extents and offsets and all(any(start <= offset < start + length
-                                       for start, length in extents) for offset in offsets):
+    if not extents:
+        return
+    # Two or three bytes are anywhere in a large file. Where the longer strings
+    # of a rule are is where it matched, when it has any (v0.7.52).
+    found = [(length, offset) for string in match.get("strings") or []
+             for offset, length in zip(string["offsets"], string.get("lengths") or [0] * len(string["offsets"]))]
+    offsets = [offset for length, offset in found if length >= 4] or [offset for _, offset in found]
+    stretches = _joined(extents)
+    if offsets and all(_inside(offset, stretches) for offset in offsets):
         match["inside_members"] = True
         _lower(match)
