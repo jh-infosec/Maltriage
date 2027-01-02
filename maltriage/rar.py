@@ -20,13 +20,15 @@ been used against the person who opens one:
                  beside this one (`volumes.py`). What goes on in one that is not
                  there is read as far as it goes, and that is said
 
-What is encrypted is counted. A header whose checksum does not hold is read
+What is encrypted is read when a password came with it (`passwords.py`), and
+counted when none did. A header whose checksum does not hold is read
 all the same, as WinRAR does, and said.
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import io
 import re
 import struct
@@ -34,7 +36,8 @@ import zlib
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Iterator
 
-from . import rarlz, zips
+from . import locks, rarlz, zips
+from .passwords import Finder
 
 MARK_4 = b"Rar!\x1a\x07\x00"
 MARK_5 = b"Rar!\x1a\x07\x01\x00"
@@ -43,6 +46,8 @@ _MOST_BLOCKS = 100_000
 _MOST_HEADER = 2 << 20
 _CHUNK = 1 << 16
 _MOST_COMMENT = 1 << 20
+#: How large a file may be that is unpacked to see whether a password is right.
+_MOST_TRIED = 64 << 20
 
 
 #: Which of our methods reads what a version of RAR packed.
@@ -51,6 +56,17 @@ _VERSIONS = {20: 2, 26: 2, 29: 3, 36: 3}
 
 class Encrypted(ValueError):
     """The names are encrypted too."""
+
+
+@dataclass
+class Lock:
+    """What one file is encrypted with."""
+
+    salt: bytes
+    start: bytes = b""          # of the chain; RAR 3 makes it with the key
+    power: int = 0
+    check: bytes = b""          # tells a wrong password
+    mixed: bool = False         # its checksums are mixed with the password
 
 
 @dataclass
@@ -66,6 +82,9 @@ class Member:
     window: int = 1 << 20
     solid: bool = False             # goes on from the file before
     encrypted: bool = False
+    lock: Lock | None = None
+    key: tuple[bytes, bytes] | None = None      # and where its chain begins
+    sums: bytes | None = None                   # the key of its checksums
     is_directory: bool = False
     link: str | None = None         # what kind of link
     stream: bool = False            # an alternate data stream
@@ -133,8 +152,13 @@ def _name_4(raw: bytes, flags: int) -> str:
 class Archive:
     """What a RAR says is in it. `handle` begins at its mark."""
 
-    def __init__(self, handle: Any):
+    def __init__(self, handle: Any, finder: Finder | None = None):
         self._handle, self._size = handle, handle.seek(0, 2)
+        self._finder = finder
+        self._password: str | None = None
+        #: What its headers are encrypted with, and the keys made so far.
+        self._headers: Lock | None = None
+        self._keys: dict[tuple[str, bytes, int], Any] = {}
         self.members: list[Member] = []
         self.comments: list[Member] = []
         self.notes: list[str] = []
@@ -182,13 +206,15 @@ class Archive:
 
     def _block_4(self, at: int) -> int:
         """Where the next block is, or 0 after the last."""
-        head = self._read(at, 7)
+        block, after = self._locked_4(at) if self._headers else (b"", 0)
+        head = block[:7] if self._headers else self._read(at, 7)
         if not head:
             return 0
         crc, kind, flags, size = struct.unpack("<HBHH", head)
         if size < 7:
             raise ValueError("a block that cannot be")
-        block = self._read(at, size)
+        if not self._headers:
+            block, after = self._read(at, size), at + size
         if len(block) < size:
             raise ValueError("a block that is cut short")
         if not 0x72 <= kind <= 0x7B:
@@ -212,14 +238,49 @@ class Archive:
                         "CMT", unpacked, own - 13, at + 26, method=method - 0x30,
                         version=_VERSIONS.get(version, 0)))
             if flags & 0x80:
-                raise Encrypted("the archive's headers are encrypted")
+                self._headers = Lock(b"")
+                if self._find(lambda word: self._reads_4(word, at + size)) is None:
+                    raise Encrypted("the archive's headers are encrypted")
             return at + size
         extra = 0
         if flags & 0x8000 or kind in (0x74, 0x7A):
             extra = struct.unpack_from("<I", block, 7)[0]
             if kind in (0x74, 0x7A):
-                extra = self._file_4(block, kind, flags, at + size)
-        return at + size + extra
+                extra = self._file_4(block, kind, flags, after)
+        return after + extra
+
+    def _find(self, opens: Callable[[str], bool]) -> str | None:
+        self._password = self._finder.find(opens) if self._finder else None
+        return self._password
+
+    def _key(self, password: str, lock: Lock) -> tuple[bytes, bytes]:
+        """(the key, where the chain begins)"""
+        known = (password, lock.salt, lock.power)
+        if known not in self._keys:
+            if len(self._keys) > 64:
+                self._keys.clear()
+            self._keys[known] = (locks.rar5_key(*known) if self.version == 5 else
+                                 locks.rar3_key(password, lock.salt))
+        made = self._keys[known]
+        return (made, lock.start) if self.version == 5 else made
+
+    def _locked_4(self, at: int, password: str | None = None) -> tuple[bytes, int]:
+        """(an encrypted header, where what is behind it starts). Each has its
+        own salt in front."""
+        salt, first = self._read(at, 8), self._read(at + 8, 16)
+        if self._finder is not None and self._finder.stop():
+            raise ValueError("no time left")
+        if len(first) < 16:
+            return b"", at
+        key, start = self._key(password or self._password or "", Lock(salt))
+        size = struct.unpack_from("<H", locks.aes.chained(key, start, first), 5)[0]
+        whole = size + 15 & ~15
+        return locks.aes.chained(key, start, self._read(at + 8, whole))[:size], at + 8 + whole
+
+    def _reads_4(self, password: str, at: int) -> bool:
+        block, _ = self._locked_4(at, password)
+        return len(block) >= 7 and 0x72 <= block[2] <= 0x7B and \
+            zlib.crc32(block[2:]) & 0xFFFF == struct.unpack_from("<H", block)[0]
 
     def _file_4(self, block: bytes, kind: int, flags: int, data: int) -> int:
         packed, size, system, crc, _, version, method, length, attributes = \
@@ -240,6 +301,7 @@ class Archive:
             method=method - 0x30, version=_VERSIONS.get(version, 0),
             window=0x10000 << (flags >> 5 & 7), solid=bool(flags & 0x10),
             encrypted=bool(flags & 0x04), is_directory=is_directory or unix == 4,
+            lock=Lock(block[where + length:where + length + 8] if flags & 0x400 else b"") if flags & 0x04 else None,
             link="symbolic" if unix == 10 else None,
             begins_before=bool(flags & 0x01), goes_on=bool(flags & 0x02))
         if not 0 <= member.method <= 5:
@@ -264,13 +326,16 @@ class Archive:
     # ---------------------------------------------------------------- RAR 5
 
     def _block_5(self, at: int) -> int:
-        head = self._read(at, 14)
+        block, after = self._locked_5(at) if self._headers else (b"", 0)
+        head = block if self._headers else self._read(at, 14)
         if not head:
             return 0
         size, begins = _vint(head, 4)
         if not 2 <= size <= _MOST_HEADER:
             raise ValueError("a block that cannot be")
-        block = self._read(at, begins + size)
+        if not self._headers:
+            block = self._read(at, begins + size)
+            after = at + len(block)
         if len(block) < begins + size:
             raise ValueError("a block that is cut short")
         if zlib.crc32(block[4:]) != struct.unpack_from("<I", block)[0]:
@@ -284,9 +349,12 @@ class Archive:
                 raise ValueError("a block that cannot be")
         if flags & 2:
             packed, cursor = _vint(block, cursor)
-        data = at + len(block)
+        data = after
         if kind == 4:
-            raise Encrypted("the archive's headers are encrypted")
+            self._headers = self._lock_5(block[cursor:], chain=False)
+            if self._headers is None or self._find(lambda word: self._reads_5(word, data)) is None:
+                raise Encrypted("the archive's headers are encrypted")
+            return data
         if kind == 5:
             self.another = bool(_vint(block, cursor)[0] & 1)
             return 0
@@ -298,6 +366,101 @@ class Archive:
             about = dict(self._records(block, len(block) - extra)) if extra else {}
             self._file_5(block, cursor, kind, flags, packed, data, about)
         return data + packed
+
+    @staticmethod
+    def _lock_5(record: bytes, chain: bool = True) -> Lock | None:
+        """What a header says about the encryption of a file, or of all headers
+        after it."""
+        try:
+            version, at = _vint(record, 0)
+            flags, at = _vint(record, at)
+        except ValueError:
+            return None
+        power, salt = record[at] if at < len(record) else 99, record[at + 1:at + 17]
+        at += 17
+        start = record[at:at + 16] if chain else b""
+        at += 16 if chain else 0
+        check = record[at:at + 8] if flags & 1 else b""
+        if check and hashlib.sha256(check).digest()[:4] != record[at + 8:at + 12]:
+            check = b""             # damaged, and WinRAR goes on without it
+        if version or power > locks.MOST_POWER or len(salt) < 16 or chain and len(start) < 16:
+            return None
+        return Lock(salt, start, power, check, bool(flags & 2) and chain)
+
+    def _locked_5(self, at: int, password: str | None = None) -> tuple[bytes, int]:
+        """The same as for RAR 4. Here the chain's beginning is in front."""
+        start, first = self._read(at, 16), self._read(at + 16, 16)
+        if len(first) < 16 or self._headers is None:
+            return b"", at
+        key, _ = self._key(password or self._password or "", self._headers)
+        size, begins = _vint(locks.aes.chained(key, start, first), 4)
+        if not 2 <= size <= _MOST_HEADER:
+            raise ValueError("a block that cannot be")
+        whole = begins + size + 15 & ~15
+        return locks.aes.chained(key, start, self._read(at + 16, whole))[:begins + size], at + 16 + whole
+
+    def _reads_5(self, password: str, at: int) -> bool:
+        lock = self._headers
+        if lock is None or lock.check and locks.rar5_check(password, lock.salt, lock.power) != lock.check:
+            return False
+        try:
+            block, _ = self._locked_5(at, password)
+        except ValueError:
+            return False
+        return len(block) > 6 and zlib.crc32(block[4:]) == struct.unpack_from("<I", block)[0]
+
+    def unlock(self, stop: Callable[[], bool]) -> bool:
+        """Look for the password of the files that are encrypted. RAR 5 has
+        something to check one with; before, a file is unpacked, and the
+        smallest is taken that does not go on from another."""
+        shut = [m for m in self.members if m.encrypted and not m.is_directory]
+        if self._finder is None or not any(m.lock for m in shut):
+            return False
+        for member in sorted((m for m in shut if m.lock and m.packed and not m.begins_before),
+                             key=lambda m: (not (m.lock and m.lock.check), m.solid, m.packed))[:3]:
+            lock = member.lock
+            if lock is None or member.version == 2:
+                continue
+
+            def opens(word: str, member: Member = member, lock: Lock = lock) -> bool:
+                if lock.check and self.version == 5:
+                    return locks.rar5_check(word, lock.salt, lock.power) == lock.check
+                if member.solid or member.size > _MOST_TRIED:
+                    return False
+                self._give(member, word)
+                content = next((c for _, c in self.contents(lambda m: m is member, stop)), None)
+                try:
+                    while content is not None and content.read(_CHUNK):
+                        pass
+                except (ValueError, EOFError, TimeoutError):
+                    return False
+                finally:
+                    member.key = None
+                return content is not None and content.sound is True
+            word = self._finder.find(opens)
+            if word is not None:
+                for one in shut:
+                    # A salt of its own for each costs a key for each.
+                    if stop():
+                        break
+                    if one.lock and (not one.lock.check or one.lock.salt == lock.salt
+                                     or locks.rar5_check(word, one.lock.salt, one.lock.power) == one.lock.check):
+                        self._give(one, word)
+                for one in self.comments:
+                    if one.lock:
+                        self._give(one, word)
+                return True
+        return False
+
+    def _give(self, member: Member, word: str) -> None:
+        if member.lock and member.version != 2:
+            self._password = word
+            member.key = self._key(word, member.lock)
+            if member.lock.mixed:
+                known = (word, member.lock.salt, -member.lock.power - 1)
+                if known not in self._keys:
+                    self._keys[known] = locks.rar5_sums(word, member.lock.salt, member.lock.power)
+                member.sums = self._keys[known]
 
     @staticmethod
     def _records(block: bytes, at: int) -> Iterator[tuple[int, bytes]]:
@@ -331,6 +494,7 @@ class Archive:
             method=packing >> 7 & 7, window=window, solid=bool(packing & 64),
             version={0: 5, 1: 5 if packing & 0x100000 else 7}.get(version, 0),
             encrypted=1 in about, is_directory=bool(about_file & 1),
+            lock=self._lock_5(about[1]) if 1 in about else None,
             begins_before=bool(flags & 8), goes_on=bool(flags & 16))
         checksum = about.get(2, b"")
         if checksum[:1] == b"\0" and len(checksum) >= 33:
@@ -365,7 +529,7 @@ class Archive:
                 break
             for handle in find(read + 1):
                 try:
-                    after = Archive(handle)
+                    after = Archive(handle, self._finder)
                 except (ValueError, struct.error, IndexError, OSError):
                     continue
                 if self._takes(after, last, open_):
@@ -383,6 +547,8 @@ class Archive:
                         open_.goes_on = member.goes_on
                         # What is said last is about all of it.
                         open_.crc, open_.blake = member.crc, member.blake
+                        if open_.lock and member.lock:
+                            open_.lock.mixed = member.lock.mixed
                         open_ = None
                 elif first:
                     member.source = after
@@ -406,9 +572,9 @@ class Archive:
     # ----------------------------------------------------------- the content
 
     def extents(self, base: int) -> list[tuple[int, int]]:
-        """Where the packed data is of what is not encrypted."""
+        """Where the packed data is of what can be read."""
         return [(base + m.offset, base + m.offset + m.packed) for m in self.members
-                if m.packed and not m.encrypted]
+                if m.packed and (m.key or not m.encrypted)]
 
     def _take(self, member: Member) -> Callable[[], bytes]:
         packed = member.packed - sum(size for _, _, size in member.more)
@@ -422,12 +588,17 @@ class Archive:
             piece = archive._read(at, min(left, _CHUNK)) if left else b""
             at, left = at + len(piece), left - len(piece)
             return piece
+        if member.key:
+            # One chain through all volumes: a block may begin in one and end in
+            # the next.
+            pieces = locks.chained(*member.key, iter(take, b""))
+            return lambda: next(pieces, b"")
         return take
 
     @staticmethod
     def readable(member: Member) -> bool:
         """Whether there is something of this one here to read."""
-        return not (member.encrypted or member.is_directory or member.link
+        return not (member.encrypted and not member.key or member.is_directory or member.link
                     or member.begins_before or not (member.size or member.unknown))
 
     def contents(self, wanted: Callable[[Member], bool], stop: Callable[[], bool]
@@ -460,7 +631,7 @@ class Archive:
                     failed = rarlz.Unknown("packed by a method older than RAR 2 or newer than RAR 7")
                 if not failed and family == 2 and member.unknown:
                     failed = ValueError("a file of RAR 2 without its size")
-                if not failed and member.encrypted:
+                if not failed and member.encrypted and not member.key:
                     failed = ValueError("it goes on from a file that is encrypted")
                 if not failed and member.begins_before:
                     failed = ValueError("it goes on from a file in another volume")
@@ -489,7 +660,7 @@ class Archive:
     def comment(self, stop: Callable[[], bool]) -> bytes:
         """The archive's comment, and in one that unpacks itself its script."""
         for member in self.comments:
-            if member.encrypted or not member.packed:
+            if member.encrypted and not member.key or not member.packed:
                 continue
             pieces = iter(self._take(member), b"")
             if member.method:
@@ -576,10 +747,12 @@ class Content(io.RawIOBase):
                 if self._blake:
                     self._blake.update(piece)
             if not self._left and not self._member.goes_on:
+                sums = self._member.sums
                 if self._blake:
-                    self.sound = self._blake.digest() == self._member.blake
+                    made = self._blake.digest()
+                    self.sound = (hmac.new(sums, made, "sha256").digest() if sums else made) == self._member.blake
                 elif self._member.crc is not None:
-                    self.sound = self._crc == self._member.crc
+                    self.sound = (locks.mixed_crc(sums, self._crc) if sums else self._crc) == self._member.crc
             if piece:
                 return piece
         return b""

@@ -29,6 +29,7 @@ import struct
 from typing import Callable
 
 from . import aes
+from .passwords import Finder
 
 EXCEL, POWERPOINT = "VelvetSweatshop", "/01Hannes Ruescher/01"
 #: What XOR makes of Excel's, worked out beforehand: the key and the check in
@@ -127,7 +128,7 @@ def _agile(info: bytes, body: bytes, password: bytes) -> bytes | None:
     return aes.xor(aes.decrypted(key[:size_of_key], packed), bytes(before))[:size]
 
 
-def package(info: bytes, body: bytes) -> bytes | None:
+def package(info: bytes, body: bytes, finder: Finder | None = None) -> bytes | None:
     """The document in an `EncryptedPackage`, or `None` when it has another
     password. `info` is the `EncryptionInfo` beside it."""
     if len(info) < 32 or len(body) < 24:
@@ -147,7 +148,14 @@ def package(info: bytes, body: bytes) -> bytes | None:
             raise NotOpened("its description of how it is encrypted does not hold") from None
         if opened is not None:
             return opened
-    return None
+    got: list[bytes] = []
+
+    def opens(word: str) -> bool:
+        opened = how(info, body, word.encode("utf-16-le", "surrogatepass"))
+        if opened is not None:
+            got.append(opened)
+        return opened is not None
+    return got[0] if finder is not None and finder.find(opens) is not None else None
 
 
 # A workbook.
@@ -220,7 +228,7 @@ def _key_maker(how: bytes, password: bytes) -> Callable[[int], bytes] | None:
     return keys if digest(opened[:16]).digest() == opened[16:] else None
 
 
-def workbook(book: bytes) -> bytes | None:
+def workbook(book: bytes, finder: Finder | None = None) -> bytes | None:
     """The `Workbook` stream as it would be without encryption, of the same
     size, or `None` when it has another password."""
     first = next(((at, size) for kind, at, size in _records(book[:65536]) if kind == _FILEPASS), None)
@@ -244,6 +252,9 @@ def workbook(book: bytes) -> bytes | None:
     else:
         try:
             keys = _key_maker(how, EXCEL.encode("utf-16-le"))
+            if keys is None and finder is not None:
+                word = finder.find(lambda word: _key_maker(how, word.encode("utf-16-le", "surrogatepass")) is not None)
+                keys = _key_maker(how, word.encode("utf-16-le", "surrogatepass")) if word is not None else None
         except struct.error:
             raise NotOpened("what it is encrypted with is cut off") from None
         if keys is None:

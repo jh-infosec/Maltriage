@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from typing import Iterator
 
 from . import ole, ppt, unlock
+from .passwords import Finder
 
 _MOST_CARRIED, _MOST_BYTES = 1024, 256 << 20
 _ATTACHED = re.compile(r"(?i)^(.*__attach_version1\.0_#[0-9a-f]{8})/__substg1\.0_37010102$")
@@ -33,6 +34,7 @@ _ATTACHED = re.compile(r"(?i)^(.*__attach_version1\.0_#[0-9a-f]{8})/__substg1\.0
 #: of one, and what kind of file it says it is.
 _NAMES = ("3707001f", "3707001e", "3704001f", "3704001e", "3001001f", "3001001e")
 _KINDS = ("3703001f", "3703001e")
+_SAID = ("0037001f", "0037001e", "1000001f", "1000001e", "10130102", "1013001e", "1013001f")
 _MAGIC = {b"PK\x03\x04": ".zip", ole.OLE_MAGIC[:4]: ".ole", b"%PDF": ".pdf", b"{\\rt": ".rtf", b"MZ": ".exe"}
 
 
@@ -151,7 +153,7 @@ def _message(document: Document) -> Iterator[tuple[str, dict]]:
         yield said(_NAMES) or f"attachment {number}{said(_KINDS)}", entry
 
 
-def carried(document: Document) -> Iterator[Carried]:
+def carried(document: Document, finder: Finder | None = None) -> Iterator[Carried]:
     """Every file in the document, one at a time."""
     count, room = 0, _MOST_BYTES
     top = {path.lower(): entry for path, entry in document.streams.items() if "/" not in path}
@@ -169,7 +171,7 @@ def carried(document: Document) -> Iterator[Carried]:
     if "encryptedpackage" in top and "encryptioninfo" in top:
         got = content(top["encryptedpackage"])
         if got:
-            opened = unlock.package(document.named("EncryptionInfo"), got[0])
+            opened = unlock.package(document.named("EncryptionInfo"), got[0], finder)
             if opened is not None:
                 yield Carried("decrypted document", "decrypted", opened, got[1])
         return
@@ -178,7 +180,7 @@ def carried(document: Document) -> Iterator[Carried]:
         places = document.places(book)
         body = document.read(places)
         if any(kind == unlock._FILEPASS for kind, _, _ in unlock._records(body[:65536])):
-            opened = unlock.workbook(body)
+            opened = unlock.workbook(body, finder)
             if opened is not None:
                 # The same file, with that stream as it would be without.
                 whole = bytearray(document.compound.data[:])
@@ -241,17 +243,24 @@ class Outline:
     places: list[tuple[int, int]] = field(default_factory=list)
     shut: str = ""
     kept: list[Carried] | None = field(default_factory=list)
+    #: What a message says: its subject, and its text in two forms.
+    said: list[str] = field(default_factory=list)
+    finder: Finder | None = None
 
 
-def outline(data, most_entries: int) -> Outline:
-    out = Outline()
+def outline(data, most_entries: int, finder: Finder | None = None) -> Outline:
+    out = Outline(finder=finder)
     try:
         document = Document(data, most_entries)
     except ole.OleFormatError:
         return out              # the reader of the document says why
     size = 0
     try:
-        for one in carried(document):
+        for tag in _SAID:
+            raw = document.named(f"__substg1.0_{tag}")[:1 << 20]
+            if raw:
+                out.said.append(raw.decode("utf-16-le", "replace") if tag.endswith("f") else raw.decode("utf-8", "replace"))
+        for one in carried(document, finder):
             out.some = True
             out.places += one.places
             size += len(one.content)

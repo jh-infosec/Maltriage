@@ -570,6 +570,8 @@ class OleExtractor(RandomAccessExtractor):
         # which kinds of file it expects its match in.
         ctx["ole_kind"] = described.get("kind")
         described["opens_by_itself"] = bool(ctx.get("opens_by_itself"))
+        if ctx.get("password_was"):
+            described["password_was"] = ctx["password_was"]
         return described
 
     def findings(self, data: dict[str, Any], config: dict[str, Any]) -> list[dict[str, Any]]:
@@ -652,7 +654,12 @@ class OleExtractor(RandomAccessExtractor):
         out.extend(equation.findings(self.name, data.get("equations") or {}))
         out.extend(xlm.findings(self.name, data.get("xlm") or {}))
 
-        if data.get("opens_by_itself"):
+        if data.get("password_was"):
+            out.append(mk_finding(
+                self.name, "ole_password_given",
+                f"the document is encrypted, and was opened with a password that was {data['password_was']}; "
+                "what is in it was decrypted and examined", "low"))
+        elif data.get("opens_by_itself"):
             # Excel does this to workbooks whose structure is protected, so it
             # says little, and what is inside was analysed.
             out.append(mk_finding(

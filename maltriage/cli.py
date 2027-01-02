@@ -273,14 +273,15 @@ def cmd_scan(args: argparse.Namespace) -> int:
             print(f"{APP_NAME}: {problem}", file=sys.stderr)
             return EXIT_USAGE
 
+    config = {**DEFAULT_CONFIG, "archive_passwords": args.password} if args.password else None
     target = args.target
     if target.is_file():
-        report = parallel.attempt(target)
+        report = parallel.attempt(target, config)
         if isinstance(report, OSError):
             raise report
         reports = [report]
     elif target.is_dir():
-        reports = analyse_directory(target, recursive=args.recursive,
+        reports = analyse_directory(target, recursive=args.recursive, config=config,
                                     jobs=parallel.jobs_from(args.jobs))
     else:
         print(f"{APP_NAME}: no such file or directory: {target}", file=sys.stderr)
@@ -536,6 +537,10 @@ def build_parser() -> argparse.ArgumentParser:
                            "never extraction output and never the path")
     scan.add_argument("--known-good", type=Path, metavar="PATH",
                       help="a file of SHA-256 hashes, one per line, naming files that should not fail a build. They are still analysed in full and every finding is still reported; what changes is the gate. A corpus manifest is accepted too")
+    scan.add_argument("--password", action="append", default=[], metavar="WORD",
+                      help="a password to try on encrypted archives and documents. May be "
+                           "given more than once. Those that come with a file, in the message "
+                           "it is attached to for one, are tried without this. It is in no report")
     scan.add_argument("-j", "--jobs", type=_jobs, default=1, metavar="N", help=_JOBS_HELP)
     scan.add_argument("-q", "--quiet", action="store_true", help="suppress human output")
     scan.add_argument("-v", "--verbose", action="store_true")

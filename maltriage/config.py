@@ -450,6 +450,10 @@ DEFAULT_CONFIG = {
     # single call into zlib that never returns is still unbounded, and that is
     # said out loud rather than implied.
     "archive_max_seconds": 60,
+    # Seconds of those that may go into trying the passwords that came with a
+    # file, and passwords to try before any of them (`--password`).
+    "archive_password_seconds": 20,
+    "archive_passwords": [],
 
     # What counts as a decompression bomb. The ratio is measured from bytes
     # actually written over bytes the container occupies, never from the sizes
@@ -726,6 +730,7 @@ def validate_config(config):
     check_int("archive_max_total_bytes")
     check_int("archive_max_member_bytes")
     check_int("archive_max_seconds")
+    check_int("archive_password_seconds")
     check_int("archive_ratio_floor_bytes")
     check_int("archive_max_ratio")
     check_str("archive_staging_dir")

@@ -372,7 +372,8 @@ which is the third kind doing what it was added for.
 - [x] Equation Editor objects, and those that do not fit *(v0.7.53)*
 - [ ] Documents kept inside a document as storages of it, and the streams that Visio packs
 - [x] Mail kept as text (`.eml`), saved pages (`.mht`), `winmail.dat`, and macros in `ActiveMime` *(v0.7.54)*
-- [ ] Archives with a password that the message gives
+- [x] Archives and documents with a password that comes with them: ZIP, 7z, RAR 3 to 7, Office *(v0.7.55)*
+- [ ] PDFs with a password, and passwords shown in a picture
 - [x] External relationships *(v0.5.16)* and DDE fields and links *(v0.5.18)*
 
 **Part of this arrived early, and the reason is worth keeping.** v0.5.10

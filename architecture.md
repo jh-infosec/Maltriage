@@ -200,15 +200,15 @@ plus the names everything imports:
 | `written.py` | 446 | files written as text in a script, a page or a document part: read back, named by what they are, and handed to the archive extractor as members |
 | `folding.py` | 338 | what a script says once its strings are put back together: joined, unescaped, un-reversed and decoded by fixed rewritings, never run |
 | `tables.py` | 275 | JavaScript whose strings are in a shuffled table, plain, in base64 or under RC4: put back where they are used |
-| `sevenzip.py` | 696 | 7z archives: the list of files, the streams, and every filter 7-Zip has for programs |
+| `sevenzip.py` | 757 | 7z archives: the list of files, the streams, and every filter 7-Zip has for programs |
 | `inflate64.py` | 198 | Deflate64, which Windows opens in a ZIP and `zlib` does not |
 | `installers.py` | 478 | how much of a program's appended data an installer's or archive's own structure accounts for |
 | `strings.py` | 878 | ASCII and UTF-16 extraction, IOCs, the run scanner, and long runs read in blocks |
 | `pe.py` | 1685 | PE structure, and `certificate_range` for phase 1 |
 | `elf.py` | 709 | ELF structure |
 | `rules.py` | 477 | YARA compilation and matching |
-| `archives.py` | 2907 | container recursion, and the caps that make it safe |
-| `zips.py` | 456 | ZIP and gzip read as a program that extracts them would: one member at a time, past damage, and the files a ZIP's directory leaves out |
+| `archives.py` | 3002 | container recursion, and the caps that make it safe |
+| `zips.py` | 585 | ZIP and gzip read as a program that extracts them would: one member at a time, past damage, and the files a ZIP's directory leaves out |
 | `icon.py` | 49 | the frames a Windows icon declares, checked against the file before its weak magic counts |
 | `rtf.py` | 361 | objects embedded in RTF: the hex read through what Word skips, the OLE1 header, Packager's file |
 | `onenote.py` | 240 | files embedded in a OneNote section: each data store object, and the extension its declaration gives it |
@@ -222,14 +222,16 @@ plus the names everything imports:
 | `ntfs.py` | 484 | NTFS volumes from their table: files in pieces, packed ones, named streams |
 | `wof.py` | 165 | files Windows packed for itself on NTFS, in XPRESS or LZX |
 | `exfat.py` | 114 | exFAT volumes |
-| `ole.py` | 669 | OLE2 compound file structure: the chain walker, the directory tree, and stream reads |
+| `ole.py` | 676 | OLE2 compound file structure: the chain walker, the directory tree, and stream reads |
 | `msdoc.py` | 215 | Word 97-2003 text through the piece table, and the fields in it |
 | `diff.py` | 163 | two corpus runs compared by content, for the `diff` command |
-| `mail.py` | 516 | mail, pages saved in one file, and `ActiveMime`: the parts of a message, read as leniently as mail programs do |
+| `passwords.py` | 207 | the passwords that come with a file, found in what is said around it, and tried within a time |
+| `locks.py` | 163 | what ZIP, 7z and RAR are encrypted with, and how each makes a key of a password |
+| `mail.py` | 526 | mail, pages saved in one file, and `ActiveMime`: the parts of a message, read as leniently as mail programs do |
 | `tnef.py` | 133 | the attachments in Outlook's `winmail.dat` |
-| `office.py` | 264 | the files in an old Office document or Outlook message, and the document itself when Office opens it by itself |
-| `unlock.py` | 258 | documents encrypted with a password that Office tries on its own: agile, standard, RC4 and XOR |
-| `aes.py` | 112 | AES decryption in plain Python, a whole buffer at a time |
+| `office.py` | 273 | the files in an old Office document or Outlook message, and the document itself when Office opens it by itself |
+| `unlock.py` | 269 | documents encrypted with a password that Office tries on its own: agile, standard, RC4 and XOR |
+| `aes.py` | 147 | AES in plain Python, a whole buffer at a time |
 | `blips.py` | 213 | where the pictures, themes and encrypted streams of a document are, which are random for a reason |
 | `equation.py` | 98 | Equation Editor objects, and those that write past where they are kept |
 | `ppt.py` | 114 | the compound files a `.ppt` keeps inside its presentation stream |

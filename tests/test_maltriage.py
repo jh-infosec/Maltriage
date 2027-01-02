@@ -175,6 +175,21 @@ def _detected_token(length: int) -> str:
     raise AssertionError("no random token was detected in 200 attempts")
 
 
+_SEEDED = random.Random()
+
+
+@pytest.fixture(autouse=True)
+def _seed_the_bytes(request):
+    """Random bytes that are the same in every run and on every computer. With
+    fresh ones a test failed once in 500 runs, when they began like a signature
+    does, and that stopped a release (v0.7.53)."""
+    _SEEDED.seed(os.environ.get("MALTRIAGE_TEST_SEED", "") + request.node.name)
+
+
+def _seeded_bytes(size):
+    return _SEEDED.randbytes(size)
+
+
 @pytest.fixture
 def write(tmp_path):
     def _write(name, content):
@@ -231,7 +246,7 @@ def test_shannon_uniform_bytes_is_zero():
 
 
 def test_shannon_random_bytes_approaches_eight():
-    assert shannon(os.urandom(65536)) > 7.9
+    assert shannon(_seeded_bytes(65536)) > 7.9
 
 
 def test_shannon_empty_is_zero():
@@ -240,14 +255,14 @@ def test_shannon_empty_is_zero():
 
 def test_entropy_hotspot_detected(write):
     """Low-entropy file with a random blob inside: the packed-stub shape."""
-    content = b"A" * 200_000 + os.urandom(40_000) + b"A" * 200_000
+    content = b"A" * 200_000 + _seeded_bytes(40_000) + b"A" * 200_000
     report = analyse(write("hotspot.bin", content))
     assert "entropy_hotspot" in {f["key"] for f in report.findings}
     assert report.severity == "medium"
 
 
 def test_uniformly_random_file_reports_file_entropy_not_hotspot(write):
-    report = analyse(write("encrypted.bin", os.urandom(200_000)))
+    report = analyse(write("encrypted.bin", _seeded_bytes(200_000)))
     keys = {f["key"] for f in report.findings}
     assert "high_file_entropy" in keys
     assert "entropy_hotspot" not in keys
@@ -264,7 +279,7 @@ def test_flat_file_has_no_entropy_findings(write):
 def test_expected_random_entropy_predicts_measured_randomness(n):
     """The reference must track what random data of that length really scores,
     or ratio thresholds mean nothing at small window sizes."""
-    measured = statistics.mean(shannon(os.urandom(n)) for _ in range(40))
+    measured = statistics.mean(shannon(_seeded_bytes(n)) for _ in range(40))
     predicted = expected_random_entropy(n)
     assert abs(predicted - measured) / measured < 0.03
 
@@ -334,7 +349,7 @@ def test_extension_mismatch_is_high_severity(write):
 # config
 
 def test_a_high_threshold_suppresses_the_finding(write):
-    path = write("encrypted.bin", os.urandom(100_000))
+    path = write("encrypted.bin", _seeded_bytes(100_000))
     report = analyse(path, config={**DEFAULT_CONFIG, "entropy_file_ratio": 1.5})
     assert "high_file_entropy" not in {f["key"] for f in report.findings}
 
@@ -459,7 +474,7 @@ def test_the_bundled_dropper_exercises_the_pe_extractor(tmp_path):
 def test_small_packed_file_is_flagged(write):
     """v0.1.0 blind spot: at a fixed 8192-byte window a 3 KB file produced no
     windows at all, so a dropper-sized packed payload scored `info`."""
-    content = b"\x00" * 1200 + os.urandom(1800)
+    content = b"\x00" * 1200 + _seeded_bytes(1800)
     report = analyse(write("dropper.bin", content))
     entropy = report.data["entropy"]
     assert entropy["window_count"] > 0
@@ -476,7 +491,7 @@ def test_small_packed_file_is_flagged(write):
 def test_tiny_file_reports_no_windows_rather_than_guessing(write):
     """Below roughly 128 bytes there are too few samples for entropy to mean
     anything. Reporting nothing is correct; inventing a score is not."""
-    report = analyse(write("tiny.bin", os.urandom(40)))
+    report = analyse(write("tiny.bin", _seeded_bytes(40)))
     assert report.data["entropy"]["window_count"] == 0
     assert report.data["entropy"]["window_max"] is None
     assert "entropy_hotspot" not in {f["key"] for f in report.findings}
@@ -551,7 +566,7 @@ def test_results_are_independent_of_chunk_size(write, chunk_bytes):
     """Chunk boundaries and entropy window boundaries are unrelated, so the
     accumulator has to split chunks across windows. If it gets that wrong the
     numbers move when the read size changes."""
-    content = b"A" * 40_000 + os.urandom(30_000) + b"B" * 40_000
+    content = b"A" * 40_000 + _seeded_bytes(30_000) + b"B" * 40_000
     path = write("split.bin", content)
 
     reference = analyse(path, config={**DEFAULT_CONFIG, "read_chunk_bytes": 1 << 20})
@@ -566,7 +581,7 @@ def test_results_are_independent_of_chunk_size(write, chunk_bytes):
 def test_results_are_independent_of_header_size(write, header_bytes):
     """The header is the first slice of the same read, and is also fed to the
     stream phase. Change its size and nothing downstream should move."""
-    content = b"MZ" + b"\x00" * 20_000 + os.urandom(20_000)
+    content = b"MZ" + b"\x00" * 20_000 + _seeded_bytes(20_000)
     path = write("h.bin", content)
 
     reference = analyse(path)
@@ -584,8 +599,8 @@ def test_streaming_entropy_matches_a_whole_buffer_calculation(write):
         b"",
         b"\x00" * 10,
         b"hello world " * 900,
-        os.urandom(50_000),
-        b"A" * 30_000 + os.urandom(9_000),
+        _seeded_bytes(50_000),
+        b"A" * 30_000 + _seeded_bytes(9_000),
     ):
         path = write("e.bin", content)
         streamed = analyse(path).data["entropy"]["overall"]
@@ -594,7 +609,7 @@ def test_streaming_entropy_matches_a_whole_buffer_calculation(write):
 
 def test_the_file_is_opened_once_and_read_once(write, monkeypatch):
     """v0.1.1 opened the sample three times and read it in full twice."""
-    path = write("counted.bin", os.urandom(300_000))
+    path = write("counted.bin", _seeded_bytes(300_000))
 
     opens = []
     original = Path.open
@@ -625,8 +640,8 @@ def test_peak_memory_does_not_track_sample_size(write):
     with 60 MB measures the thing the invariant actually claims.
     """
     config = {**DEFAULT_CONFIG, "read_chunk_bytes": 65_536}
-    large = write("large.bin", os.urandom(6_000_000))
-    larger = write("larger.bin", os.urandom(18_000_000))
+    large = write("large.bin", _seeded_bytes(6_000_000))
+    larger = write("larger.bin", _seeded_bytes(18_000_000))
 
     def peak_for(path):
         """The transient memory one run costs, isolated two ways.
@@ -678,7 +693,7 @@ def test_a_failure_mid_stream_drops_only_that_extractor(write):
             return {"chunks": self.seen}
 
     import hashlib
-    content = os.urandom(100_000)
+    content = _seeded_bytes(100_000)
     path = write("flaky.bin", content)
     report = analyse(
         path,
@@ -770,7 +785,7 @@ def test_byte_counts_agrees_with_the_stdlib(write):
     """numpy is an optional accelerator. Whichever path is taken, the counts
     must be the same, or entropy silently changes with the environment."""
     from collections import Counter
-    data = os.urandom(20_000) + b"\x00" * 500
+    data = _seeded_bytes(20_000) + b"\x00" * 500
     counts = byte_counts(data)
     reference = Counter(data)
     assert len(counts) == 256
@@ -828,7 +843,7 @@ def test_pefile_parses_the_fixture_without_structural_warnings(write):
 def test_fixture_sections_are_where_the_section_table_says(write):
     sections = [
         (".text", SECTION_CODE, b"\x90" * 0x180),
-        (".evil", SECTION_RWX, os.urandom(0x400)),
+        (".evil", SECTION_RWX, _seeded_bytes(0x400)),
     ]
     pe = pefile.PE(name=str(write("a.exe", build_pe(sections=sections))))
     names = [s.Name.rstrip(b"\x00").decode() for s in pe.sections]
@@ -874,7 +889,7 @@ def test_fixture_without_imports_has_no_import_directory(write):
 def test_fixture_section_entropy_is_measurable(write):
     """Per-section entropy is a v0.2 finding, so the builder has to be able to
     produce a section that would trip it and one that would not."""
-    packed = os.urandom(0x400)
+    packed = _seeded_bytes(0x400)
     sections = [(".text", SECTION_CODE, b"\x90" * 0x400),
                 (".packed", SECTION_RWX, packed)]
     build_pe(sections=sections)  # the builder must accept the shape
@@ -995,7 +1010,7 @@ def test_the_pipeline_still_reads_the_sample_once_itself(write, monkeypatch):
     """The v0.1.2 guarantee, restated now that a later phase may open the file
     again. The pipeline's own sequential pass is still exactly one read, and
     nothing anywhere calls read_bytes."""
-    path = write("counted.bin", os.urandom(300_000))
+    path = write("counted.bin", _seeded_bytes(300_000))
 
     opens = []
     original = Path.open
@@ -1090,7 +1105,7 @@ def test_pe_headers_reach_the_report(write):
 def test_the_section_table_survives_the_round_trip(write):
     sections = [(".text", SECTION_CODE, b"\x90" * 0x400),
                 (".rdata", SECTION_RDATA, b"const" * 100),
-                (".evil", SECTION_RWX, os.urandom(0x400))]
+                (".evil", SECTION_RWX, _seeded_bytes(0x400))]
     data = _pe_data(write("a.exe", build_pe(sections=sections)))
     by_name = {s["name"]: s for s in data["sections"]}
     assert list(by_name) == [".text", ".rdata", ".evil"]
@@ -1105,7 +1120,7 @@ def test_per_section_entropy_separates_a_packed_section_from_a_padded_one(write)
     the entropy extractor: section boundaries do not exist until the file is
     parsed, and by then the stream phase's accumulator is gone."""
     sections = [(".text", SECTION_CODE, b"\x90" * 0x800),
-                (".packed", SECTION_RWX, os.urandom(0x800))]
+                (".packed", SECTION_RWX, _seeded_bytes(0x800))]
     data = _pe_data(write("a.exe", build_pe(sections=sections)))
     by_name = {s["name"]: s for s in data["sections"]}
     assert by_name[".packed"]["entropy_ratio"] > 0.98
@@ -1132,7 +1147,7 @@ def test_a_section_claiming_more_bytes_than_the_file_holds_is_scored_on_what_is_
     """A truncated sample keeps a section table that describes the file it
     used to be. Scoring the claim rather than the content would read past the
     mapping, so the extractor clips and records how much it actually scored."""
-    body = build_pe(sections=[(".text", SECTION_CODE, os.urandom(0x1000))])
+    body = build_pe(sections=[(".text", SECTION_CODE, _seeded_bytes(0x1000))])
     data = _pe_data(write("a.exe", body[: len(body) - 0x800]))
     section = data["sections"][0]
     assert section["raw_size"] > section["scored_bytes"]
@@ -1234,7 +1249,7 @@ def test_the_certificate_table_is_not_counted_as_an_overlay(write):
 
 @needs_pefile
 def test_the_overlay_is_measured_from_the_end_of_the_last_section(write):
-    payload = os.urandom(20_000)
+    payload = _seeded_bytes(20_000)
     data = _pe_data(write("a.exe", build_pe(imports=DROPPER_IMPORTS, overlay=payload)))
     assert data["overlay"]["size"] == len(payload)
     assert data["overlay"]["entropy_ratio"] > 0.98
@@ -1245,7 +1260,7 @@ def test_the_overlay_is_measured_from_the_end_of_the_last_section(write):
 def test_a_region_larger_than_the_ceiling_is_marked_as_sampled(write):
     """A partial answer is fine. A partial answer that reads as a whole one is
     not, so the report carries the distinction."""
-    path = write("a.exe", build_pe(sections=[(".text", SECTION_CODE, os.urandom(0x4000))]))
+    path = write("a.exe", build_pe(sections=[(".text", SECTION_CODE, _seeded_bytes(0x4000))]))
     data = _pe_data(path, config={**DEFAULT_CONFIG, "pe_region_entropy_bytes": 4096})
     assert data["sections"][0]["entropy_sampled"] is True
     assert _pe_data(path)["sections"][0]["entropy_sampled"] is False
@@ -1293,7 +1308,7 @@ def test_parsing_a_pe_does_not_copy_it_into_memory(write):
         leaves first-touch allocations to be charged to whichever measurement
         ran first, which makes the result depend on the order of the calls and
         on whether numpy is installed rather than on the size of the sample."""
-        path = write(name, build_pe(sections=[(".big", SECTION_DATA, os.urandom(size))]))
+        path = write(name, build_pe(sections=[(".big", SECTION_DATA, _seeded_bytes(size))]))
         run = lambda: analyse(path, extractors=[FileTypeExtractor(), PEExtractor()])
         run()
         tracemalloc.reset_peak()
@@ -1397,7 +1412,7 @@ def test_a_stripped_or_forged_timestamp_is_low(write):
 
 @needs_pefile
 def test_a_large_overlay_is_low_and_a_small_one_is_only_information(write):
-    big = analyse(write("big.exe", build_pe(overlay=os.urandom(2_000_000))))
+    big = analyse(write("big.exe", build_pe(overlay=_seeded_bytes(2_000_000))))
     assert "large_overlay" in _keys(big, "low")
 
     small = analyse(write("small.exe", build_pe(overlay=b"note" * 64)))
@@ -1426,9 +1441,9 @@ def test_nothing_the_pe_extractor_raises_is_high(write):
     it is the normal state of most commercial installers, and `high` is
     reserved for content that lies about what it is."""
     worst = build_pe(
-        sections=[("UPX0", SECTION_RWX, os.urandom(0x800), 0x40000),
-                  ("UPX1", SECTION_RWX, os.urandom(0x800))],
-        timestamp=0, overlay=os.urandom(2_000_000), tls_callbacks=[0x401234],
+        sections=[("UPX0", SECTION_RWX, _seeded_bytes(0x800), 0x40000),
+                  ("UPX1", SECTION_RWX, _seeded_bytes(0x800))],
+        timestamp=0, overlay=_seeded_bytes(2_000_000), tls_callbacks=[0x401234],
         entry_section="UPX0", certificate=build_certificate())
     report = analyse(write("worst.exe", worst))
     pe_findings = [f for f in report.findings if f["extractor"] == "pe"]
@@ -1537,7 +1552,7 @@ def test_a_forged_pdb_length_cannot_pull_the_whole_sample_into_the_report(write)
     fail for an unrelated reason, so the test would pass against the unfixed
     code and pin nothing.
     """
-    body = build_pe(pdb_path=r"C:\build\dropper.pdb", overlay=os.urandom(4_000_000))
+    body = build_pe(pdb_path=r"C:\build\dropper.pdb", overlay=_seeded_bytes(4_000_000))
     entry = _debug_entry_offset(body)
     record = entry + 28  # the CodeView record follows the directory entry
     hostile = _patch(body, entry + 16, len(body) - record)  # SizeOfData
@@ -1591,7 +1606,7 @@ def test_the_entropy_budget_cannot_be_evaded_by_reordering_the_section_table(wri
     """Spending the budget in table order lets a file starve a section by
     putting it last. Section order has no effect on loading, so that is a free
     evasion: move the packed section to the end and it is never scored."""
-    packed = (".packed", SECTION_RWX, os.urandom(0x4000))
+    packed = (".packed", SECTION_RWX, _seeded_bytes(0x4000))
     filler = [(f".f{n}", SECTION_CODE, b"\x90" * 0x4000) for n in range(6)]
     config = {**DEFAULT_CONFIG, "pe_entropy_budget_bytes": 0x6000}
 
@@ -1614,7 +1629,7 @@ def test_a_starved_section_declines_rather_than_scoring_a_handful_of_bytes(write
     """Scoring 64 bytes of a 16 MB section produces a ratio above 1.0, because
     the reference model is out of range below about 128 bytes. That was a
     `medium` finding, and a non-zero exit, bought with a forged size field."""
-    sections = [(f".s{n}", SECTION_CODE, os.urandom(0x2000)) for n in range(4)]
+    sections = [(f".s{n}", SECTION_CODE, _seeded_bytes(0x2000)) for n in range(4)]
     path = write("a.exe", build_pe(sections=sections))
     data = _pe_data(path, config={**DEFAULT_CONFIG, "pe_entropy_budget_bytes": 600})
     starved = [s for s in data["sections"] if s["entropy_skipped"] == "budget_exhausted"]
@@ -1628,7 +1643,7 @@ def test_an_exhausted_entropy_budget_is_reported_rather_than_read_as_absence(wri
     """A starved section used to be byte-identical in the report to a section
     that was empty or pointed past the end of the file. That is the same
     failure `entropy_sampled` and `scan_truncated` exist to prevent."""
-    sections = [(f".s{n}", SECTION_CODE, os.urandom(0x2000)) for n in range(4)]
+    sections = [(f".s{n}", SECTION_CODE, _seeded_bytes(0x2000)) for n in range(4)]
     report = analyse(write("a.exe", build_pe(sections=sections)),
                      config={**DEFAULT_CONFIG, "pe_entropy_budget_bytes": 600})
     assert any("budget" in note for note in report.data["pe"]["parse_errors"])
@@ -1676,7 +1691,7 @@ def test_the_section_table_cannot_multiply_the_entropy_ceiling(write):
     75 seconds against 0.3 for a normal sample of the same size, so the budget
     is spent across the table rather than granted to each section."""
     import time as _time
-    sections = [(f".s{n:04d}", SECTION_CODE, os.urandom(0x200)) for n in range(64)]
+    sections = [(f".s{n:04d}", SECTION_CODE, _seeded_bytes(0x200)) for n in range(64)]
     path = write("many.exe", build_pe(sections=sections))
     started = _time.monotonic()
     data = _pe_data(path, config={**DEFAULT_CONFIG, "pe_entropy_budget_bytes": 8192,
@@ -1711,7 +1726,7 @@ def test_a_forged_security_directory_cannot_erase_the_overlay(write):
     it past the last section. A security directory claiming to start at the
     headers and run to the end of the file therefore deleted the overlay from
     the report: a dropper's payload hidden for the price of two DWORDs."""
-    body = build_pe(overlay=os.urandom(3_000_000))
+    body = build_pe(overlay=_seeded_bytes(3_000_000))
     hostile = _patch(_patch(body, _directory_offset(4), 0x40),
                      _directory_offset(4) + 4, len(body) - 0x40)
     report = analyse(write("a.exe", hostile))
@@ -1762,7 +1777,7 @@ def test_a_certificate_scan_that_stopped_early_says_so(write):
 def test_scored_bytes_reports_what_was_read_not_what_was_claimed(write):
     """It was computed before the ceiling was applied, so a capped region
     recorded a byte count nobody had read."""
-    path = write("a.exe", build_pe(sections=[(".text", SECTION_CODE, os.urandom(0x4000))]))
+    path = write("a.exe", build_pe(sections=[(".text", SECTION_CODE, _seeded_bytes(0x4000))]))
     data = _pe_data(path, config={**DEFAULT_CONFIG, "pe_region_entropy_bytes": 4096})
     section = data["sections"][0]
     assert section["scored_bytes"] == 4096
@@ -1897,7 +1912,7 @@ def test_random_data_does_not_trip_the_bundled_rules(write):
     rule set that fires on entropy is a rule set that fires constantly. The
     DOS stub requirement in `embedded_pe_header` is what buys this."""
     for name in ("a.bin", "b.bin", "c.bin"):
-        assert _rules_of(_yara_data(write(name, os.urandom(400_000)))) == set()
+        assert _rules_of(_yara_data(write(name, _seeded_bytes(400_000)))) == set()
 
 
 @needs_yara
@@ -2259,7 +2274,7 @@ def test_the_elf_rule_ignores_magic_bytes_with_an_impossible_identifier(write, i
 def test_the_bundled_rules_stay_quiet_on_random_data(write, trial):
     """Weak on its own, kept because it is the shape the tool actually meets:
     this thing is pointed at packed and encrypted files by definition."""
-    assert _rules_of(_yara_data(write(f"r{trial}.bin", os.urandom(400_000)))) == set()
+    assert _rules_of(_yara_data(write(f"r{trial}.bin", _seeded_bytes(400_000)))) == set()
 
 
 @needs_yara
@@ -2735,7 +2750,7 @@ def test_per_section_entropy_separates_a_packed_elf_section_from_a_padded_one(wr
     and had therefore not run since it was written: two functions with one
     name in one module leaves the second, silently."""
     sections = [(".text", SHT_PROGBITS, SECTION_TEXT, b"\x90" * 0x800),
-                (".packed", SHT_PROGBITS, SECTION_WX, os.urandom(0x800))]
+                (".packed", SHT_PROGBITS, SECTION_WX, _seeded_bytes(0x800))]
     by_name = _sections_of(_elf_data(write("a.elf", build_elf(sections=sections))))
     assert by_name[".packed"]["entropy_ratio"] > 0.98
     assert by_name[".text"]["entropy"] == 0.0
@@ -2754,7 +2769,7 @@ def test_a_nobits_section_is_not_scored_on_bytes_it_does_not_have(write):
 
 
 def test_trailing_data_is_measured_from_the_end_of_what_the_headers_describe(write):
-    payload = os.urandom(20_000)
+    payload = _seeded_bytes(20_000)
     data = _elf_data(write("a.elf", build_elf(trailing=payload)))
     assert data["trailing"]["size"] == len(payload)
     assert data["trailing"]["entropy_ratio"] > 0.98
@@ -2817,10 +2832,10 @@ def test_nothing_the_elf_extractor_raises_is_high(write):
     """The same discipline the PE extractor is held to: `high` means content
     that lies about what it is, and packing is not deception."""
     worst = build_elf(
-        sections=[("UPX0", SHT_PROGBITS, SECTION_WX, os.urandom(0x800)),
-                  ("UPX1", SHT_PROGBITS, SECTION_WX, os.urandom(0x800))],
+        sections=[("UPX0", SHT_PROGBITS, SECTION_WX, _seeded_bytes(0x800)),
+                  ("UPX1", SHT_PROGBITS, SECTION_WX, _seeded_bytes(0x800))],
         segments=[(PT_LOAD, PF_R | PF_W | PF_X, ["UPX0", "UPX1"])],
-        needed=["libc.so.6"], runpath="/tmp/lib", trailing=os.urandom(2_000_000))
+        needed=["libc.so.6"], runpath="/tmp/lib", trailing=_seeded_bytes(2_000_000))
     report = analyse(write("worst.elf", worst))
     elf_findings = [f for f in report.findings if f["extractor"] == "elf"]
     assert elf_findings
@@ -3044,13 +3059,13 @@ def test_debug_and_read_only_sections_do_not_raise_an_entropy_medium(write):
     of what a random sample reaches. A payload has to be mapped to run."""
     body = build_elf(sections=[
         (".text", SHT_PROGBITS, SECTION_TEXT, b"\x90" * 0x400),
-        (".debug_info", SHT_PROGBITS, 0, os.urandom(0x800)),
+        (".debug_info", SHT_PROGBITS, 0, _seeded_bytes(0x800)),
         (".rodata", SHT_PROGBITS, SECTION_RODATA, bytes(range(256)) * 16)])
     report = analyse(write("a.elf", body))
     assert "section_entropy_high" not in _keys(report)
     assert "nonstandard_section_name" not in _keys(report)
     # and a mapped, writable-or-executable section still trips it
-    packed = build_elf(sections=[(".text", SHT_PROGBITS, SECTION_WX, os.urandom(0x800))],
+    packed = build_elf(sections=[(".text", SHT_PROGBITS, SECTION_WX, _seeded_bytes(0x800))],
                        segments=[(PT_LOAD, PF_R | PF_X, [".text"])])
     assert "section_entropy_high" in _keys(analyse(write("b.elf", packed)), "medium")
 
@@ -3278,8 +3293,8 @@ def test_window_statistics_match_an_independent_calculation(write):
     take the minimum, or the mean to zero, or the count to double, left the
     whole suite green.
     """
-    body = (b"\x00" * 8192 + os.urandom(8192) + b"A" * 8192
-            + os.urandom(8192) + b"\x11\x22" * 4096)
+    body = (b"\x00" * 8192 + _seeded_bytes(8192) + b"A" * 8192
+            + _seeded_bytes(8192) + b"\x11\x22" * 4096)
     path = write("a.bin", body)
     # `entropy_target_windows: 1` so the configured size is the window size:
     # the sizing rule is max(minimum, min(configured, size // target)), and a
@@ -3761,7 +3776,7 @@ def test_a_computed_finding_is_validated(write):
     """Entropy could have come back low, so the work could have falsified the
     claim. This is the half of the rule that makes the other half mean
     something."""
-    envelope = _envelope(write("a.bin", os.urandom(65536)))
+    envelope = _envelope(write("a.bin", _seeded_bytes(65536)))
     by_key = {f["key"]: f for f in envelope["findings"]}
     assert by_key["high_file_entropy"]["validated"] is True
 
@@ -3800,7 +3815,7 @@ def test_every_finding_key_has_a_decided_validated_value(write):
     anything else."""
     emitted = set()
     for name, body in (("a.exe", build_pe()), ("b.elf", build_elf(runpath="/x")),
-                       ("c.bin", os.urandom(4096))):
+                       ("c.bin", _seeded_bytes(4096))):
         emitted |= {f["key"] for f in analyse(write(name, body)).findings}
     assert emitted, "expected these fixtures to produce findings"
     stale = envelope_module.TRANSCRIBED - _every_finding_key()
@@ -3893,7 +3908,7 @@ def test_the_envelope_version_moves_independently_of_the_schema():
 
 
 def test_the_cli_writes_one_envelope_per_file(write, tmp_path, capsys):
-    write("a.bin", os.urandom(4096))
+    write("a.bin", _seeded_bytes(4096))
     write("b.txt", b"ordinary text\n" * 8)
     out = tmp_path / "env.jsonl"
     cli.main(["scan", str(tmp_path), "--envelope", str(out), "-q"])
@@ -3943,7 +3958,7 @@ def test_the_packer_findings_are_deliberately_unmapped(write):
     most installers."""
     report = analyse(write("a.exe", build_pe(
         sections=[(".text", SECTION_CODE, b"\x90" * 0x180),
-                  ("UPX0", SECTION_RWX, os.urandom(0x400))])))
+                  ("UPX0", SECTION_RWX, _seeded_bytes(0x400))])))
     refused = {"known_packer_section", "writable_executable_section",
                "virtual_size_mismatch", "no_imports", "section_entropy_high",
                "implausible_timestamp", "registry_persistence_path"}
@@ -6074,7 +6089,7 @@ def test_code_without_an_entry_point_is_not_resource_only(write):
 def _quiet_signed_pe(blob=None, body=None):
     """A PE whose own bytes are dull and whose signature is not."""
     return build_pe(sections=[(".text", SECTION_CODE, body or bytes(0x2000))],
-                    certificate=blob if blob is not None else build_signature(os.urandom(0x1800)))
+                    certificate=blob if blob is not None else build_signature(_seeded_bytes(0x1800)))
 
 
 # v0.7.31: what a certificate table carries after the signature.
@@ -6107,7 +6122,7 @@ def test_a_signature_that_cannot_be_read_has_no_extent():
 
 def _signed(after=b"", content=None, code=0x8000):
     return build_pe(sections=[(".text", SECTION_CODE, _quiet(code))],
-                    certificate=build_signature(content or os.urandom(0x1800), after=after))
+                    certificate=build_signature(content or _seeded_bytes(0x1800), after=after))
 
 
 def _after(report):
@@ -6158,14 +6173,14 @@ def test_a_table_whose_signature_cannot_be_read_is_scored_whole(write):
     buy a payload the old whole-table exclusion."""
     report = analyse(write("a.exe", build_pe(
         sections=[(".text", SECTION_CODE, _quiet(0x8000))],
-        certificate=struct.pack("<IHH", 8 + 0x8000, 0x200, 2) + os.urandom(0x8000))))
+        certificate=struct.pack("<IHH", 8 + 0x8000, 0x200, 2) + b"\x31" + _seeded_bytes(0x7FFF))))
     assert report.data["entropy"]["excluded"] is None
     assert _pe_hotspot(report)["severity"] == "medium"
 
 
 @needs_pefile
 def test_the_certificate_range_is_found_from_the_header_alone(write):
-    blob = build_signature(os.urandom(0x1800))
+    blob = build_signature(_seeded_bytes(0x1800))
     body = _quiet_signed_pe(blob=blob)
     found = extractors_module.certificate_range(body, len(body))
     assert found is not None
@@ -6247,7 +6262,7 @@ def test_a_signature_is_not_scored_as_a_hotspot(write):
 def test_the_same_bytes_appended_as_an_overlay_still_score(write):
     """The control. If this did not fire, the test above would be proving that
     a random blob is unremarkable rather than that the exclusion works."""
-    blob = os.urandom(0x1800)
+    blob = _seeded_bytes(0x1800)
     body = build_pe(sections=[(".text", SECTION_CODE, bytes(0x2000))], overlay=blob)
     report = analyse(write("packed.exe", body))
 
@@ -6260,7 +6275,7 @@ def test_the_same_bytes_appended_as_an_overlay_still_score(write):
 def test_a_hot_region_inside_a_signed_file_still_fires(write):
     """The exclusion must not blind the finding. A signed binary carrying a
     packed payload in a section is exactly what this tool exists to notice."""
-    body = _quiet_signed_pe(body=bytes(0x1000) + os.urandom(0x1800) + bytes(0x1000))
+    body = _quiet_signed_pe(body=bytes(0x1000) + _seeded_bytes(0x1800) + bytes(0x1000))
     report = analyse(write("signed-and-packed.exe", body))
 
     assert report.data["entropy"]["excluded"] is not None
@@ -6791,7 +6806,7 @@ def test_a_compressed_container_is_not_scored_on_its_own_entropy(write):
     """Deflate output is incompressible by construction, so every ZIP scores
     about 8.0 and the finding carries no information. The numbers stay in the
     report; the finding is withheld, and the report says it was."""
-    body = _zip_bytes([("a.bin", os.urandom(4096))])
+    body = _zip_bytes([("a.bin", _seeded_bytes(4096))])
     report = analyse(write("bundle.zip", body))
     entropy = report.data["entropy"]
 
@@ -6809,7 +6824,7 @@ def test_an_uncompressed_container_is_still_scored(write):
     and at 40 KB that padding pulled the whole-file ratio to 0.874, below the
     threshold. The first version of this test read that as the rule working
     when it was the fixture being too small."""
-    body = _tar_bytes([("a.bin", os.urandom(500_000))])
+    body = _tar_bytes([("a.bin", _seeded_bytes(500_000))])
     report = analyse(write("bundle.tar", body))
 
     assert report.data["entropy"]["whole_file_finding_withheld"] is None
@@ -6818,7 +6833,7 @@ def test_an_uncompressed_container_is_still_scored(write):
 
 
 def test_an_ordinary_file_is_still_scored(write):
-    report = analyse(write("packed.bin", os.urandom(40000)))
+    report = analyse(write("packed.bin", _seeded_bytes(40000)))
     assert report.data["entropy"]["whole_file_finding_withheld"] is None
     assert "high_file_entropy" in {f["key"] for f in report.findings}
 
@@ -6845,7 +6860,7 @@ def test_a_compressed_image_is_not_scored_on_its_own_entropy(write):
     """The same argument the containers make. A PNG is deflate output, so its
     whole-file entropy measures the codec, and the finding says only that it
     was compressed - which its own magic number already said."""
-    body = b"\x89PNG\r\n\x1a\n" + os.urandom(40000)
+    body = b"\x89PNG\r\n\x1a\n" + _seeded_bytes(40000)
     report = analyse(write("image.png", body))
 
     assert report.data["entropy"]["overall_ratio"] > 0.9
@@ -6860,7 +6875,7 @@ def test_a_pdf_is_not_scored_on_its_own_entropy(write):
     ratio had a median of 0.996 of random and `high_file_entropy` fired on
     94.7% of them. A finding that fires on nineteen files in twenty of a
     format is describing the format."""
-    body = b"%PDF-1.7\n" + os.urandom(300_000) + b"\n%%EOF\n"
+    body = b"%PDF-1.7\n" + _seeded_bytes(300_000) + b"\n%%EOF\n"
     report = analyse(write("manual.pdf", body))
 
     assert report.data["filetype"]["family"] == "pdf"
@@ -6876,7 +6891,7 @@ def test_a_hot_region_inside_a_pdf_still_fires(write):
     PDFs, which is recorded rather than tuned away: there is no malicious
     corpus here to weigh the other side."""
     body = (b"%PDF-1.7\n" + b"1 0 obj\n<< /Type /Catalog >>\nendobj\n" * 400
-            + b"stream\n" + os.urandom(20_000) + b"\nendstream\n"
+            + b"stream\n" + _seeded_bytes(20_000) + b"\nendstream\n"
             + b"2 0 obj\n<< /Type /Page >>\nendobj\n" * 400 + b"%%EOF\n")
     report = analyse(write("report.pdf", body))
 
@@ -6888,7 +6903,7 @@ def test_a_hot_region_inside_a_compressed_format_still_fires(write):
     """Withholding the whole-file finding does not withhold the windowed one.
     An appended payload in a PNG is exactly the shape `entropy_hotspot`
     exists for."""
-    body = b"\x89PNG\r\n\x1a\n" + bytes(40000) + os.urandom(20000)
+    body = b"\x89PNG\r\n\x1a\n" + bytes(40000) + _seeded_bytes(20000)
     report = analyse(write("image.png", body))
     assert "entropy_hotspot" in {f["key"] for f in report.findings}
 
@@ -7456,7 +7471,7 @@ def test_the_directory_size_agrees_with_zipfiles_own_reader(tmp_path):
 
 def test_a_file_with_no_end_record_has_no_directory_size(tmp_path):
     path = tmp_path / "not.zip"
-    path.write_bytes(b"PK\x03\x04" + os.urandom(2000))
+    path.write_bytes(b"PK\x03\x04" + _seeded_bytes(2000))
     assert archives_module.central_directory_bytes(path) is None
 
 
@@ -11410,7 +11425,7 @@ def test_an_image_inside_a_zip_is_opened(write):
 def test_a_hot_window_in_an_image_is_its_members_finding(write):
     """A member's bytes are analysed as the member. The image saying it
     again at medium is the same window counted twice."""
-    files = [("a.bin", os.urandom(40000), False), ("b.txt", b"\x00" * 200000, False)]
+    files = [("a.bin", _seeded_bytes(40000), False), ("b.txt", b"\x00" * 200000, False)]
     report = analyse(write("a.iso", build_iso(files)))
     hot = [f for f in report.findings if f["key"] == "entropy_hotspot"]
     assert hot and hot[0]["severity"] == "low"
@@ -11695,7 +11710,7 @@ def test_a_pe_inside_a_tar_member_is_the_members_finding(write):
 # icons (`00 00 01 00`) and a compiled help file (`ITSF`).
 
 def _png_frame(size=6000):
-    return b"\x89PNG\r\n\x1a\n" + os.urandom(size)
+    return b"\x89PNG\r\n\x1a\n" + _seeded_bytes(size)
 
 
 def _bitmap_frame(size=40000):
@@ -11733,14 +11748,14 @@ def test_a_hot_png_frame_in_an_icon_is_the_frame(write):
 def test_hot_bytes_after_an_icons_frames_are_still_a_hotspot(write):
     """The directory says where the images are. What is past them is no
     image's."""
-    report = analyse(write("a.ico", build_ico([_bitmap_frame()], trailing=os.urandom(8000))))
+    report = analyse(write("a.ico", build_ico([_bitmap_frame()], trailing=_seeded_bytes(8000))))
     hot = _hotspot(report)
     assert hot and hot[0]["severity"] == "medium"
     assert report.data["entropy"]["hot_outside_format_regions"] > 0
 
 
 def test_a_file_with_no_declared_regions_says_none(write):
-    report = analyse(write("a.bin", b"\x00" * 40000 + os.urandom(20000) + b"\x00" * 40000),
+    report = analyse(write("a.bin", b"\x00" * 40000 + _seeded_bytes(20000) + b"\x00" * 40000),
                      config={**DEFAULT_CONFIG, "entropy_hotspot_unknown_mode": "medium"})
     assert report.data["entropy"]["hot_outside_format_regions"] is None
     assert _hotspot(report)[0]["severity"] == "medium"
@@ -15420,7 +15435,7 @@ def test_how_much_random_data_it_takes_and_that_padding_does_not_hide_it(write):
 @needs_pefile
 def test_a_signature_after_the_payload_is_not_part_of_it(write):
     program = build_pe(imports=DEMO_IMPORTS, overlay=_BLOB,
-                       certificate=build_signature(os.urandom(0x1800)))
+                       certificate=build_signature(_seeded_bytes(0x1800)))
     overlay = analyse(write("a.exe", program)).data["pe"]["overlay"]
     assert overlay["unexplained_bytes"] == len(_BLOB)
 
@@ -18773,7 +18788,7 @@ def _envelopes_of_many_kinds(write):
     bodies = {
         "invoice.pdf": build_pe(), "header.pdf": b"MZ" + b"\x00" * 512,
         "a.elf": build_elf(needed=["libc.so.6"], runpath="/tmp/x"),
-        "random.bin": os.urandom(65536), "a.txt": _LETTER,
+        "random.bin": _seeded_bytes(65536), "a.txt": _LETTER,
         "strings.bin": b"\x00https://example.com/x\x00VirtualAllocEx\x00WriteProcessMemory\x00",
         "carrier.pdf": b"%PDF-1.4\n" + build_pe() + b"\n%%EOF\n",
         "outer.zip": _zip_bytes([("inner.zip", _zip_bytes([("invoice.pdf", _PE_BYTES)])),
@@ -22886,3 +22901,413 @@ def test_every_kind_of_property_is_passed_over():
     for named in (struct.pack("<II", 0, 77), struct.pack("<II", 1, 5) + b"n\0m\0\0" + bytes(3)):
         held = struct.pack("<I", 1) + struct.pack("<HH", 3, 0x8000) + b"G" * 16 + named + b"four"
         assert list(tnef_module.properties(held)) == [(0x8000, 3, len(held) - 4, 4)]
+
+
+# v0.7.55: archives with a password, which came with them.
+
+from maltriage import locks as locks_module
+from maltriage import passwords as passwords_module
+
+#: `run.bat` and `b.txt`, by zip, 7-Zip 23, RAR 7.00 and RAR 4.20.
+_LOCKED = {
+    "rar4.rar": (
+        "UmFyIRoHAM+QcwAADQAAAAAAAADte3QkhC8AMAAAAF0AAAADk5JrDLZBIl4dMwcApIEAAHJ1bi5iYXRHsrGwwmXsAvgOux4uqpEeLiPhi/v2"
+        "kVGqpILCiFPNCAJ/3wS6r8WaCvuzdyWcmKsHK8gvFRgl1gzxdCSELQAgAAAAYwAAAAMR7HiXtkEiXh0zBQCkgQAAYi50eHRHsrGwwmXsAijK"
+        "xtsJs+Ha6HPQ3591qarQR4DYAegDPQNIuqDE80vLxD17AEAHAA=="
+    ),
+    "rar4_hidden.rar": (
+        "UmFyIRoHAM6Zc4AADQAAAAAAAAAqD47IBnOJYwF3FiHSEBOgKt6huIjZSVy2M73BGP5L2dtxUTlXohpTNOCQ0mfIOYjEBPrMBkuHyvgOux4u"
+        "qpEeLiPhi/v2kVGqpILCiFPNCAJ/3wS6r8WaCvuzdyWcmKsHK8gvFRgl1ioPjsgGc4ljZKqRUPRtgaUSsKe4ZKTZK46wXpUpt1ku9vKjYKl7"
+        "PwCYjPxVhJEqKetXmNWbgjCCKMrG2wmz4droc9Dfn3WpqtBHgNgB6AM9A0i6oMTzS8sqD47IBnOJY0TcJtRW6WRj5kpCDOXqKOs="
+    ),
+    "rar4_solid.rar": (
+        "UmFyIRoHADvQcwgADQAAAAAAAADNm3SEhC0AMAAAAGMAAAADEex4l7ZBIl4dMwUApIEAAGIudHh0R7KxsMJl7AIRnZ9CNmAw+cmG7IEuL88C"
+        "kSXDB8hIndtUJL2C8tIaUP1CsEq5OQkGGCFN4jYn2pUqk3SUhC8AIAAAAF0AAAADk5JrDLZBIl4dMwcApIEAAHJ1bi5iYXRHsrGwwmXsAkpk"
+        "2io/MSuqJGS0d33pA9fc3E1sWxLdeEAQmqhH2SnPxD17AEAHAA=="
+    ),
+    "rar5.rar": (
+        "UmFyIRoHAQAzkrXlCgEFBgAFAQGAgABOwZpWVgIDPLAABN0ApIMCwN3IYYADAQdydW4uYmF0MAEAAw9binlKn3EhkNXYWyqnL/tyVfVk1GK/"
+        "A2noxiHo7e7O/4BqPQuEFwnkbKMQDgoDE7ixOGvO7TYbYdgYyWqkXbm0s/2TKwrpAFzPGjR5u5tftx7Vk39zwXBica2SDdowxP6nHV9wkLdP"
+        "19lwiFQCAzygAATjAKSDAsxP4suAAwEFYi50eHQwAQADD1uKeUqfcSGQ1dhbKqcv+3IdRElMVWgTqD5OmFQMUhkdgGo9C4QXCeRsoxAOCgMT"
+        "uLE4a1JuNxvbEWYvwEim7ijAgk8cAk8WhOKpSTna2gYRYHGcqhWB3R13VlEDBQQA"
+    ),
+    "rar5_blake.rar": (
+        "UmFyIRoHAQAgtvoRCgEFBgQFAQGAgAD23KjScwIDX7AAAOMApIMCgBsBBWIudHh0MAEAAw9BjoBripalpoHxO3IyS9dOh20psiXE7pd6KFee"
+        "UoGmWQWnxrsguuHbJ0jj2iICAE8VcPKXpaTtatRyIs8R/aAkxXb2ScQI1zDBUEtZx+xtCgMTuLE4a1JuNxvZY7OMXClHJN3E3ZkXV+817lUg"
+        "ppprzvKnhuBZihQlxI0MyCQ3hQPSjsdch9zSDcqw9WmUdQIDX6AAAN0ApIMCwBsBB3J1bi5iYXQwAQADD0GOgGuKlqWmgfE7cjJL104scbQU"
+        "Lt2Q6X8SkhvnqWWABafGuyC64dsnSOPaIgIANamrLn657WIZC/jss05d9r85UOFoXMFckRnFFO/+GFcKAxO4sThrzu02Gy2b3cqTFKV7K6Mp"
+        "2CpFqiM/vefXT02tU1smgzjo1+ZAHXdWUQMFBAA="
+    ),
+    "rar5_hidden.rar": (
+        "UmFyIRoHAQDBbkfZIQQAAAEP8jbOdB6iTckUfBEpZ54Cd/h4H25EHEw8D1Qkp1M+EmICGJkimrYaUdajU1jtAbZyL2uCYDVml69bXd/1nMcF"
+        "9FkfFLT+R4QVlc0c/oH0arbghgF41oWrhPeRb1a42g6RghczwSUGy2fFO/elPWf7N560LvnaMnpG9FDCRn4xD1QeSxIA+iQI5/cwOhl1TNHs"
+        "+X+GZ3XM3Gmx61Z62kZJlurgUDJaV6K46NTYuHTFf6yAGSY4DCGd/qu2zSKsXh3jhx+0SySmda7uDmKbx8pi4aNL5Ufg5pC8s2c734DTJZe7"
+        "rmXAnQplXRHHE6kt4rNz6hGQdV3RE9kKAEpxkw34hcY29EAFzrZozO9Ex+H/ujGNbnMl4487sUzpge8UK1gcu7QFLj+bO4Er3T7PNxqdQ/iN"
+        "HPEbTs4aAwzRo0R587hdKCVGzurZhtk8ElHtF8D3erUPsQwdLOndBwQfC7QewVsGrR2yzbQkmN+r0nBFyFGIKQIoa7I/hxVC+iPmsOuQkM/v"
+        "Xn4nqiXXXx/U"
+    ),
+    "seven.7z": (
+        "N3q8ryccAAQfE51DvwAAAAAAAAAhAAAAAAAAAK4L9BK9eWJhYKyDVZEMk6hWQx44GWZ7k85BfaWfjIitVPDmVeIFLD2ipbEipWTWaHEhjudZ"
+        "qiY0ClD2j9kyc/WqbRKXAACBMweuD9Hy+/1Au5RkOzmkeudqI0YXvidLC8+sfGzpPard/g69kEk4pm9jJGdefq7kh9bjt5K0KcxzGUPruHpF"
+        "+aQRnS/ryNPgiNxgSczDzG8fT7Shbkt0xaNQ19YckofkOUBcK0z+slRP8F8NBUX3s6C5mQGQlJ3td94AABcGQAEJfwAHCwEAASMDAQEFXQAQ"
+        "AAAMgI4KASPV7i8AAA=="
+    ),
+    "seven_copy.7z": (
+        "N3q8ryccAAQKVcbPYAEAAAAAAAAjAAAAAAAAAIh590wuB3/taAqko72Z7in209ST4BhKbd57Knc0odsvN80gb3ON3vClT+AEqp/F3xhH714J"
+        "qS4jqB6xvLPOzEj8Yi/CXLXNY6MSUXC2J+uUnFDBoIpmhD/rD+i2jF9Gfz52ufsge8PTYzFPdo0IHQhO4k9IL5yu+Xw3Furf9Gj/Ye32mE3W"
+        "TE2DOk3kcVfYBPxe9PSiodGy2jfM6h3f9PWj21IALUkI47dWXKPoDlqg/SG5+3FgxSBzugOiV54FK2zTpIw2GVCVWbhhfSXdanHV44dkAACB"
+        "MweuMZ4kY/AYhcCcmeCblOg0897hPlln6jvnH35yFIHoUcXS8x3LPpdOa4hoSP99BlKJKBtcVI+bD4FqVSHMIQk15Jukl3bQEqh78dcLk1ls"
+        "fmVfGZwJprDFY1sGQES4QezsqIOmevHjP/v/DSKovvsMDPZ9THQhfBVRAvty96KSdzH18rwk5IJTwAAAFwaA0AEJgJAABwsBAAEjAwEBBV0A"
+        "EAAADICuCgEijbtkAAA="
+    ),
+    "seven_hidden.7z": (
+        "N3q8ryccAAQhCPwswAAAAAAAAAA9AAAAAAAAAFQr6U2XNk+tceehCxBu3kHRs9rS8djGXZ94BNSNeHro51i6pD80aIKagRfcP60Anqox8yJS"
+        "zF9dXbFczweo8RL+enMGn5I6SXZtVyCeFJeZDwnoqUASC31dB/5d+xt0ZE3U5YC6BL0p3CtvGAvjCCx1dBx4n9PJFU80+fP7VbxgOWPgnZEa"
+        "JmTWok3JiQi7JApS2iX8BDQjsv71qBLfApP8+65BQ0oLZXs/+fyEi1rs3gQgekpf+9Gi9P1vq1/02coqks8XBkABCYCAAAcLAQACJAbxBwES"
+        "Uw8XJG5gGSd3lfsj5N37Wf3EIwMBAQVdABAAAAEADH6AjgoBxSxyOwAA"
+    ),
+    "zip_aes128.zip": (
+        "UEsDBDMAAQBjALdBIl4AAAAAMAAAAGMAAAAFAAsAYi50eHQBmQcAAgBBRQEIAIb3Ics8RrA7DT+69o2aWO6qk6IwQDx4BmBWmDFqbvpmvX2j"
+        "v2Rffyf3Z/3Kjw2T5lBLAwQzAAEAYwC3QSJeAAAAAD4AAABdAAAABwALAHJ1bi5iYXQBmQcAAgBBRQEIABekH+U+742GlsuhDjFiwk5p9MeG"
+        "Kn/ADyaOKLUxqVnuYaN/qKTtBKudNU5eOeSgkzk9LfF8PtTCKlZc3bq8UEsBAj8DMwABAGMAt0EiXgAAAAAwAAAAYwAAAAUALwAAAAAAAAAg"
+        "gKSBAAAAAGIudHh0CgAgAAAAAAABABgAn9g+L5Ga3QEAAAAAAAAAAAAAAAAAAAAAAZkHAAIAQUUBCABQSwECPwMzAAEAYwC3QSJeAAAAAD4A"
+        "AABdAAAABwAvAAAAAAAAACCApIFeAAAAcnVuLmJhdAoAIAAAAAAAAQAYAFbXPi+Rmt0BAAAAAAAAAAAAAAAAAAAAAAGZBwACAEFFAQgAUEsF"
+        "BgAAAAACAAIAxgAAAMwAAAAAAA=="
+    ),
+    "zip_aes256.zip": (
+        "UEsDBDMAAQBjALdBIl4AAAAAOAAAAGMAAAAFAAsAYi50eHQBmQcAAgBBRQMIAClxNBzsst779KI2wDBmV8FJnojuemq7gHB69eooyVyRPmAu"
+        "ND7qCfC8sqHslPMqYHLzTcaZcZ4XUEsDBDMAAQBjALdBIl4AAAAARgAAAF0AAAAHAAsAcnVuLmJhdAGZBwACAEFFAwgAnEumia+NMWaAknqq"
+        "5kYbyxE+Ue3PaSrKjCh8eReR8KxFIMlW7XRR96y0pwNDifE841w2VuED7rY0SUIcjKgfMLfIiHihZ1BLAQI/AzMAAQBjALdBIl4AAAAAOAAA"
+        "AGMAAAAFAC8AAAAAAAAAIICkgQAAAABiLnR4dAoAIAAAAAAAAQAYAJ/YPi+Rmt0BAAAAAAAAAAAAAAAAAAAAAAGZBwACAEFFAwgAUEsBAj8D"
+        "MwABAGMAt0EiXgAAAABGAAAAXQAAAAcALwAAAAAAAAAggKSBZgAAAHJ1bi5iYXQKACAAAAAAAAEAGABW1z4vkZrdAQAAAAAAAAAAAAAAAAAA"
+        "AAABmQcAAgBBRQMIAFBLBQYAAAAAAgACAMYAAADcAAAAAAA="
+    ),
+    "zip_old.zip": (
+        "UEsDBBQACQAIALZBIl6TkmsMMAAAAF0AAAAHAAAAcnVuLmJhdDuunnvtrPvFkcbXDGnvjVc4UfN8yUgU2vDIbPveF8QignXzoaQaKJQqPEeV"
+        "5AkFl1BLBwiTkmsMMAAAAF0AAABQSwMEFAAJAAgAtkEiXhHseJccAAAAYwAAAAUAAABiLnR4dO9XuCsj60g2xQtA6us1jMTjd0DCR0K5J62E"
+        "DDhQSwcIEex4lxwAAABjAAAAUEsBAh4DFAAJAAgAtkEiXpOSawwwAAAAXQAAAAcAAAAAAAAAAQAAAKSBAAAAAHJ1bi5iYXRQSwECHgMUAAkA"
+        "CAC2QSJeEex4lxwAAABjAAAABQAAAAAAAAABAAAApIFlAAAAYi50eHRQSwUGAAAAAAIAAgBoAAAAtAAAAAAA"
+    ),
+    "zip_stored.zip": (
+        "UEsDBAoACQAAALZBIl6TkmsMaQAAAF0AAAAHAAAAcnVuLmJhdGqWtBirvMKb6eMj/FONTAt/+SNlpAIPeMniIzpwFFgJ1sXz348mmRUO6DAJ"
+        "gqQftoeqcNFGKXPSikwqwNGIZYG6n9rUbGe2pnZi5XhdEUDF9B1T2/SQBHKOKJHQeTwtWG/SBZBGmDSH6FBLBwiTkmsMaQAAAF0AAABQSwME"
+        "CgAJAAAAtkEiXhHseJdvAAAAYwAAAAUAAABiLnR4dKQDC8Fs7gXnEvy5zl7jkN5uwgS+lqIJNdRS2eY676Cf3OW3gwLsWAdjQcLm4MIzu/jz"
+        "uQY77YSGRhOL+o7Dg3t1DRUlUwjTjj6Ql4Uti8z4XLUMIdXi/b71VvmnKmBwPumSCkQekOq0F1XVZYK9ZlBLBwgR7HiXbwAAAGMAAABQSwEC"
+        "HgMKAAkAAAC2QSJek5JrDGkAAABdAAAABwAAAAAAAAAAAAAApIEAAAAAcnVuLmJhdFBLAQIeAwoACQAAALZBIl4R7HiXbwAAAGMAAAAFAAAA"
+        "AAAAAAAAAACkgZ4AAABiLnR4dFBLBQYAAAAAAgACAGgAAABAAQAAAAA="
+    ),
+}
+_LOCKED_WORD = "Kw-4471"
+_LOCKED_BAT, _LOCKED_TXT = b"echo hello from a locked file\r\n" * 3, b"more of it " * 9
+
+
+def _locked(name):
+    return base64.b64decode(_LOCKED[name])
+
+
+def _mail_with(name, body, text="Password: Kw-4471", subject=None, page=None):
+    parts = [_mail_part(b"Content-Type: text/plain; charset=utf-8", text.encode("utf-8"))]
+    if page:
+        parts.append(_mail_part(b"Content-Type: text/html; charset=utf-8", page.encode("utf-8")))
+    top = _MAIL_TOP if subject is None else _MAIL_TOP.replace(b"Order", subject.encode())
+    return _mail_of(*parts, _mail_attached(name.encode(), body), top=top)
+
+
+@pytest.mark.parametrize("name", _LOCKED)
+def test_a_locked_archive_is_opened_with_the_password_of_its_message(write, name):
+    report = analyse(write("a.eml", _mail_with(name, _locked(name))))
+    inside = next(c for c in report.children if c.filename == name)
+    assert sorted(_mail_leaves(inside)) == [("b.txt", _sha(_LOCKED_TXT)), ("run.bat", _sha(_LOCKED_BAT))]
+    found = {f["key"]: f for f in inside.findings}
+    assert found["archive_password_given"]["severity"] == "low" and "in the message" in found["archive_password_given"]["detail"]
+    assert found["archive_locked_program"]["severity"] == "medium" and "archive_encrypted" not in found
+    assert not inside.data["archive"].get("unsound_members")
+    # What opened it is nobody's business who gets the report.
+    assert _LOCKED_WORD not in json.dumps(inside.data) + json.dumps(inside.findings) + json.dumps(to_envelope(report))
+
+
+@pytest.mark.parametrize("name", _LOCKED)
+def test_a_locked_archive_with_another_password_stays_shut(write, name):
+    report = analyse(write("a.eml", _mail_with(name, _locked(name), "Password: Kw-4472")))
+    inside = next(c for c in report.children if c.filename == name)
+    found = {f["key"]: f["severity"] for f in inside.findings}
+    assert found["archive_encrypted"] == "low" and not inside.children and "archive_password_given" not in found
+    # The names are there to be read, unless those are locked too.
+    assert ("archive_locked_program" in found) == ("hidden" not in name)
+
+
+def test_a_locked_archive_by_itself_is_as_it_was(write):
+    for name in ("zip_aes256.zip", "rar4.rar", "seven.7z"):
+        report = analyse(write(name, _locked(name)))
+        assert {f["key"]: f["severity"] for f in report.findings}["archive_encrypted"] == "low"
+        assert not at_gate(report, "medium") and not report.children
+
+
+def test_a_password_that_the_user_gives_is_tried(write, capsys):
+    path = write("rar5_hidden.rar", _locked("rar5_hidden.rar"))
+    report = analyse(path, {**DEFAULT_CONFIG, "archive_passwords": ["wrong", _LOCKED_WORD]})
+    assert len(report.children) == 2 and "given with --password" in json.dumps(report.findings)
+    assert cli.main(["scan", str(path), "--password", _LOCKED_WORD]) in (0, 1)
+    shown = capsys.readouterr().out
+    assert "--password" in shown and _LOCKED_WORD not in shown
+    assert cli.main(["scan", str(path.parent), "-r", "--password", "x", "--password", _LOCKED_WORD]) in (0, 1)
+    assert "opened with a password" in capsys.readouterr().out
+
+
+_WORDINGS = [
+    ("Password: {}", "Kw-4471"), ("The password for the attachment is {}.", "Kw-4471"), ("{} is the password", "Kw-4471"),
+    ("Use the password \u201c{}\u201d to open it", "open sesame now"), ("PW={}", "Kw!4471"), ("pass - {}", "12ab"),
+    ("Passwort f\u00fcr das Archiv lautet: {}", "Kw-4471"), ("Mot de passe\u00a0: {}", "Kw-4471"), ("Contrase\u00f1a: {}", "Kw-4471"),
+    ("\u041f\u0430\u0440\u043e\u043b\u044c: {}", "Kw-4471"), ("\u30d1\u30b9\u30ef\u30fc\u30c9\u306f{}\u3067\u3059", "Kw-4471"),
+    ("\u89e3\u538b\u5bc6\u7801\uff1a{}", "Kw-4471"), ("\u5bc6\u78bc \u300c{}\u300d", "Kw-4471"), ("\ube44\ubc00\ubc88\ud638\ub294 {} \uc785\ub2c8\ub2e4", "Kw-4471"),
+    ("Has\u0142o: {}", "Kw-4471"), ("\u015eifre: {}", "Kw-4471"), ("password:\r\n\r\n   {}\r\n", "Kw-4471"), ("Parola d'ordine: \u00ab{}\u00bb", "Kw-4471"),
+    ("7za x -y -p{} a.7z", "Kw-4471"), ("unrar.exe x -hp\"{}\" a.rar", "a b"), ("type these letters: {}", "Kw-4471"), ("PASSWORD : {} !!", "Kw4471")]
+
+
+@pytest.mark.parametrize("wording, word", _WORDINGS, ids=range(len(_WORDINGS)))
+def test_where_in_a_sentence_the_password_is(wording, word):
+    keys = passwords_module.Keys()
+    keys.text("Dear customer,\r\nyour invoice is attached. " + wording.format(word) + "\r\nKind regards,\r\nA. Nobody", "in the message")
+    words = [found for found, _ in keys.words()]
+    assert word in words
+    if "letters" not in wording:
+        assert words.index(word) < 40
+
+
+@pytest.mark.parametrize("page", [
+    "<html><body><p>Password: <b>Kw<span>-44</span>71</b></p>", "<html><p>Pass&#119;ord:&nbsp;K&#119;-4471</p>",
+    "<html><style>p {color: red}</style><td>password</td><td>Kw-4471</td>", "<div>Password: Kw<!-- no -->-4471</div>",
+    "<html><body>Password: K\u200bw-44\u00ad71</body>"])
+def test_a_password_cut_up_by_the_page_it_is_on(page):
+    keys = passwords_module.Keys()
+    keys.text(page, "in the message")
+    assert _LOCKED_WORD in keys.near
+
+
+def test_the_password_may_be_anywhere_beside_the_archive(write):
+    body, name = _locked("zip_aes128.zip"), "zip_aes128.zip"
+    page = ("<html><body><p>Password: Kw-4471</p><script>var b = atob('" + base64.b64encode(body).decode() + "');</script></body></html>").encode()
+    for file, data, where in (
+            ("a.eml", _mail_with(name, body, "see above", subject="Invoice, password Kw-4471"), "in the message"),
+            ("a.eml", _mail_with("invoice password Kw-4471.zip", body, "see attached"), "in a file's name"),
+            ("a.eml", _mail_with("fw.eml", _mail_with(name, body)), "in the message"),
+            ("a.html", page, "in the page"), ("a.eml", _mail_with("page.html", page, "see page"), "in the message"),
+            ("a.zip", _zip_bytes([(name, body), ("read me.txt", b"the password is Kw-4471")]), "in a file beside it"),
+            ("a.zip", _zip_bytes([(name, body), ("go.cmd", b"@unzip -p Kw-4471 -PKw-4471 a.zip")]), "in a file beside it"),
+            ("a.msg", _office_file({"__substg1.0_1000001F": "Password: Kw-4471".encode("utf-16-le"), "__attach_version1.0_#00000000": {
+                "__substg1.0_37010102": body, "__substg1.0_3707001F": name.encode("utf-16-le")}}), "in the message")):
+        report = analyse(write(file, data))
+
+        def every(one):
+            return [one, *(deeper for c in one.children for deeper in every(c))]
+        opened = [one for one in every(report) if "archive_password_given" in {f["key"] for f in one.findings}]
+        assert opened and ("run.bat", _sha(_LOCKED_BAT)) in _mail_leaves(opened[0]), (file, where)
+        assert where in opened[0].data["archive"]["password_was"][0]
+
+
+def test_a_password_in_the_comment_of_the_archive(write):
+    body = bytearray(_locked("zip_old.zip"))
+    note = b"Password: Kw-4471"
+    body[-2:] = struct.pack("<H", len(note))
+    report = analyse(write("a.zip", bytes(body) + note))
+    assert len(report.children) == 2 and report.data["archive"]["password_was"] == ["in the archive's comment"]
+    assert not at_gate(report, "medium")        # not sent, and what is in it is harmless
+
+
+@pytest.mark.parametrize("make", [
+    lambda b, word: _standard_package(b, word), lambda b, word: _agile_package(b, word)])
+def test_a_document_is_opened_with_the_password_of_its_message(write, make):
+    document = _office_file(make(_zip_bytes([("[Content_Types].xml", b"<x/>"), ("run.bat", _OFFICE_DROPPER)]), _LOCKED_WORD))
+    report = analyse(write("a.eml", _mail_with("offer.docx", document)))
+    inside = next(c for c in report.children if c.filename == "offer.docx")
+    keys = {f["key"]: f["severity"] for f in inside.findings}
+    assert keys["ole_password_given"] == "low" and "ole_opens_by_itself" not in keys and "ole_encrypted" not in keys
+    assert inside.children[0].children and _LOCKED_WORD not in json.dumps(inside.data) + json.dumps(inside.findings)
+
+
+@pytest.mark.parametrize("how", ["md5", 128])
+def test_an_old_workbook_is_opened_with_the_password_of_its_message(write, how):
+    _, shut = _xls_shut(how, _xls_link("cmd", "/c calc.exe"), *_xls_rest(), password=_LOCKED_WORD)
+    report = analyse(write("a.eml", _mail_with("offer.xls", _office_file({"Workbook": shut}))))
+    inside = next(c for c in report.children if c.filename == "offer.xls")
+    assert "ole_password_given" in {f["key"] for f in inside.findings}
+    assert "ole_dde_command" in {f["key"] for f in inside.children[0].findings}
+
+
+def test_what_ciphers_of_archives_rest_on():
+    data = bytes(range(256)) * 5
+    for size in (16, 24, 32):
+        key = data[7:7 + size]
+        assert aes_module.decrypted(key, aes_module.encrypted(key, data)) == data
+        assert aes_module.encrypted(key, data[:16]) == _aes_packed(key, data[:16])
+    with pytest.raises(ValueError, match="5 bytes"):
+        aes_module.encrypted(b"short", data)
+    assert aes_module.encrypted(bytes(16), b"short") == b""
+    # Keys as the formats say it, one number at a time.
+    for power in (0, 1, 8, 9, 16, 17):
+        plain = b"".join(b"salt" + "p\u00e4".encode("utf-16-le") + n.to_bytes(8, "little") for n in range(1 << power))
+        assert locks_module.seven_key("p\u00e4", b"salt", power) == hashlib.sha256(plain).digest()
+    assert locks_module.seven_key("ab", b"salt", 63) == b"salta\0b\0" + bytes(24)
+    digest, start = hashlib.sha1(), b""
+    for n in range(1 << 18):
+        digest.update(b"a\0b\0salt1234" + n.to_bytes(3, "little"))
+        if n % 16384 == 0:
+            start += digest.digest()[19:]
+    made = digest.digest()
+    assert locks_module.rar3_key("ab", b"salt1234") == (b"".join(made[n:n + 4][::-1] for n in range(0, 16, 4)), start)
+    # The numbers WinZip's AES counts with go on from one piece to the next.
+    long = bytes((1 << 20) + 40)
+    whole = locks_module.counted(b"k" * 32, long)
+    assert whole[1 << 20:] == aes_module.encrypted(b"k" * 32, struct.pack("<QQ", 65537, 0) + struct.pack("<QQ", 65538, 0) + struct.pack("<QQ", 65539, 0))[:40]
+    assert b"".join(locks_module.chained(b"k" * 16, b"s" * 16, iter([data[:5], data[5:40], data[40:]]))) == aes_module.chained(b"k" * 16, b"s" * 16, data)
+
+
+def test_one_archive_with_two_passwords(write):
+    first, second = _locked("zip_old.zip"), _locked("zip_aes128.zip")
+    report = analyse(write("a.eml", _mail_of(_mail_part(b"Content-Type: text/plain", b"Passwords: abc, Kw-4471"),
+                                             _mail_attached(b"a.zip", first), _mail_attached(b"b.zip", second))))
+    assert [len(c.children) for c in report.children if c.filename.endswith(".zip")] == [2, 2]
+
+
+def test_trying_passwords_has_an_end(write, monkeypatch):
+    words = " ".join(f"word{n}" for n in range(20_000))
+    started = time.monotonic()
+    config = {**DEFAULT_CONFIG, "archive_password_seconds": 1}
+    for name in ("rar5.rar", "rar4.rar", "seven.7z", "zip_old.zip"):
+        report = analyse(write("a.eml", _mail_with(name, _locked(name), "password " + words)), config)
+        assert not report.children[0].children or report.children[0].filename != name
+    assert time.monotonic() - started < 40
+    # A lock that asks for 16 million rounds is not waited for again and again.
+    keys = passwords_module.Keys()
+    keys.text(words, "in the message")
+    finder = passwords_module.Finder(keys, [0.5])
+    assert finder.find(lambda word: time.sleep(0.05)) is None and finder.gave_up and finder.left[0] < 0.1
+    assert passwords_module.Finder(keys, [5.0], lambda: True).find(lambda word: False) is None
+
+
+def test_very_much_text_is_read_for_passwords_in_time():
+    started = time.monotonic()
+    for text in ("password " * 200_000, "<" * 400_000, "<b>password" * 100_000, "\"" * 400_000, "password:" + " " * 400_000, "a" * 1_000_000,
+                 "<!--" * 200_000, "-p" * 300_000, "\u5bc6\u7801" * 200_000, "<style>" * 100_000, "pass\n" * 200_000):
+        keys = passwords_module.Keys()
+        keys.text("<html>" + text, "in the message")
+        keys.text(text, "in the message")
+        keys.name(text[:5000])
+        assert len(keys.near) <= 256 and len(keys.far) <= 5001
+    assert time.monotonic() - started < 30
+
+
+def test_locked_archives_survive_anything():
+    rng = random.Random(55)
+    keys = passwords_module.Keys((_LOCKED_WORD,))
+    for name in _LOCKED:
+        for _ in range(40):
+            body = bytearray(_locked(name))
+            for _ in range(rng.randrange(1, 4)):
+                at = rng.randrange(8, len(body))
+                body[at] = rng.choice([0, 255, body[at] ^ 1 << rng.randrange(8), rng.randrange(256)])
+            finder = passwords_module.Finder(keys, [2.0])
+            handle = io.BytesIO(bytes(body))
+            try:
+                if name.endswith(".zip"):
+                    archive = zips_module.Archive(handle, finder=finder)
+                    for member in archive.listed:
+                        content = archive.unlocked(member, 1 << 20)
+                        content and content.read()
+                elif name.endswith(".7z"):
+                    archive = sevenzip_module.Archive(handle, finder)
+                    archive.unlock()
+                    for _, content in archive.contents():
+                        content.read()
+                else:
+                    archive = rar.Archive(handle, finder)
+                    archive.unlock(lambda: False)
+                    for _, content in archive.contents(archive.readable, lambda: False):
+                        content.read()
+            except (ValueError, EOFError, struct.error, IndexError, lzma.LZMAError, zlib.error):
+                pass
+
+
+@pytest.mark.parametrize("name", ["zip_old.zip", "zip_stored.zip"])
+def test_a_wrong_password_that_passes_the_first_check_is_not_taken(name):
+    """ZIP's first cipher has one byte to tell a wrong one by, so one in 256
+    comes further."""
+    keys = passwords_module.Keys(tuple(f"wrong {n}" for n in range(2000)) + (_LOCKED_WORD,))
+    finder = passwords_module.Finder(keys, [20.0])
+    archive = zips_module.Archive(io.BytesIO(_locked(name)), finder=finder)
+    got = {m.name: archive.unlocked(m, 1 << 20).read() for m in archive.listed}
+    assert got == {"run.bat": _LOCKED_BAT, "b.txt": _LOCKED_TXT} and list(finder.found) == [_LOCKED_WORD]
+
+
+def _zip_locked_by(raw, body, crc=True):
+    """One file, packed and encrypted as zip does it, with these bytes as the password."""
+    packer = zlib.compressobj(9, zlib.DEFLATED, -15)
+    plain = bytes(11) + bytes([zlib.crc32(body) >> 24]) + packer.compress(body) + packer.flush()
+    # The cipher is mixed with what was before it, so each byte is found in turn.
+    shut = bytearray()
+    for n, byte in enumerate(plain):
+        made = locks_module.Traditional(raw).decrypted(bytes(shut) + b"\0")[n]
+        shut.append(made ^ byte)
+    head = struct.pack("<HHHHHIIIHH", 20, 1, 8, 0, 0, zlib.crc32(body), len(shut), len(body), 5, 0)
+    return (b"PK\3\4" + head + b"a.txt" + shut + b"PK\1\2\x14\0" + head + bytes(10) + bytes(4) + b"a.txt"
+            + b"PK\5\6" + struct.pack("<HHHHIIH", 0, 0, 1, 1, 51, 35 + len(shut), 0))
+
+
+@pytest.mark.parametrize("how", ["utf-8", "cp1252", "cp850", "cp1251"])
+def test_a_password_with_letters_that_are_not_ascii(how):
+    word = "\u043f\u0430\u0440\u043e\u043b\u044c7" if how == "cp1251" else "pass\u00e9"
+    finder = passwords_module.Finder(passwords_module.Keys((word,)), [20.0])
+    archive = zips_module.Archive(io.BytesIO(_zip_locked_by(word.encode(how), b"some text " * 9)), finder=finder)
+    assert archive.unlocked(archive.listed[0], 1000).read() == b"some text " * 9
+
+
+def test_the_aes_of_a_zip_is_found_among_other_things_in_its_header():
+    body = _locked("zip_aes128.zip")
+    at = struct.unpack_from("<H", body, 26)[0] + 30
+    size = struct.unpack_from("<H", body, 28)[0]
+    more = b"\x55\x54\x05\x00\x01abcd" * 2
+    changed = body[:28] + struct.pack("<H", size + len(more)) + body[30:at] + more + body[at:]
+    finder = passwords_module.Finder(passwords_module.Keys((_LOCKED_WORD,)), [20.0])
+    archive = zips_module.Archive(io.BytesIO(changed), read_directory=False, finder=finder)
+    member = archive.unlisted(5)[0]
+    assert archive.unlocked(member, 1 << 20).read() in (_LOCKED_BAT, _LOCKED_TXT)
+
+
+@pytest.mark.parametrize("salt, start", [(b"", b""), (b"s" * 16, b"i" * 16), (b"abc", b"12345678"), (b"", b"i" * 7)])
+def test_the_salt_of_a_7z(salt, start):
+    """7-Zip writes none, and reads one that is there."""
+    settings = bytes([5 | bool(salt) << 7 | bool(start) << 6, max(len(salt) - 1, 0) << 4 | max(len(start) - 1, 0)]) + salt + start
+    archive = sevenzip_module.Archive.__new__(sevenzip_module.Archive)
+    archive._password, archive._keys = "word", {}
+    key = hashlib.sha256(b"".join(salt + "word".encode("utf-16-le") + n.to_bytes(8, "little") for n in range(32))).digest()
+    data = bytes(range(256))
+    assert b"".join(archive._deciphered(settings, iter([data]))) == aes_module.chained(key, start.ljust(16, b"\0"), data)
+    with pytest.raises(ValueError, match="2 to the 40"):
+        archive._deciphered(bytes([40, 0]), iter([data]))
+
+
+def test_what_a_rar_says_about_its_locks():
+    archive = rar.Archive(io.BytesIO(_locked("rar5.rar")))
+    assert all(m.encrypted and m.lock.check and m.lock.mixed and m.lock.power == 15 for m in archive.members)
+    assert not any(archive.readable(m) for m in archive.members)
+    with pytest.raises(rar.Encrypted):
+        rar.Archive(io.BytesIO(_locked("rar5_hidden.rar")))
+    with pytest.raises(rar.Encrypted):
+        rar.Archive(io.BytesIO(_locked("rar4_hidden.rar")), passwords_module.Finder(passwords_module.Keys(("x",)), [5.0]))
+    # Damaged, what tells a wrong password is left out, and the file itself has to.
+    body = bytearray(_locked("rar5.rar"))
+    for member in archive.members:
+        at = body.index(member.lock.check)
+        body[at] ^= 1
+    archive = rar.Archive(io.BytesIO(bytes(body)), passwords_module.Finder(passwords_module.Keys(("x", _LOCKED_WORD)), [20.0]))
+    assert not any(m.lock.check for m in archive.members) and archive.unlock(lambda: False)
+    assert sorted(c.read() for _, c in archive.contents(archive.readable, lambda: False)) == [_LOCKED_BAT, _LOCKED_TXT]
+    # And when there is no time, none of it is done.
+    archive = rar.Archive(io.BytesIO(bytes(body)), passwords_module.Finder(passwords_module.Keys((_LOCKED_WORD,)), [20.0], lambda: True))
+    assert not archive.unlock(lambda: True)
+
+
+def test_a_year_is_a_password_when_the_message_says_so():
+    keys = passwords_module.Keys()
+    keys.year("Mon, 05 Jan 2026 10:00:00 +0000, and 2025, and 2024")
+    assert set(keys.near) == {"2026", "20262026", "2025", "20252025"}

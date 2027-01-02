@@ -1,5 +1,51 @@
 # Changelog
 
+## Version 0.7.55 - passwords that come with what they lock
+
+An archive with a password is how malware gets past a mail filter, and the person
+it is meant for has to be told the password. So it is there to be read.
+
+### Opened now
+
+- **ZIP** in both of its ciphers, **7z**, and **RAR** 3 to 7, with their lists of
+  files encrypted or not, solid, and in parts.
+- **Office documents** with a password: those of 2007 and later, and `.xls` before
+  that.
+
+### Where the password is looked for
+
+In a message's text, page and subject, in the page that builds the archive, in the
+names of files, in texts and batch files beside it, and in the archive's own
+comment. What is near a word for "password" is tried first, in some thirty
+languages, then a few that are in general use (`infected` among them), then every
+other word. Tags, entities and letters that do not show, put into a page to cut the
+password up, are seen through.
+
+`--password WORD` gives one to try, and can be given more than once.
+
+Twenty seconds are spent on trying at most, of the sixty there are for what is in a
+file (`archive_password_seconds`). If that was not enough for all, it is said.
+
+### Said
+
+- `archive_password_given`, `ole_password_given`: `low`. Statements and pay slips
+  are sent like this as well, and what is inside was examined.
+- `archive_locked_program`: `medium`, for an encrypted archive that was sent, in a
+  message or built by a page, with a program, script or disk image in it. Also when
+  no password opens it: most such archives give the names of their files.
+- No report has the password in it, only where it was.
+
+Of 37 harmless messages and pages built the way such mail is written, in 13
+languages and every format above, none was opened before and all are now. Of 4,133
+harmless messages and documents none is held that was not.
+
+Not read: a password in a picture, PDFs with a password, and RAR 2 with one.
+
+### Tests
+
+Random bytes in the tests are the same in every run. With fresh ones, one test
+failed once in about 500 runs, and it stopped the release of v0.7.53.
+
 ## Version 0.7.54 - mail, and a way to stall a scan closed
 
 ### A scan could be stalled

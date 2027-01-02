@@ -32,9 +32,10 @@ import struct
 import zipfile
 import zlib
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterator
 
-from . import inflate64
+from . import inflate64, locks
+from .passwords import Finder
 
 try:        # Python 3.14
     from compression import zstd as _zstd
@@ -68,6 +69,8 @@ class Member:
     encrypted: bool
     crc: int | None
     listed: bool = True
+    #: What its first cipher has to check a password with.
+    check: int = 0
 
     @property
     def is_directory(self) -> bool:
@@ -321,8 +324,9 @@ class Archive:
     """`handle` is an open file, or a file object over a ZIP inside one, or over
     the parts of one that was cut, with where each of them begins in `disks`."""
 
-    def __init__(self, handle, read_directory: bool = True, disks: list[int] | None = None):
-        self._handle = handle
+    def __init__(self, handle, read_directory: bool = True, disks: list[int] | None = None,
+                 finder: Finder | None = None):
+        self._handle, self._finder = handle, finder
         self.size = handle.seek(0, io.SEEK_END)
         self.problems: list[str] = []
         self.listed: list[Member] = []
@@ -370,7 +374,7 @@ class Archive:
         raw = self._at(offset, _HEADER.size)
         if len(raw) < _HEADER.size:
             return None
-        mark, version, flags, method, _, _, crc, stored, size, name, extra = _HEADER.unpack(raw)
+        mark, version, flags, method, clock, _, crc, stored, size, name, extra = _HEADER.unpack(raw)
         if mark != _LOCAL:
             return None
         text = self._at(offset + _HEADER.size, name)
@@ -382,7 +386,8 @@ class Archive:
         unknown = after or _UNKNOWN in (stored, size)
         return Member(text.decode("utf-8" if flags & 0x800 else "cp437", "replace"),
                       offset, None if unknown else stored, None if unknown else size, method,
-                      bool(flags & 1), None if unknown else crc, listed=False), start
+                      bool(flags & 1), None if unknown else crc, listed=False,
+                      check=clock >> 8 if flags & 8 else crc >> 24), start
 
     def contents(self, member: Member, most: int) -> Content:
         found = self._header(member.offset)
@@ -399,6 +404,102 @@ class Archive:
             return member.encrypted
         found = self._header(member.offset)
         return found is None or found[0].encrypted
+
+    # Encrypted ones.
+
+    def unlocked(self, member: Member, most: int) -> Content | None:
+        """What is in an encrypted member, when a password that came with it
+        opens it."""
+        found = self._header(member.offset)
+        if self._finder is None or found is None or member.size == 0:
+            return None
+        beside, start = found
+        stored = member.stored if member.stored is not None else beside.stored
+        end = self.size if stored is None else min(self.size, start + stored)
+        if end - start > most + 64:
+            return None
+        aes = self._aes(member.offset, start) if 99 in (member.method, beside.method) else None
+        return (self._modern(member, start, end, aes, most) if aes
+                else None if member.method == 99 else self._old(member, beside, start, end, most))
+
+    def _aes(self, offset: int, start: int) -> tuple[int, int] | None:
+        """(the size of its key, how it is packed) from the header beside it."""
+        name, extra = struct.unpack("<HH", self._at(offset + 26, 4))
+        held, at = self._at(start - extra, extra), 0
+        while at + 4 <= len(held):
+            kind, size = struct.unpack_from("<HH", held, at)
+            if kind == 0x9901 and size >= 7 and at + 11 <= len(held) and held[at + 8] in (1, 2, 3):
+                return 8 + 8 * held[at + 8], struct.unpack_from("<H", held, at + 9)[0]
+            at += 4 + size
+        return None
+
+    def _modern(self, member: Member, start: int, end: int, aes: tuple[int, int], most: int) -> Content | None:
+        size, method = aes
+        salt, told = self._at(start, size // 2), self._at(start + size // 2, 2)
+        begins, ends = start + size // 2 + 2, end - 10
+        if ends < begins or self._finder is None:
+            return None
+        body: list[bytes] = []
+
+        def opens(word: str) -> bool:
+            for raw in _spelled(word):
+                key, check, mark = locks.zip_keys(raw, salt, size)
+                if mark == told:
+                    packed = body[0] if body else self._at(begins, ends - begins)
+                    body[:] = [packed]
+                    if locks.checked(check, packed, self._at(ends, 10)):
+                        body.append(key)
+                        return True
+            return False
+        if self._finder.find(opens) is None:
+            return None
+        # One of its two versions leaves the checksum out, for it would say
+        # what is in it.
+        held = Member(member.name, 0, None, member.size, method, False, member.crc or None)
+        return Content(io.BytesIO(locks.counted(body[1], body[0])), 0, ends - begins, held, most)
+
+    def _old(self, member: Member, beside: Member, start: int, end: int, most: int) -> Content | None:
+        if end - start < 12 or self._finder is None:
+            return None
+        first = self._at(start, min(end - start, 12 + 2048))
+        checks = {beside.check, (member.crc or 0) >> 24} if member.crc else {beside.check}
+        held = Member(member.name, 0, None, member.size, member.method, False, member.crc)
+        got: list[bytes] = []
+        finder = self._finder
+
+        def rest(cipher: locks.Traditional) -> Iterator[bytes]:
+            for at in range(start + len(first), end, _BLOCK):
+                if finder.stop():
+                    raise TimeoutError("no time left")
+                yield cipher.decrypted(self._at(at, min(_BLOCK, end - at)))
+
+        def opens(word: str) -> bool:
+            for raw in _spelled(word):
+                cipher = locks.Traditional(raw)
+                if cipher.decrypted(first[:12])[11] not in checks:
+                    continue
+                # One wrong password in 256 comes this far, and what it makes of
+                # the rest does not unpack.
+                begun = cipher.decrypted(first[12:])
+                if held.method and not _unpacks(begun, held, most, whole=12 + len(begun) >= end - start):
+                    continue
+                got[:] = [begun]
+                if not held.method:
+                    # Not packed, so its checksum has to tell.
+                    got.extend(rest(cipher))
+                    if held.crc is not None and zlib.crc32(b"".join(got)) != held.crc:
+                        continue
+                else:
+                    ciphers[:] = [cipher]
+                return True
+            return False
+        ciphers: list[locks.Traditional] = []
+        if finder.find(opens) is None:
+            return None
+        if ciphers:
+            got.extend(rest(ciphers[0]))
+        got = [b"".join(got)]
+        return Content(io.BytesIO(got[0]), 0, len(got[0]), held, most)
 
     def unlisted(self, most: int, floor: int = 0) -> list[Member]:
         """Files with a header of their own, in bytes from `floor` that no
@@ -438,6 +539,34 @@ class Archive:
                 at = max(at + 4, found[1] + (found[0].stored or 0))
             at = max(at, high)
         return out
+
+
+def _spelled(word: str) -> list[bytes]:
+    """A password as bytes: nothing in a ZIP says how its letters are kept."""
+    out = [word.encode("utf-8", "surrogatepass")]
+    if not word.isascii():
+        for how in ("cp1252", "cp437", "cp850", "cp1251", "cp932", "gbk"):
+            try:
+                raw = word.encode(how)
+            except UnicodeEncodeError:
+                continue
+            if raw not in out:
+                out.append(raw)
+    return out
+
+
+def _unpacks(begun: bytes, member: Member, most: int, whole: bool) -> bool:
+    """Whether the first of a member's packed data reads as that, and all of it
+    when this is `whole`."""
+    try:
+        content = Content(io.BytesIO(begun), 0, len(begun), member, most)
+        while content.read(65536):
+            pass
+    except EOFError:
+        return not whole
+    except Exception:
+        return False
+    return content.sound is not False or not whole
 
 
 def kept(exc: Exception) -> Exception:

@@ -58,7 +58,7 @@ from .archives import Budget, budget_from
 from .models import Report, machine_fault, reason
 from .filetype import signature_reach
 from . import staging as staging_module
-from . import blips, carve, installers, mail, msi, office, pyinstaller, resources
+from . import blips, carve, installers, mail, msi, office, passwords, pyinstaller, resources
 from .pe import signature_extent
 from .config import DEFAULT_CONFIG, config_bool, config_int, config_str, validate_config
 
@@ -250,7 +250,15 @@ def analyse(
                     if not found:
                         ctx["format_regions"] = _tried(report, "pictures", [], blips.regions, mapped, most)
                         ctx["format_regions_kind"] = "a picture or a file in the document"
-                        inside = _tried(report, "carried files", None, office.outline, mapped, most)
+                        budget.keys.name(path.name)
+                        finder = passwords.Finder(budget.keys, budget.password_seconds, budget.out_of_time)
+                        inside = _tried(report, "carried files", None, office.outline, mapped, most, finder)
+                        if inside and inside.said:
+                            # A message of Outlook's, and what it says.
+                            budget.keys.sent = True
+                            for text in inside.said:
+                                budget.keys.text(text, passwords.MESSAGE)
+                        ctx["password_was"] = next(iter(finder.found.values()), None)
                         if inside and (inside.some or inside.shut):
                             ctx["container"], ctx["carried"] = "document", inside
                             ctx["opens_by_itself"] = any(one.what == "decrypted" for one in inside.kept or ())
@@ -281,6 +289,10 @@ def analyse(
                     if most < size:
                         parts.problems.append(f"read the first {most} bytes of a longer file")
                     ctx["carried"] = parts
+                    budget.keys.sent = budget.keys.sent or ctx["family"] != "activemime"
+                    for text in parts.said:
+                        budget.keys.text(text, passwords.MESSAGE)
+                        budget.keys.year(text)
                     ctx["format_regions"], ctx["format_regions_kind"] = parts.places, "a part of the message"
                     ctx["opened_spans"] = parts.places
             except (OSError, ValueError) as exc:

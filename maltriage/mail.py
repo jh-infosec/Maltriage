@@ -249,6 +249,8 @@ class Mail:
         self.data, self.start, self.end = data, start, len(data) if end is None else end
         self.problems: list[str] = []
         self.encrypted = 0
+        #: What the message says to whoever reads it, for the passwords in it.
+        self.said: list[str] = []
         self._seen = 0
 
     def _say(self, what: str) -> None:
@@ -286,6 +288,8 @@ class Mail:
             self._say(f"over {_MOST_PARTS} parts, and no more are read")
             return
         found, body = headers(data, start, end)
+        if depth == 0:
+            self.said += [words(one) for name in ("subject", "date") for one in found.get(name, ())]
         said = [_KIND.match(value) for value in found.get("content-type", ())]
         types = [parameters(";" + one[2]) for one in said if one]
         kinds = [one[1].lower() for one in said if one]
@@ -361,6 +365,8 @@ class Mail:
         for family, mark in (("png", b"\x89PNG"), ("gif", b"GIF8"), ("jpeg", b"\xff\xd8\xff")):
             if content.startswith(mark) and (images.end_of(family, content) or 0) >= len(content) - 2:
                 what = "picture"
+        if what in ("text", "page") and len(self.said) < 64:
+            self.said.append(_in(content[:1 << 20], (types.get("charset") or [""])[0] or "utf-8"))
         if what == "text" and not encoded:
             what = "readable"       # in the file as it is, and read there
         yield Part(name, what, kind, content, [where], max(len(names), 1))
@@ -474,15 +480,18 @@ class Outline:
     counts: dict[str, int] = field(default_factory=dict)
     problems: list[str] = field(default_factory=list)
     size: int = 0               # how much of the file was read
+    said: list[str] = field(default_factory=list)
     shut = ""
 
 
-def read_again(family: str, start: int = 0) -> Callable[[Any, list[str]], Iterator[Part]]:
+def read_again(family: str, start: int = 0, said: list[str] | None = None) -> Callable[[Any, list[str]], Iterator[Part]]:
     """What gives the parts of a file of this kind."""
     def message(data, problems: list[str]) -> Iterator[Part]:
         whole = Mail(data, start)
         yield from whole.parts()
         problems += whole.problems
+        if said is not None:
+            said.extend(whole.said)
         if whole.encrypted:
             problems.append("encrypted, and stays shut")
 
@@ -501,7 +510,8 @@ def read_again(family: str, start: int = 0) -> Callable[[Any, list[str]], Iterat
 
 
 def outline(data, family: str, start: int = 0) -> Outline:
-    out = Outline(read_again(family, start), size=len(data))
+    said: list[str] = []
+    out = Outline(read_again(family, start, said), size=len(data), said=said)
     size = 0
     for one in out.again(data, out.problems):
         out.counts[one.what] = out.counts.get(one.what, 0) + 1

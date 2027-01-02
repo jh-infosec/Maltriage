@@ -11,8 +11,8 @@ cannot be read without everything before it. They are given in that order, and
 what is not wanted is decompressed and passed over.
 
 Everything the archive says about itself is checked against the file or
-bounded before it is used. PPMd is in `ppmd.py`, since v0.7.46. What is not
-read is anything encrypted, which is said.
+bounded before it is used. PPMd is in `ppmd.py`, since v0.7.46. What is
+encrypted is read when a password came with it (`passwords.py`).
 """
 
 from __future__ import annotations
@@ -26,7 +26,8 @@ import zlib
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 
-from . import inflate64, ppmd, zips
+from . import inflate64, locks, ppmd, zips
+from .passwords import Finder
 
 MAGIC = b"7z\xbc\xaf\x27\x1c"
 #: The largest list of files read, how many files, streams and coders one may
@@ -137,8 +138,12 @@ class _Header:
 
 
 class Archive:
-    def __init__(self, handle):
-        self._handle = handle
+    def __init__(self, handle, finder: Finder | None = None):
+        self._handle, self._finder = handle, finder
+        self._password: str | None = None
+        self._keys: dict[tuple[str, bytes, int], bytes] = {}
+        #: Whether what is encrypted in it can be read.
+        self.unlocked = False
         self._size = handle.seek(0, io.SEEK_END)
         self.members: list[Member] = []
         self._folders: list[_Folder] = []
@@ -163,15 +168,69 @@ class Archive:
                 return
             if kind != 0x17:
                 break
-            packed, folders, _ = self._streams(reader)
+            packed, folders, parts = self._streams(reader)
             if len(folders) != 1:
                 break
-            if folders[0].encrypted:
+            if folders[0].encrypted and not self._opened(folders[0], packed, folders[0].size, parts[0][2]):
                 raise Encrypted("the list of files is encrypted")
             if folders[0].size > _MOST_HEADER:
                 raise ValueError(f"a list of files of {folders[0].size} bytes")
             header = b"".join(self._unpacked(folders[0], packed))
         raise ValueError("a list of files that does not read")
+
+    def _opened(self, folder: _Folder, packed: list[tuple[int, int]], size: int, crc: int | None) -> bool:
+        """Whether a password is found that the first `size` bytes of this
+        stream unpack with. Nothing else tells a wrong one."""
+        if self._finder is None or size > _MOST_HEADER << 2:
+            return False
+        finder = self._finder
+
+        def opens(word: str) -> bool:
+            self._password = word
+            found = 0
+            left = size
+            try:
+                for piece in self._unpacked(folder, packed):
+                    found = zlib.crc32(piece[:left], found)
+                    left -= min(len(piece), left)
+                    if not left:
+                        break
+                    if finder.stop():
+                        return False
+            except Exception:
+                return False
+            return not left and (found == crc if crc is not None else len(folder.coders) > 1)
+        self._password = finder.find(opens)
+        self.unlocked = self._password is not None
+        return self.unlocked
+
+    def unlock(self) -> bool:
+        """Look for the password of the files, by the one that is quickest to
+        unpack. A list of files that was encrypted has the same."""
+        first: dict[int, Member] = {}
+        for member in self.members:
+            if member.encrypted and member.folder is not None:
+                first.setdefault(member.folder, member)
+        for folder, member in sorted(first.items(), key=lambda item: item[1].size)[:3]:
+            if self._opened(self._folders[folder], self._packed, member.size, member.crc):
+                return True
+        return False
+
+    def _deciphered(self, settings: bytes, pieces: Iterator[bytes]) -> Iterator[bytes]:
+        if self._password is None or len(settings) < 2:
+            raise ValueError("encrypted, and no password opens it")
+        first, second = settings[:2]
+        salt_size = (first >> 7 & 1) + (second >> 4)
+        start_size = (first >> 6 & 1) + (second & 15)
+        salt, start = settings[2:2 + salt_size], settings[2 + salt_size:2 + salt_size + start_size]
+        power = first & 63
+        if power > locks.MOST_POWER and power != 63:
+            raise ValueError(f"a key that is hashed 2 to the {power} times")
+        known = (self._password, salt, power)
+        if known not in self._keys:
+            self._keys.clear()
+            self._keys[known] = locks.seven_key(*known)
+        return locks.chained(self._keys[known], start.ljust(16, b"\0")[:16], pieces)
 
     def extents(self, base: int) -> list[tuple[int, int]]:
         """Where the packed streams of what is not encrypted are, counted
@@ -366,6 +425,8 @@ class Archive:
             return _bcj2([io.BufferedReader(Pieces(i)) for i in inputs], size)
         if into != 1 or out != 1:
             raise ValueError("a step with more than one end")
+        if method == _AES:
+            return self._deciphered(settings, inputs[0])
         return _step(method, settings, inputs[0], size)
 
     def _input(self, folder: _Folder, packed, number: int, depth: int) -> Iterator[bytes]:
@@ -396,7 +457,7 @@ class Archive:
         asked while what nobody wants is passed over."""
         stream, current, failed = None, None, None
         for member in self.members:
-            if member.folder is None or member.is_directory or member.encrypted:
+            if member.folder is None or member.is_directory or member.encrypted and not self.unlocked:
                 continue
             if member.folder != current:
                 current, failed = member.folder, None

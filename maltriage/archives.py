@@ -58,7 +58,8 @@ from typing import Any
 from .base import RandomAccessExtractor
 from .config import config_bool, config_int, config_list
 from .models import machine_fault, mk_finding, reason
-from . import (cab, chm, disk, inno, installers, mail, msi, nsis, onenote, pyinstaller, rar, resources, rtf, sevenzip, sfx,
+from . import (cab, chm, disk, inno, installers, mail, msi, nsis, onenote, passwords, pyinstaller, rar, resources,
+               rtf, scripts, sevenzip, sfx,
                vdisk, volumes, xlm, zips)
 from .embedded import Decoded
 
@@ -153,6 +154,10 @@ class Budget:
     #: here runs: 200,000 empty entries in a 17 MB file cost 114 MB to open.
     max_directory_bytes: int = 4194304
     deadline: float | None = None
+    #: Passwords that came with what is looked at, and the seconds left to try
+    #: them in, of the whole tree.
+    keys: passwords.Keys = field(default_factory=passwords.Keys)
+    password_seconds: list[float] = field(default_factory=lambda: [20.0])
 
     entries_used: int = 0
     listed_used: int = 0
@@ -242,6 +247,8 @@ def budget_from(config: dict[str, Any]) -> Budget:
         max_listed=config_int(config, "archive_max_listed_entries", 10000),
         max_directory_bytes=config_int(config, "archive_max_directory_bytes", 4194304),
         deadline=time.monotonic() + seconds,
+        keys=passwords.Keys(tuple(str(word) for word in config_list(config, "archive_passwords", []))),
+        password_seconds=[float(config_int(config, "archive_password_seconds", 20))],
     )
 
 
@@ -435,6 +442,14 @@ _RUNNABLE_EXTENSIONS = (".exe", ".scr", ".com", ".pif", ".cpl", ".dll", ".msi", 
                         ".cmd", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta",
                         ".ps1", ".lnk", ".jar", ".chm", ".reg")
 
+#: And what is a disk once it is opened, whose files have no mark of where they
+#: came from.
+_LOCKED_AWAY = _RUNNABLE_EXTENSIONS + (".iso", ".img", ".vhd", ".vhdx", ".url", ".docm", ".xlsm", ".one")
+#: Files that somebody reads, or that hand a password to an unpacker.
+_TEXTS = (".txt", ".htm", ".html", ".md", ".nfo", ".diz", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".hta", ".wsf", ".ini",
+          ".url", ".log", ".csv", ".rtf")
+_MOST_SAID = 1 << 20
+
 #: What a file is most likely for, by its name: Windows runs it, it can
 #: carry something that runs, or it is only looked at. Any other name comes
 #: before the last of these.
@@ -611,6 +626,14 @@ class ArchiveExtractor(RandomAccessExtractor):
                 f"of this container were not unpacked")
             return data
 
+        budget.keys.name(path.name)
+        if ctx.get("written_files"):
+            # Something written as text, so this is a page or a script, and what
+            # it says to whoever opens it is for what it builds.
+            budget.keys.sent = True
+            with path.open("rb") as handle:
+                budget.keys.text(handle.read(_MOST_SAID).decode("utf-8", "replace"), passwords.PAGE)
+        data["_finder"] = passwords.Finder(budget.keys, budget.password_seconds, budget.out_of_time)
         data["_depth"] = depth
         beside = data["_beside"] = volumes.Beside(path, staged=depth > 0)
         if staging is None:
@@ -701,6 +724,15 @@ class ArchiveExtractor(RandomAccessExtractor):
                 data.setdefault("_unwritten", reason(exc))
 
         beside.close()
+        finder = data.pop("_finder", None)
+        if finder is not None:
+            if finder.found:
+                data["password_was"] = sorted(set(finder.found.values()))
+            if finder.gave_up:
+                data["parse_errors"].append("passwords: not all that may be one were tried in the time there is")
+        if budget.keys.sent and (data["encrypted_members"] or data.get("opened_members")):
+            data["sent"] = True
+        self._said(data, budget.keys)
         for key in ("_opened", "_depth", "_beside", "_disks"):
             data.pop(key, None)
         queues = data.pop("_queues", [])
@@ -786,6 +818,27 @@ class ArchiveExtractor(RandomAccessExtractor):
                 "macro project is not evidence that there is none")
         return data
 
+    @staticmethod
+    def _said(data: dict[str, Any], keys: passwords.Keys) -> None:
+        """Look for passwords in the texts among what was unpacked, before any
+        of it is analysed: one may be for the file beside it."""
+        read = 0
+        for member in data["staged"]:
+            name = str(member.get("inside") or "")
+            if data["format"] != "ooxml":
+                keys.name(name)
+            if not name.lower().endswith(_TEXTS) or read >= 64:
+                continue
+            try:
+                with open(member["path"], "rb") as handle:
+                    raw = handle.read(_MOST_SAID)
+            except OSError:
+                continue
+            read += 1
+            text = scripts.decode(raw)
+            if text is not None:
+                keys.text(text, passwords.MESSAGE if data["format"] in ("mail", "tnef") else passwords.BESIDE)
+
     # One reader per format. Each one yields the same shape so the findings
     # below do not have to know which container they came from.
 
@@ -815,15 +868,22 @@ class ArchiveExtractor(RandomAccessExtractor):
 
     def _zip_members(self, handle, staging: Path | None, budget: Budget,
                      data: dict[str, Any], prefix: str, floor: int = 0) -> None:
-        archive = zips.Archive(handle, disks=data.pop("_disks", None))
+        archive = zips.Archive(handle, disks=data.pop("_disks", None), finder=data.get("_finder"))
         hidden = archive.unlisted(max(0, budget.max_listed - budget.listed_used), floor)
         if archive.has_directory and hidden:
             data["unlisted_members"] = data.get("unlisted_members", 0) + len(hidden)
         data["parse_errors"].extend(archive.problems)
         if prefix.startswith("appended") and rar.script(archive.comment):
             self._comment(archive.comment, staging, budget, data, prefix)
+        if archive.comment:
+            budget.keys.text(archive.comment.decode("utf-8", "replace"), passwords.COMMENT)
+        shut = sorted((m for m in archive.listed + hidden if m.encrypted and not m.is_directory and m.size),
+                      key=lambda m: m.stored or 0)
+        # Whether any opens is asked of the smallest, before what to open first
+        # is decided.
+        opens = any(self._unlocked(archive, member, budget) is not None for member in shut[:3])
         for member in _Queue(archive.listed + hidden, budget, data,
-                             unreadable=lambda m: m.encrypted):
+                             unreadable=lambda m: m.encrypted and not opens):
             if budget.out_of_time() or not budget.take_listing():
                 data["truncated"] = True
                 return
@@ -840,17 +900,28 @@ class ArchiveExtractor(RandomAccessExtractor):
             if not member.listed and archive.has_directory:
                 entry["unlisted"] = True
             if encrypted:
-                data["encrypted_members"] += 1
-                entry["staged"] = False
-                data["entries"].append(entry)
-                continue
-            try:
-                content = archive.contents(member, budget.max_member_bytes)
-            except Exception as exc:
-                content = _Unopened(exc)
+                content = self._unlocked(archive, member, budget) if opens else None
+                if content is None:
+                    data["encrypted_members"] += 1
+                    entry["staged"] = False
+                    data["entries"].append(entry)
+                    continue
+                data["opened_members"] = data.get("opened_members", 0) + 1
+            else:
+                try:
+                    content = archive.contents(member, budget.max_member_bytes)
+                except Exception as exc:
+                    content = _Unopened(exc)
             self._stage(content, prefix + member.name, entry, staging, budget, data)
             if data["truncated"]:
                 return
+
+    @staticmethod
+    def _unlocked(archive: zips.Archive, member: zips.Member, budget: Budget):
+        try:
+            return archive.unlocked(member, budget.max_member_bytes)
+        except (ValueError, struct.error, IndexError, EOFError, TimeoutError):
+            return None
 
     def _tar(self, path: Path, staging: Path | None, budget: Budget,
              data: dict[str, Any]) -> None:
@@ -929,16 +1000,17 @@ class ArchiveExtractor(RandomAccessExtractor):
         """The files of a 7z, in the order they are packed: most are one
         stream, so what is worth opening is chosen before any is."""
         try:
-            archive = sevenzip.Archive(handle)
+            archive = sevenzip.Archive(handle, data.get("_finder"))
         except sevenzip.Encrypted as exc:
             data["encrypted_members"] += 1
             data["parse_errors"].append(f"7z: {exc}, so not even names are known")
             return
         files = [m for m in archive.members if not m.is_directory]
-        chosen, left = _within(files, budget, lambda m: m.encrypted)
+        archive.unlock()
+        chosen, left = _within(files, budget, lambda m: m.encrypted and not archive.unlocked)
         data["_queues"] = [*data.get("_queues", []), _Left(left)]
         for member in files:
-            if member.encrypted or member.folder is None:
+            if member.encrypted and not archive.unlocked or member.folder is None:
                 if not budget.take_listing():
                     data["truncated"] = True
                     return
@@ -953,7 +1025,9 @@ class ArchiveExtractor(RandomAccessExtractor):
                 return
             data["member_count"] += 1
             entry = {"name": _display(prefix + member.name), "declared_size": member.size,
-                     "compressed_size": None, "encrypted": False}
+                     "compressed_size": None, "encrypted": member.encrypted}
+            if member.encrypted:
+                data["opened_members"] = data.get("opened_members", 0) + 1
             if id(member) not in chosen:
                 data["truncated"] = True
                 data["entries"].append({**entry, "staged": False})
@@ -1015,7 +1089,7 @@ class ArchiveExtractor(RandomAccessExtractor):
         comment is a member too: in one that unpacks itself it says what is
         run, and `prefix` is given for those."""
         try:
-            archive = rar.Archive(handle)
+            archive = rar.Archive(handle, data.get("_finder"))
         except rar.Encrypted as exc:
             data["encrypted_members"] += 1
             data["parse_errors"].append(f"rar: {exc}, so not even names are known")
@@ -1034,6 +1108,10 @@ class ArchiveExtractor(RandomAccessExtractor):
                 "and cannot be read from here")
         comment = archive.comment(budget.out_of_time)
         if comment:
+            budget.keys.text(comment.decode("utf-8", "replace"), passwords.COMMENT)
+        hidden = archive.version and archive._headers is not None
+        archive.unlock(budget.out_of_time)
+        if comment:
             self._comment(comment, staging, budget, data, prefix)
         elif any(not m.version and m.method for m in archive.comments):
             data["parse_errors"].append("rar: its comment is packed by a method that is not read")
@@ -1051,7 +1129,7 @@ class ArchiveExtractor(RandomAccessExtractor):
                 data["truncated"] = True
                 return
             data["member_count"] += 1
-            data["encrypted_members"] += member.encrypted
+            data["encrypted_members"] += member.encrypted and not member.key
             data["truncated"] = data["truncated"] or archive.readable(member)
             if member.link:
                 data["refused"].append({"name": _display(named(member)), "reason": "link entry"})
@@ -1064,7 +1142,9 @@ class ArchiveExtractor(RandomAccessExtractor):
                 return
             data["member_count"] += 1
             entry = {"name": _display(named(member)), "declared_size": member.size,
-                     "compressed_size": member.packed, "encrypted": False}
+                     "compressed_size": member.packed, "encrypted": member.encrypted or hidden}
+            if entry["encrypted"]:
+                data["opened_members"] = data.get("opened_members", 0) + 1
             place = prefix + member.name
             if member.stream:
                 # A stream has no folder, so a name with one leads out of the
@@ -1214,7 +1294,7 @@ class ArchiveExtractor(RandomAccessExtractor):
                         return
                 return
             document = office.Document(mapped, config_int(config, "ole_max_directory_entries", 8192))
-            for one in office.carried(document):
+            for one in office.carried(document, inside.finder):
                 if not stage(one):
                     return
             data["parse_errors"].extend(document.problems)
@@ -2032,6 +2112,23 @@ class ArchiveExtractor(RandomAccessExtractor):
                 "packed like that, and nothing here says what is in it", "medium"))
 
         encrypted = data.get("encrypted_members") or 0
+        opened = data.get("opened_members") or 0
+        if opened:
+            # Ordinary by itself: statements and pay slips are sent like this.
+            out.append(mk_finding(
+                self.name, "archive_password_given",
+                f"{opened} encrypted member(s), opened with a password that was "
+                f"{' and '.join(data.get('password_was') or ['found'])}, and examined", "low",
+                evidence=[{"name": "opened_members", "value": opened}]))
+        locked = sorted({str(entry.get("name") or "").lower().rstrip(". ").rpartition(".")[2]
+                         for entry in data.get("entries") or [] if entry.get("encrypted")
+                         and str(entry.get("name") or "").lower().rstrip(". ").endswith(_LOCKED_AWAY)})
+        if locked and data.get("sent"):
+            out.append(mk_finding(
+                self.name, "archive_locked_program",
+                "an encrypted archive that was sent, in a message or built by a page, with a file in it that "
+                f"Windows runs or opens as a disk ({', '.join(locked[:6])}). Encrypted, no mail filter sees it",
+                "medium", evidence=[{"name": "kinds", "value": locked[:6]}]))
         if encrypted:
             # Low. An encrypted archive is ordinary; what is not ordinary is
             # that nothing inside it can be examined, which is a fact about

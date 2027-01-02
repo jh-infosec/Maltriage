@@ -1,5 +1,5 @@
 """
-AES, to decrypt with only, in plain Python.
+AES in plain Python.
 
 Block by block that is some 100 KB a second. Here every block goes through at
 once: the first bytes of all of them are one string, the second bytes another,
@@ -48,8 +48,10 @@ def _boxes() -> tuple[bytes, bytes]:
 _BOX, _BACK = _boxes()
 #: Of the numbers a column is mixed by, what each makes of every byte.
 _BY = {n: bytes(_times(x, n) for x in range(256)) for n in (9, 11, 13, 14)}
-#: Where each byte of a block was before its row was moved.
+_DOUBLE = bytes(_doubled(x) for x in range(256))
+#: Where each byte of a block was before its row was moved, and the other way.
 _MOVED = tuple((n - 4 * (n % 4)) % 16 for n in range(16))
+_MOVE = tuple((n + 4 * (n % 4)) % 16 for n in range(16))
 
 
 def _round_keys(key: bytes) -> list[bytes]:
@@ -100,6 +102,39 @@ def decrypted(key: bytes, data: bytes) -> bytes:
             for n in range(4):
                 mixed.append((made[n][14] ^ made[(n + 1) % 4][11] ^ made[(n + 2) % 4][13]
                               ^ made[(n + 3) % 4][9]).to_bytes(count, "little"))
+        columns = mixed
+    out = bytearray(count * 16)
+    for n, column in enumerate(columns):
+        out[n::16] = column
+    return bytes(out)
+
+
+def encrypted(key: bytes, data: bytes) -> bytes:
+    """The other way round, for what is mixed with encrypted numbers."""
+    if len(key) not in (16, 24, 32):
+        raise ValueError(f"a key of {len(key)} bytes")
+    count = len(data) // 16
+    if not count:
+        return b""
+    keys = _round_keys(key)
+    added = keys[0]
+    columns = [data[n:count * 16:16] for n in range(16)]
+    for number in range(1, len(keys)):
+        # The key before, the box and the row, in one look-up; once as it is and
+        # once doubled.
+        boxed = [bytes(_BOX[x ^ k] for x in range(256)) for k in added]
+        rows = [(columns[_MOVE[n]], boxed[_MOVE[n]]) for n in range(16)]
+        added = keys[number]
+        if number == len(keys) - 1:
+            columns = [column.translate(bytes(x ^ k for x in table)) for (column, table), k in zip(rows, added)]
+            break
+        once = [int.from_bytes(column.translate(table), "little") for column, table in rows]
+        twice = [int.from_bytes(column.translate(bytes(_DOUBLE[x] for x in table)), "little") for column, table in rows]
+        mixed = []
+        for n in range(16):
+            at = n & ~3
+            b, c, d = (at + (n + k) % 4 for k in (1, 2, 3))
+            mixed.append((twice[n] ^ twice[b] ^ once[b] ^ once[c] ^ once[d]).to_bytes(count, "little"))
         columns = mixed
     out = bytearray(count * 16)
     for n, column in enumerate(columns):

@@ -88,6 +88,9 @@ It never claims a file is malicious. It ranks a queue.
 - Mail (`.eml`, `.mbox`), pages saved in one file (`.mht`, and those called `.doc`)
   and Outlook's `winmail.dat` opened: every attachment under its own name,
   forwarded and signed messages, and read as leniently as mail programs do
+- Encrypted archives (ZIP, 7z, RAR) and Office documents opened with the password
+  that came with them: in the message, the page, a file's name or a text beside it.
+  `--password WORD` gives one to try. It is never in a report
 - Archives and compressed programs found anywhere in a program, not only where
   an installer puts them
 - Self-extracting programs opened: a ZIP, RAR, 7z or cabinet behind a program, WiX
