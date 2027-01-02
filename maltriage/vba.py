@@ -70,7 +70,7 @@ CAPABILITY = (
     ("WinHttpRequest", re.compile(r"WinHttp\.WinHttpRequest", re.I)),
     ("ADODB.Stream", re.compile(r"ADODB\.Stream", re.I)),
     ("SaveToFile", re.compile(r"\.SaveToFile\b", re.I)),
-    ("Declare Lib", re.compile(r"^\s*(?:Public\s+|Private\s+)?Declare\s+(?:PtrSafe\s+)?"
+    ("Declare Lib", re.compile(r"^[^\S\n]*(?:Public\s+|Private\s+)?Declare\s+(?:PtrSafe\s+)?"
                                r"(?:Sub|Function)\b[^\n]*\bLib\b", re.I | re.M)),
     ("VirtualAlloc", re.compile(r"\bVirtualAlloc", re.I)),
     ("RtlMoveMemory", re.compile(r"\bRtlMoveMemory\b", re.I)),

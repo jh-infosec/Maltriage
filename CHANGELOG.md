@@ -1,5 +1,48 @@
 # Changelog
 
+## Version 0.7.54 - mail, and a way to stall a scan closed
+
+### A scan could be stalled
+
+A script, a page or a text with some 300 KB of empty lines in it took minutes, in
+every version that reads scripts. Padding of that kind is ordinary in malware.
+Patterns that began with the blank in front of a line went over all the empty
+lines from each of them. They no longer do. 168 files of 300 KB, each of one thing
+over and over in six kinds of file, are read in seconds.
+
+### Opened now
+
+Most of what is sent to be opened comes by mail, and mail was read as any other
+text. An attachment was found when it was base64 and looked like something, without
+its name; one written in another way was not found.
+
+- **Mail** (`.eml`, mailboxes, and any file that begins like a message): every
+  attachment under its own name, forwarded messages, messages signed in one piece,
+  and the page a message shows. An attachment that Windows runs is `medium`
+  (`document_runnable_file`), as in saved Outlook messages.
+- **Pages saved in one file** (`.mht`), also when they are called `.doc`, which Word
+  opens all the same, and the macros that are in them as `ActiveMime`.
+- **`winmail.dat`**, which is what others get when Outlook sends its own format.
+
+### Read as mail programs read
+
+They do not agree on what is broken, and a message can show a scanner one thing and
+its reader another. What any of them would open is opened: two encodings are both
+tried, a mark between the parts that is not the one announced is found, as are parts
+after the last one and files written into the text (`uuencode`). Of several names for
+one attachment, the one that Windows runs counts.
+
+Of 40 harmless messages built like attacks 29 were held, and all are now. Of 923
+harmless files from the tests of eleven mail libraries 8 are held, for a program or
+a batch file attached, or for being broken on purpose; of 699 more from other
+projects, not looked at until the end, one is, and it is damaged.
+
+Not read, and said: encrypted messages. Not read: messages sent in several pieces,
+and archives with a password, even when the message gives it.
+
+Compared with Python's own mail parser and with tnefparse: the same parts, or more
+where those give up. About three million damaged messages found one error, fixed.
+
 ## Version 0.7.53 - old Office files
 
 Started as DDE links in `.xls`, the last thing open on the list for Office. Two

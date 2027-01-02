@@ -85,6 +85,9 @@ It never claims a file is malicious. It ranks a queue.
   containers: files shown as an icon, attachments, embedded documents, and the
   document itself when it is encrypted with a password that Office tries on its
   own. DDE links and Equation Editor objects that do not fit are findings
+- Mail (`.eml`, `.mbox`), pages saved in one file (`.mht`, and those called `.doc`)
+  and Outlook's `winmail.dat` opened: every attachment under its own name,
+  forwarded and signed messages, and read as leniently as mail programs do
 - Archives and compressed programs found anywhere in a program, not only where
   an installer puts them
 - Self-extracting programs opened: a ZIP, RAR, 7z or cabinet behind a program, WiX

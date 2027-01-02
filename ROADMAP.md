@@ -371,7 +371,8 @@ which is the third kind doing what it was added for.
 - [x] Files packed in old Office documents, attached to `.msg` messages and behind PowerPoint objects *(v0.7.53)*
 - [x] Equation Editor objects, and those that do not fit *(v0.7.53)*
 - [ ] Documents kept inside a document as storages of it, and the streams that Visio packs
-- [ ] Mail kept as text (`.eml`) and its attachments
+- [x] Mail kept as text (`.eml`), saved pages (`.mht`), `winmail.dat`, and macros in `ActiveMime` *(v0.7.54)*
+- [ ] Archives with a password that the message gives
 - [x] External relationships *(v0.5.16)* and DDE fields and links *(v0.5.18)*
 
 **Part of this arrived early, and the reason is worth keeping.** v0.5.10

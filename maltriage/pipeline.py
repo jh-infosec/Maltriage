@@ -58,7 +58,7 @@ from .archives import Budget, budget_from
 from .models import Report, machine_fault, reason
 from .filetype import signature_reach
 from . import staging as staging_module
-from . import blips, carve, installers, msi, office, pyinstaller, resources
+from . import blips, carve, installers, mail, msi, office, pyinstaller, resources
 from .pe import signature_extent
 from .config import DEFAULT_CONFIG, config_bool, config_int, config_str, validate_config
 
@@ -228,7 +228,7 @@ def analyse(
 
         # A file of no known type that ends in a ZIP, as a script can that has
         # its files behind it: read for what it is, and the ZIP opened too.
-        if ctx.get("family") == "unknown" and size:
+        if ctx.get("family") in ("unknown", "mail") and size:
             read = resources.handle_reader(fh)
             behind = _tried(report, "carve", None, installers.joined_zip, read, size)
             if behind:
@@ -266,6 +266,25 @@ def analyse(
             except (OSError, ValueError, struct.error) as exc:
                 if msi.is_package(header, resources.handle_reader(fh)):
                     _failed(report, "msi", exc)
+            finally:
+                os.lseek(fh.fileno(), position, os.SEEK_SET)
+
+        # Mail, what Outlook packs into one file, and what Word puts into a
+        # saved page: their parts (v0.7.54).
+        if ctx.get("family") in ("mail", "tnef", "activemime") and size and may_open:
+            position = os.lseek(fh.fileno(), 0, os.SEEK_CUR)
+            try:
+                most = min(size, max(config_int(config, "mail_max_bytes", 134217728), 4096))
+                with mmap.mmap(fh.fileno(), most, access=mmap.ACCESS_READ) as mapped:
+                    parts = _tried(report, "mail", None, mail.outline, mapped, ctx["family"], ctx.get("mail_start", 0))
+                if parts is not None:
+                    if most < size:
+                        parts.problems.append(f"read the first {most} bytes of a longer file")
+                    ctx["carried"] = parts
+                    ctx["format_regions"], ctx["format_regions_kind"] = parts.places, "a part of the message"
+                    ctx["opened_spans"] = parts.places
+            except (OSError, ValueError) as exc:
+                _failed(report, "mail", exc)
             finally:
                 os.lseek(fh.fileno(), position, os.SEEK_SET)
 

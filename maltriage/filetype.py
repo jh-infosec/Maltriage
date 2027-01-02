@@ -14,7 +14,7 @@ from .base import HeaderExtractor
 from .config import config_int, config_list
 from .models import mk_finding
 from .pe import certificate_range, section_spans
-from . import icon, images, installers, pdf, vdisk
+from . import icon, images, installers, mail, pdf, scripts, vdisk
 from .resources import Read, handle_reader
 
 #: Families whose magic number is too weak to name a file on. The signature
@@ -33,6 +33,8 @@ _ZIPS = frozenset(".zip .jar .apk .docx .docm .dotx .dotm .xlsx .xlsm .xlsb .xla
                   ".ppsm .odt .ods .odp .epub .xpi .vsix .nupkg .appx .msix .whl".split())
 
 
+#: What a browser opens as a page by its name.
+_PAGES = (".html", ".htm", ".xhtml", ".xht", ".shtml", ".svg")
 #: What Windows opens as a disk by its name alone, and the marks it needs then.
 _DISCS = {b"CD001": "iso", b"BEA01": "udf"}
 
@@ -129,6 +131,13 @@ class FileTypeExtractor(HeaderExtractor):
                                      "udf": "UDF disk image"}[image], image
             elif image:
                 ctx["disk_image"] = image
+        if family == "unknown" and size and not scripts.by_name(path) and path.suffix.lower() not in _PAGES:
+            # Told by its headers. What Windows runs or shows as a page by its
+            # name is that, whatever it begins with.
+            at = mail.begins(header, path.suffix.lower())
+            if at is not None:
+                label, family = "mail message", "mail"
+                ctx["mail_start"] = at
         ctx["family"] = family
         # Published here because phase 1 is the only phase that runs before
         # the entropy stream, and because this range is knowable from the

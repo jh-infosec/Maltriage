@@ -64,6 +64,8 @@ DEFAULT_CONFIG = {
         # `{\rt`, not `{\rtf`: Word opens a document whose header is
         # `{\rtxyz`, so that is how far a lure has to match.
         [0, "7b5c7274", "RTF document", "rtf"],
+        [0, "789f3e22", "TNEF, what Outlook sends as winmail.dat", "tnef"],
+        [0, "4163746976654d696d65", "ActiveMime, a document in a saved page", "activemime"],
         [0, "edabeedb", "RPM package", "rpm"],
         # A shortcut's header size and class identifier, which every one
         # starts with and nothing else does.
@@ -130,7 +132,7 @@ DEFAULT_CONFIG = {
     # Office document stores its XML and deflates the rest), so a hot window
     # at the container was a member's, said again at `medium`.
     "member_analysed_families": ["tar", "iso", "fat", "udf", "ntfs", "exfat", "vhd", "vhdx",
-                                 "disk", "onenote", "chm", "zip", "gzip", "cab", "7z", "xz", "bzip2", "zstd", "rar"],
+                                 "disk", "onenote", "chm", "mail", "tnef", "activemime", "zip", "gzip", "cab", "7z", "xz", "bzip2", "zstd", "rar"],
     # Files searched for a whole program inside them, as it is or XOR-ed
     # (v0.7.32). Programs only: that is what was measured.
     "embedded_program_families": ["pe", "elf", "macho"],
@@ -142,8 +144,10 @@ DEFAULT_CONFIG = {
     "base64_min_decoded_bytes": 4096,
     # Text of any kind, read for the files written in it (v0.7.37). A shortcut
     # is not text, and can have some after it.
-    "written_families": ["unknown", "script", "xml", "lnk"],
+    "written_families": ["unknown", "script", "xml", "lnk", "mail"],
     "written_max_bytes": 33554432,
+    # Mail and saved pages longer than this are read as far as this.
+    "mail_max_bytes": 134217728,
     # Extensions whose name promises the file may carry macros. The point of
     # the list is the disagreement: a `.docx` holding a compiled VBA project
     # is a document whose name says it cannot run code and whose content says

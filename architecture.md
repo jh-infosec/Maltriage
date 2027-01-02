@@ -192,12 +192,12 @@ plus the names everything imports:
 | module | lines | what it holds |
 |---|---|---|
 | `base.py` | 231 | the three extractor kinds, `ParserUnavailable`, and the helpers more than one format needs: `safe_text`, `region_entropy`, `_share_budget` |
-| `filetype.py` | 230 | format identification from magic bytes |
+| `filetype.py` | 239 | format identification from magic bytes |
 | `hashes.py` | 85 | cryptographic hashing and optional fuzzy hashing |
 | `entropy_scan.py` | 402 | the windowed scan; the arithmetic stays in `entropy.py`, which the secret engine shares |
 | `embedded.py` | 283 | a whole program inside another, as it is or XOR-ed with a key of 1, 2, 4, 8 or 16 bytes, and the reader that decodes it |
 | `encoded.py` | 643 | payloads a program carries as text or spread out: base64, hexadecimal, base85, lists of numbers, zeros between, judged as the bytes they stand for |
-| `written.py` | 441 | files written as text in a script, a page or a document part: read back, named by what they are, and handed to the archive extractor as members |
+| `written.py` | 446 | files written as text in a script, a page or a document part: read back, named by what they are, and handed to the archive extractor as members |
 | `folding.py` | 338 | what a script says once its strings are put back together: joined, unescaped, un-reversed and decoded by fixed rewritings, never run |
 | `tables.py` | 275 | JavaScript whose strings are in a shuffled table, plain, in base64 or under RC4: put back where they are used |
 | `sevenzip.py` | 696 | 7z archives: the list of files, the streams, and every filter 7-Zip has for programs |
@@ -207,7 +207,7 @@ plus the names everything imports:
 | `pe.py` | 1685 | PE structure, and `certificate_range` for phase 1 |
 | `elf.py` | 709 | ELF structure |
 | `rules.py` | 477 | YARA compilation and matching |
-| `archives.py` | 2887 | container recursion, and the caps that make it safe |
+| `archives.py` | 2907 | container recursion, and the caps that make it safe |
 | `zips.py` | 456 | ZIP and gzip read as a program that extracts them would: one member at a time, past damage, and the files a ZIP's directory leaves out |
 | `icon.py` | 49 | the frames a Windows icon declares, checked against the file before its weak magic counts |
 | `rtf.py` | 361 | objects embedded in RTF: the hex read through what Word skips, the OLE1 header, Packager's file |
@@ -225,6 +225,8 @@ plus the names everything imports:
 | `ole.py` | 669 | OLE2 compound file structure: the chain walker, the directory tree, and stream reads |
 | `msdoc.py` | 215 | Word 97-2003 text through the piece table, and the fields in it |
 | `diff.py` | 163 | two corpus runs compared by content, for the `diff` command |
+| `mail.py` | 516 | mail, pages saved in one file, and `ActiveMime`: the parts of a message, read as leniently as mail programs do |
+| `tnef.py` | 133 | the attachments in Outlook's `winmail.dat` |
 | `office.py` | 264 | the files in an old Office document or Outlook message, and the document itself when Office opens it by itself |
 | `unlock.py` | 258 | documents encrypted with a password that Office tries on its own: agile, standard, RC4 and XOR |
 | `aes.py` | 112 | AES decryption in plain Python, a whole buffer at a time |

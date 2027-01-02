@@ -58,7 +58,7 @@ from typing import Any
 from .base import RandomAccessExtractor
 from .config import config_bool, config_int, config_list
 from .models import machine_fault, mk_finding, reason
-from . import (cab, chm, disk, inno, installers, msi, nsis, onenote, pyinstaller, rar, resources, rtf, sevenzip, sfx,
+from . import (cab, chm, disk, inno, installers, mail, msi, nsis, onenote, pyinstaller, rar, resources, rtf, sevenzip, sfx,
                vdisk, volumes, xlm, zips)
 from .embedded import Decoded
 
@@ -66,7 +66,7 @@ from .embedded import Decoded
 #: third-party decompressor, an optional dependency that unpacks hostile
 #: input, until v0.7.39 and v0.7.46.
 ARCHIVE_FAMILIES = ("zip", "gzip", "tar", *vdisk.KINDS, "rtf", "onenote", "chm", "cab",
-                    "7z", "xz", "bzip2", "zstd", "rar")
+                    "7z", "xz", "bzip2", "zstd", "rar", "mail", "tnef", "activemime")
 
 FINDING_KEY = "archive_member"
 
@@ -649,9 +649,15 @@ class ArchiveExtractor(RandomAccessExtractor):
                 with path.open("rb") as handle:
                     self._cabinet(cab.Window(handle, 0, ctx.get("size") or path.stat().st_size),
                                   "", Path(staging) if staging else None, budget, data, config)
-            elif ctx.get("container") == "document":
-                data["format"] = "document"
+            elif ctx.get("container") == "document" or family in ("mail", "tnef", "activemime"):
+                if ctx.get("container") == "document":
+                    data["format"] = "document"
                 self._document(path, ctx, Path(staging) if staging else None, budget, data, config)
+                if family == "mail" and not data["truncated"]:      # and what is outside of its parts
+                    if ctx.get("overlay_archives"):
+                        self._overlay_archives(path, ctx, Path(staging) if staging else None, budget, data, config)
+                    if ctx.get("written_files") and not data["truncated"]:
+                        self._written_files(ctx, Path(staging) if staging else None, budget, data)
             elif ctx.get("container") == "msi":
                 data["format"] = "msi"
                 self._package(path, ctx, Path(staging) if staging else None, budget, data)
@@ -1165,11 +1171,16 @@ class ArchiveExtractor(RandomAccessExtractor):
                   data: dict[str, Any], config: dict[str, Any]) -> None:
         """The files in a Word, Excel, PowerPoint or Outlook file of the old
         kind, and the document itself when it is encrypted and opens without a
-        password. `office.py` finds them."""
+        password. `office.py` finds them, and `mail.py` those in a message."""
         from . import office        # which needs `ole`, which needs this
 
-        inside = ctx.pop("carried")
-        kinds = data["carried"] = {}
+        inside = ctx.pop("carried", None)
+        if inside is None:
+            return
+        kinds = data["carried"] = dict(getattr(inside, "counts", {}))
+        mailed = isinstance(inside, mail.Outline)
+        if mailed:
+            data["parse_errors"].extend(f"{data['format']}: {one}" for one in inside.problems)
         if inside.shut:
             data["parse_errors"].append(f"document: encrypted, and stays shut: {inside.shut}")
         extents = data.setdefault("_member_extents", [])
@@ -1183,7 +1194,10 @@ class ArchiveExtractor(RandomAccessExtractor):
                 one.name += path.suffix
             entry = {"name": _display(one.name), "declared_size": len(one.content), "compressed_size": None,
                      "encrypted": False, "what": one.what}
-            kinds[one.what] = kinds.get(one.what, 0) + 1
+            if not mailed:
+                kinds[one.what] = kinds.get(one.what, 0) + 1
+            if getattr(one, "names", 1) > 1:
+                entry["names"] = one.names
             extents.extend(one.places)
             self._stage(io.BytesIO(one.content), one.name, entry, staging, budget, data)
             return not data["truncated"]
@@ -1192,7 +1206,13 @@ class ArchiveExtractor(RandomAccessExtractor):
                 if not stage(one):
                     return
             return
-        with path.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+        read = inside.size if mailed else 0
+        with path.open("rb") as handle, mmap.mmap(handle.fileno(), read, access=mmap.ACCESS_READ) as mapped:
+            if mailed:
+                for one in inside.again(mapped, []):
+                    if one.what not in ("picture", "readable") and not stage(one):
+                        return
+                return
             document = office.Document(mapped, config_int(config, "ole_max_directory_entries", 8192))
             for one in office.carried(document):
                 if not stage(one):
@@ -2118,7 +2138,7 @@ def _document_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, A
     `medium`, as for one in an RTF: a document has pictures, tables and other
     documents in it, and somebody who puts a script there means it to be run.
     """
-    if data.get("format") != "document":
+    if data.get("format") not in ("document", "mail", "tnef"):
         return []
     out = []
     for what, where in (("package", "in the document, shown as an icon"), ("attachment", "attached to the message")):

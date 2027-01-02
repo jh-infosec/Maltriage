@@ -16,8 +16,10 @@ alongside the CHANGELOG entry that describes it.
 
 import ast
 import base64
+import binascii
 import collections
 import contextlib
+import functools
 import gzip
 import hashlib
 import io
@@ -22504,3 +22506,383 @@ def test_a_pdf_and_a_zip_in_a_native_stream_are_opened(write):
 def test_an_encrypted_document_is_random_where_it_is_encrypted(write, tree, quiet):
     report = analyse(write("a.doc", _office_file({"Quiet": _OFFICE_QUIET, **tree})))
     assert [f["severity"] for f in report.findings if f["key"] == "entropy_hotspot"] == ["low" if quiet else "medium"]
+
+
+# v0.7.54: mail, saved pages and winmail.dat.
+
+from maltriage import mail as mail_module
+from maltriage import tnef as tnef_module
+
+_MAIL_TOP = b"From: A <a@example.test>\r\nTo: b@example.test\r\nSubject: Order\r\nMIME-Version: 1.0\r\n"
+_MAIL_JS = b'var s = new ActiveXObject("WScript.Shell"); s.Run("powershell -w hidden -enc ' + _ENCODED.encode() + b'", 0);\r\n'
+
+
+def _mail_part(head, body):
+    return head.replace(b"\n", b"\r\n") + b"\r\n\r\n" + body
+
+
+def _mail_of(*parts, mark=b"=_x", said=None, kind=b"mixed", close=True, top=_MAIL_TOP):
+    said = b'boundary="' + mark + b'"' if said is None else said
+    return (top + b"Content-Type: multipart/" + kind + b"; " + said + b"\r\n\r\nThis is MIME.\r\n"
+            + b"".join(b"--" + mark + b"\r\n" + part + b"\r\n" for part in parts)
+            + (b"--" + mark + b"--\r\n" if close else b""))
+
+
+def _mail_attached(name, body, how="base64", kind=b"application/octet-stream", named=None):
+    named = named or b'attachment; filename="' + name + b'"'
+    written = {"base64": base64.encodebytes, "quoted-printable": binascii_qp, "8bit": bytes}[how](body)
+    return _mail_part(b"Content-Type: " + kind + b"\nContent-Transfer-Encoding: " + how.encode()
+                      + b"\nContent-Disposition: " + named, written)
+
+
+def binascii_qp(body):
+    return b"".join(b"=%02X" % b if b > 126 or b in b"=\t" or b < 32 and b not in b"\r\n" else bytes([b])
+                    for b in body).replace(b"\r\n", b"=0D=0A=\r\n")
+
+
+def _mail_uu(name, body):
+    lines = [b"begin 644 " + name] + [binascii.b2a_uu(body[n:n + 45]).strip(b"\n") for n in range(0, len(body), 45)]
+    return b"\r\n".join([*lines, b"`", b"end", b""])
+
+
+_MAIL_TEXT = _mail_part(b"Content-Type: text/plain", b"Please see attached.")
+
+
+def _mail_leaves(report):
+    return [(c.filename, c.data["hashes"]["sha256"]) for c in report.children]
+
+
+def _sha(body):
+    return hashlib.sha256(body).hexdigest()
+
+
+@pytest.mark.parametrize("how", ["base64", "quoted-printable", "8bit"])
+def test_an_attachment_is_opened_under_its_name(write, how):
+    report = analyse(write("order.eml", _mail_of(_MAIL_TEXT, _mail_attached(b"invoice 4.pdf.js", _MAIL_JS, how))))
+    assert report.data["filetype"]["family"] == "mail" and _mail_leaves(report) == [("invoice 4.pdf.js", _sha(_MAIL_JS))]
+    found = [f for f in report.findings if f["key"] == "document_runnable_file"]
+    assert [f["severity"] for f in found] == ["medium"] and "attached to the message" in found[0]["detail"]
+    assert "invoice" not in json.dumps(to_envelope(report)) and report.data["archive"]["carried"] == {"readable": 1, "attachment": 1}
+    # Found as what it is, and not once more as text in the message.
+    assert not {"file_as_text", "program_as_text"} & {f["key"] for f in report.findings}
+
+
+def _mail_named(said):
+    return _mail_of(_MAIL_TEXT, _mail_attached(b"", _MAIL_JS, named=said))
+
+
+_MAIL_LINE = base64.b64encode(_MAIL_JS)
+_MAIL_TYPE = b"Content-Type: application/octet-stream; name=a.js\nContent-Transfer-Encoding: base64"
+
+_MAIL_TRICKS = {
+    "in pieces": _mail_named(b"attachment;\n filename*1*=ce.p%64;\n filename*0*=utf-8''invoi; filename*2=\"f.js\""),
+    "escaped": _mail_named(b"attachment; filename*=utf-8''a%2Ejs"),
+    "encoded word": _mail_named(b"attachment; filename=\"=?utf-8?B?" + base64.b64encode("r\u00e9sum\u00e9".encode()) + b"?= =?utf-8?Q?=2Ejs?=\""),
+    "two names": _mail_of(_mail_attached(b"invoice.pdf", _MAIL_JS, kind=b"text/plain; name=invoice.js")),
+    "named twice": _mail_named(b"attachment; filename=\"a.pdf\"; filename=\"a.js\""),
+    "a folder": _mail_named(b"attachment; filename=\"C:\\\\x\\\\a.js\""),
+    "no semicolon": _mail_of(_mail_attached(b"a.js", _MAIL_JS), said=b"", top=_MAIL_TOP).replace(
+        b"multipart/mixed; ", b"multipart/mixed\r\n\tboundary=\"=_x\""),
+    "two encodings": _mail_of(_mail_part(_MAIL_TYPE + b"\nContent-Transfer-Encoding: quoted-printable", _MAIL_LINE)),
+    "the other way": _mail_of(_mail_part(_MAIL_TYPE.replace(b"Transfer", b"transfer", 1).replace(
+        b"base64", b"quoted-printable\nContent-Transfer-Encoding: base64"), _MAIL_LINE)),
+    "an encoding with more": _mail_of(_mail_part(_MAIL_TYPE + b"; x=y", _MAIL_LINE)),
+    "a space before the colon": _mail_of(_mail_part(_MAIL_TYPE.replace(b":", b" :"), _MAIL_LINE)),
+    "a line that is no header": _mail_of(_mail_part(b"what is this\n" + _MAIL_TYPE, _MAIL_LINE)),
+    "letters between": _mail_of(_mail_part(_MAIL_TYPE, b"!*".join(_MAIL_LINE[n:n + 1] for n in range(len(_MAIL_LINE))))),
+    "begun again": _mail_of(_mail_part(_MAIL_TYPE, b"\r\n".join(
+        base64.b64encode(_MAIL_JS[n:n + 7]) for n in range(0, len(_MAIL_JS), 7)))),
+    "uuencoded": _MAIL_TOP + b"\r\nHello.\r\n\r\n" + _mail_uu(b"a.js", _MAIL_JS),
+    "uuencoded part": _mail_of(_mail_part(_MAIL_TYPE.replace(b"base64", b"x-uuencode"), _mail_uu(b"a.js", _MAIL_JS))),
+    "a wrong mark": _mail_of(_mail_attached(b"a.js", _MAIL_JS), said=b"boundary=other"),
+    "no mark": _mail_of(_mail_attached(b"a.js", _MAIL_JS), said=b""),
+    "two marks": _mail_of(_mail_attached(b"a.js", _MAIL_JS), said=b"boundary=other; boundary=\"=_x\""),
+    "after the last": _mail_of(_MAIL_TEXT) + b"--=_x\r\n" + _mail_attached(b"a.js", _MAIL_JS),
+    "not closed": _mail_of(_mail_attached(b"a.js", _MAIL_JS), close=False),
+    "blank lines first": b"\r\n \r\n\r\n" + _mail_of(_mail_attached(b"a.js", _MAIL_JS)),
+    "from a mailbox": b"From a@example.test Thu Jan  1 10:00:00 2026\r\n" + _mail_of(_mail_attached(b"a.js", _MAIL_JS)),
+    "old line ends": _mail_of(_mail_attached(b"a.js", _MAIL_JS)).replace(b"\r\n", b"\r"),
+    "new line ends": _mail_of(_mail_attached(b"a.js", _MAIL_JS)).replace(b"\r\n", b"\n"),
+    "ten deep": functools.reduce(lambda inside, n: _mail_of(inside, mark=b"m%d" % n, top=b""), range(10),
+                                 _mail_attached(b"a.js", _MAIL_JS)).join((_MAIL_TOP, b"")),
+}
+
+
+@pytest.mark.parametrize("trick", _MAIL_TRICKS)
+def test_what_a_mail_program_would_open_is_opened(write, trick):
+    report = analyse(write("a.eml", _MAIL_TRICKS[trick]))
+    inside = _mail_leaves(report)
+    assert at_gate(report, "medium") and _sha(_MAIL_JS) in [found for _, found in inside], inside
+    assert any(name.endswith(".js") for name, _ in inside), inside
+    assert "document_runnable_file" in {f["key"] for f in report.findings}
+
+
+@pytest.mark.parametrize("name, message, inside", [
+    ("forwarded", _mail_of(_mail_part(b"Content-Type: message/rfc822", _mail_of(_mail_attached(b"a.js", _MAIL_JS), mark=b"in"))), "message.eml"),
+    ("encoded", _mail_of(_mail_part(b"Content-Type: message/rfc822\nContent-Transfer-Encoding: base64",
+                                    base64.encodebytes(_mail_of(_mail_attached(b"a.js", _MAIL_JS))))), "message.eml"),
+    ("digest", _mail_of(_mail_part(b"", _mail_of(_mail_attached(b"a.js", _MAIL_JS), mark=b"in")), kind=b"digest"), "message.eml"),
+    ("a file", _mail_of(_mail_attached(b"Re.eml", _mail_of(_mail_attached(b"a.js", _MAIL_JS)))), "Re.eml"),
+    ("a zip", _mail_of(_mail_attached(b"a.zip", _zip_bytes([("a.js", _MAIL_JS)]))), "a.zip")])
+def test_what_is_in_an_attachment_is_opened_too(write, name, message, inside):
+    report = analyse(write("a.eml", message))
+    assert [c.filename for c in report.children] == [inside]
+    assert _sha(_MAIL_JS) in [c.data["hashes"]["sha256"] for c in report.children[0].children]
+
+
+def test_a_mailbox_is_read_message_by_message(write):
+    one = lambda n: b"From a@example.test Thu Jan  1 10:00:00 2026\n" + _mail_of(_mail_attached(b"%d.js" % n, _MAIL_JS)).replace(b"\r", b"")
+    report = analyse(write("inbox.mbox", b"\n".join(map(one, range(3)))))
+    assert [c.filename for c in report.children] == ["message 1.eml", "message 2.eml", "message 3.eml"]
+    assert [c.children[0].filename for c in report.children] == ["0.js", "1.js", "2.js"]
+
+
+def test_the_page_of_a_message_is_read_in_its_own_letters(write):
+    page = b"<html><script>var s = new ActiveXObject('WScript.Shell'); s.Run('powershell -w hidden -enc " + _ENCODED.encode() + b"')</script>"
+    for charset in ("utf-16le", "utf-7", "utf-32be", "cp037"):
+        body = page.decode().encode(charset)
+        report = analyse(write("a.eml", _mail_of(_mail_part(
+            b"Content-Type: text/html; charset=" + charset.encode() + b"\nContent-Transfer-Encoding: base64", base64.encodebytes(body)))))
+        assert _mail_leaves(report) == [("page.html", _sha(page))], charset
+
+
+def test_a_whole_picture_is_not_opened_and_one_with_more_behind_it_is(write):
+    picture = build_png(zlib.compress(bytes(range(256)) * 9))
+    for body, count in ((picture, 0), (picture + _MAIL_JS, 1)):
+        report = analyse(write("a.eml", _mail_of(_mail_attached(b"a.png", body, kind=b"image/png"))))
+        assert len(report.children) == count and report.data["archive"]["carried"] == ({"attachment": 1} if count else {"picture": 1})
+
+
+def test_what_is_behind_a_message_is_still_found(write):
+    whole = _mail_of(_mail_attached(b"a.txt", b"hello"))
+    report = analyse(write("a.eml", whole + _zip_bytes([("a.js", _MAIL_JS)])))
+    assert at_gate(report, "medium") and [c.filename for c in report.children][0] == "a.txt" and len(report.children) == 2
+    report = analyse(write("a.eml", whole + base64.encodebytes(_zip_bytes([("a.js", _MAIL_JS), ("b.js", _MAIL_JS * 2)]))))
+    assert len(report.children) == 2 and "file_as_text" in {f["key"] for f in report.findings}
+
+
+_ACTIVE = lambda body: b"ActiveMime" + bytes(40) + zlib.compress(body)
+
+
+@pytest.mark.parametrize("name, front", [("a.mht", b""), ("invoice.doc", b""), ("invoice.doc", b"zzzz\x01\x02 not a header\r\n" * 40)])
+def test_the_macros_of_a_saved_page_are_opened(write, name, front):
+    document = _office_file({"WordDocument": b"x" * 5000, "\x01Ole10Native": _packager("run.bat", _OFFICE_DROPPER)})
+    message = front + _mail_of(
+        _mail_part(b"Content-Location: file:///C:/2/a.htm\nContent-Type: text/html", b"<html>hello</html>"),
+        _mail_part(b"Content-Location: file:///C:/2/a_files/editdata.mso\nContent-Transfer-Encoding: base64"
+                   b"\nContent-Type: application/x-mso", base64.encodebytes(_ACTIVE(document))), kind=b"related", top=b"MIME-Version: 1.0\r\n")
+    report = analyse(write(name, message))
+    assert [c.filename for c in report.children] == ["a.htm", "editdata.mso"] and at_gate(report, "medium")
+    assert _mail_leaves(report.children[1]) == [("document.ole", _sha(document))]
+
+
+def test_scripts_of_a_saved_page_are_no_attachments(write):
+    report = analyse(write("a.mht", _mail_of(_mail_part(
+        b"Content-Type: text/javascript\nContent-Location: https://example.test/lib.js?x=1", b"var a = 1;" * 50), kind=b"related")))
+    assert [c.filename for c in report.children] == ["lib.js"] and not at_gate(report, "medium")
+
+
+def test_active_mime_that_does_not_unpack_is_said(write):
+    for body in (b"ActiveMime" + b"x" * 500, b"ActiveMime"):
+        assert mail_module.active(body) is None
+    report = analyse(write("a.mso", b"ActiveMime" + b"x" * 500))
+    assert report.data["filetype"]["family"] == "activemime" and report.data["archive"]["parse_errors"] and not report.children
+
+
+def _der(tag, *inside, endless=False):
+    body = b"".join(inside)
+    if endless:
+        return bytes([tag, 0x80]) + body + bytes(2)
+    size = len(body)
+    return bytes([tag]) + (bytes([size]) if size < 128 else b"\x83" + size.to_bytes(3, "big")) + body
+
+
+@pytest.mark.parametrize("endless", [False, True])
+def test_a_message_signed_in_one_piece_is_opened(write, endless):
+    message = _mail_of(_mail_attached(b"a.js", _MAIL_JS))
+    content = _der(0x24, *(_der(4, message[n:n + 100]) for n in range(0, len(message), 100)), endless=True) if endless else _der(4, message)
+    signed = _der(0x30, mail_module._SIGNED, _der(0xA0, _der(0x30, _der(2, b"\1"), _der(0x31, b""), _der(
+        0x30, mail_module._DATA, _der(0xA0, content, endless=endless), endless=endless), endless=endless), endless=endless), endless=endless)
+    report = analyse(write("a.eml", _mail_of(_mail_attached(b"smime.p7m", signed, kind=b"application/pkcs7-mime"))))
+    assert _mail_leaves(report) == [("signed message.eml", _sha(message))] and report.children[0].children[0].filename == "a.js"
+
+
+def test_an_encrypted_message_is_said_to_be(write):
+    sealed = _der(0x30, mail_module._ENVELOPED, _der(0xA0, b"x" * 300))
+    report = analyse(write("a.eml", _mail_of(_mail_attached(b"smime.p7m", sealed, kind=b"application/pkcs7-mime"))))
+    assert any("encrypted" in e for e in report.data["archive"]["parse_errors"]) and [c.filename for c in report.children] == ["smime.p7m"]
+
+
+@pytest.mark.parametrize("name, text", [
+    ("notes.txt", b"Subject: a talk\nIt went well: everybody was there.\n"), ("a.py", b"from: here\nto: there\n"),
+    ("a.js", b"Subject: 1;\r\nReceived: 2;\r\n" + _MAIL_JS), ("METADATA", b"Metadata-Version: 2.1\nName: x\nVersion: 1\n"),
+    ("a.hta", b"MIME-Version: 1.0\r\nContent-Type: text/html\r\n\r\n<html><script>"), ("a.eml", b""), ("a.txt", b"Content-Type: x")])
+def test_what_is_no_message_is_not_read_as_one(write, name, text):
+    assert analyse(write(name, text)).data["filetype"]["family"] != "mail"
+
+
+def test_names_that_say_nothing(write):
+    for said in (b"attachment", b'attachment; filename=".."', b'attachment; filename="C:\\\\"', b'attachment; filename=""'):
+        report = analyse(write("a.eml", _mail_of(_mail_attached(b"", b"hello", kind=b"application/pdf", named=said))))
+        assert [c.filename for c in report.children] == ["attachment.pdf"] and not at_gate(report, "medium")
+    assert mail_module.last_of("C:\u00a5x\u00a5a.tif") == "a.tif" and mail_module.last_of("a/b\0.js") == "b.js"
+
+
+def test_a_message_of_very_many_parts_is_read_in_time(write):
+    started = time.monotonic()
+    many = _mail_of(*[b"\r\nx"] * 30_000)
+    problems = []
+    assert len(list(mail_module.read_again("mail")(many, problems))) < 5000 and "no more are read" in problems[0]
+    deep = functools.reduce(lambda inside, n: _mail_of(inside, mark=b"m%d" % n, top=b""), range(60), _MAIL_TEXT)
+    problems = []
+    assert not list(mail_module.read_again("mail")(_MAIL_TOP + deep, problems)) and "deep" in problems[0]
+    for long in (b";a=\"" * 200_000, b"=?utf-8?B?" * 100_000, b"\r\n " * 250_000, b"--" * 400_000, b"a: " * 300_000, b"name*1*=" * 100_000):
+        mail_module.outline(_MAIL_TOP + b"Content-Type: multipart/mixed; " + long + b"\r\n\r\n" + long, "mail")
+    mail_module.outline(_mail_of(_mail_part(_MAIL_TYPE, b"QQ==" * 250_000)), "mail")
+    assert mail_module.parameters(";a*\u00b9=x; b*0=y; b*1=z")["b"] == ["yz"]
+    assert time.monotonic() - started < 30
+
+
+def test_a_long_message_is_read_as_far_as_it_is_said_to_be(write):
+    config = {**DEFAULT_CONFIG, "mail_max_bytes": 5000}
+    message = _mail_of(_mail_attached(b"a.js", _MAIL_JS), _mail_attached(b"b.js", _MAIL_JS * 90))
+    report = analyse(write("a.eml", message), config)
+    assert report.children[0].filename == "a.js" and any("first 5000 bytes" in e for e in report.data["archive"]["parse_errors"])
+
+
+def test_much_that_is_attached_is_read_again(write, monkeypatch):
+    path = write("a.eml", _mail_of(*(_mail_attached(b"%d.js" % n, _MAIL_JS * (n + 1)) for n in range(4)), _MAIL_TEXT))
+    whole = _mail_leaves(analyse(path))
+    monkeypatch.setattr(mail_module, "_KEPT", 100)
+    assert _mail_leaves(analyse(path)) == whole and len(whole) == 4
+
+
+# TNEF.
+
+def _tnef_attribute(which, body, level=2):
+    return struct.pack("<BHHI", level, which, 6, len(body)) + body + struct.pack("<H", sum(body) & 0xFFFF)
+
+
+def _tnef_properties(*held):
+    out = struct.pack("<I", len(held))
+    for which, kind, value in held:
+        out += struct.pack("<HH", kind, which)
+        out += b"G" * 16 + struct.pack("<II", 1, 6) + b"n\0a\0\0\0\0\0" if which >= 0x8000 else b""
+        if kind in (0x1E, 0x1F, 0x0D, 0x102):
+            out += struct.pack("<II", 1, len(value))
+        out += value + bytes(-len(value) % 4)
+    return out
+
+
+def _tnef(*attributes):
+    return tnef_module.MAGIC + b"\1\0" + b"".join(attributes)
+
+
+_TNEF_NEW = _tnef_attribute(0x9002, bytes(14))
+
+
+def test_winmail_dat_is_opened(write):
+    wide = lambda text: text.encode("utf-16-le") + b"\0\0"
+    inner = _tnef(_TNEF_NEW, _tnef_attribute(0x8010, b"deep.js\0"), _tnef_attribute(0x800F, _MAIL_JS))
+    packed = _tnef(
+        _tnef_attribute(0x9007, struct.pack("<II", 949, 0), 1),
+        _tnef_attribute(0x9003, _tnef_properties((0x1013, 0x102, b"<html>hello</html>"), (0x8001, 3, bytes(4)), (0x36, 0x40, bytes(8))), 1),
+        _TNEF_NEW, _tnef_attribute(0x8010, b"INVOIC~1.JS\0"), _tnef_attribute(0x800F, _MAIL_JS),
+        _tnef_attribute(0x9005, _tnef_properties((0x8002, 0x1F, wide("x")), (0x3704, 0x1F, wide("INVOIC~1.JS")), (0x3707, 0x1F, wide("Invoice 7.js")))),
+        _TNEF_NEW, _tnef_attribute(0x8010, "\uadf8\ub9bc.txt".encode("cp949") + b"\0"), _tnef_attribute(0x800F, b"text"),
+        _TNEF_NEW, _tnef_attribute(0x9005, _tnef_properties((0x3001, 0x1E, b"Re\0"), (0x3701, 0x0D, b"I" * 16 + inner))),
+        _TNEF_NEW, _tnef_attribute(0x9005, _tnef_properties((0x3001, 0x1E, b"bin\0"), (0x3703, 0x1E, b".js\0"), (0x3701, 0x102, _MAIL_JS))),
+        _TNEF_NEW, _tnef_attribute(0x800F, b"no name"))
+    for name, data in (("winmail.dat", packed), ("a.eml", _mail_of(_mail_attached(b"winmail.dat", packed, kind=b"application/ms-tnef")))):
+        report = analyse(write(name, data))
+        report = report.children[0] if name == "a.eml" else report
+        assert report.data["filetype"]["family"] == "tnef"
+        assert _mail_leaves(report) == [("page.html", _sha(b"<html>hello</html>")), ("Invoice 7.js", _sha(_MAIL_JS)),
+                                        ("\uadf8\ub9bc.txt", _sha(b"text")), ("Re.dat", _sha(inner)), ("bin.js", _sha(_MAIL_JS)),
+                                        ("attachment 5", _sha(b"no name"))]
+        assert _mail_leaves(report.children[3]) == [("deep.js", _sha(_MAIL_JS))]
+        assert "document_runnable_file" in {f["key"] for f in report.findings}
+
+
+def test_tnef_that_is_cut_off_or_wrong_is_read_as_far_as_it_goes():
+    whole = _tnef(_TNEF_NEW, _tnef_attribute(0x8010, b"a.js\0"), _tnef_attribute(0x9005, _tnef_properties(
+        (0x3707, 0x1E, b"b.js\0"), (0x3701, 0x102, _MAIL_JS))), _tnef_attribute(0x800F, _MAIL_JS))
+    for end in range(len(whole)):
+        assert len(list(tnef_module.parts(whole[:end], []))) <= 1
+    assert [p.name for p in tnef_module.parts(whole, [])] == ["b.js"]
+    for huge in (struct.pack("<I", 0xFFFFFFFF), struct.pack("<IHHI", 1, 0x1002, 0x3701, 0xFFFFFFFF) + bytes(64), struct.pack("<IHHI", 2, 0x1000, 1, 0xFFFFFFF0)):
+        assert not list(tnef_module.parts(_tnef(_tnef_attribute(0x9005, huge)), []))
+
+
+@pytest.mark.parametrize("kind", ["txt", "ps1", "js", "vbs", "bat", "html", "eml"])
+def test_empty_lines_do_not_stall_a_scan(write, kind):
+    """Until v0.7.54 a script with 300 KB of them took minutes: patterns that
+    began with the blank in front of a line went over all of them from each."""
+    started = time.monotonic()
+    for blank in ("\n", "\r\n", " \n", "\t"):
+        text = "@echo off\nvar a = 1;\n" + blank * 300_000 + "\nset a=1\n"
+        analyse(write(f"a.{kind}", (_MAIL_TOP if kind == "eml" else b"") + text.encode()))
+    assert time.monotonic() - started < 60
+
+
+def test_mail_survives_anything():
+    rng = random.Random(54)
+    whole = [*_MAIL_TRICKS.values(), _tnef(_TNEF_NEW, _tnef_attribute(0x9005, _tnef_properties((0x3707, 0x1E, b"b.js\0"), (0x3701, 0x102, _MAIL_JS))))]
+    for _ in range(1500):
+        body = bytearray(rng.choice(whole))
+        for _ in range(rng.randrange(1, 6)):
+            at = rng.randrange(len(body))
+            body[at:at + rng.randrange(6)] = rng.choice([rng.randbytes(3), b"\r\n", b"--", b"\"", b";", b"*", b"=?", b""])
+        family = "tnef" if body[:4] == tnef_module.MAGIC else "mail"
+        mail_module.outline(bytes(body), family)
+
+
+def _mail_parts(message, family="mail"):
+    return [(p.name, p.what, p.content) for p in mail_module.read_again(family)(message, [])]
+
+
+def test_ways_to_write_an_attachment_that_few_use():
+    body = base64.encodebytes(_MAIL_JS)
+    assert _mail_parts(_MAIL_TOP + b"\r\nHi.\r\nbegin-base64 644 a.js\r\n" + body + b"====\r\nbye QUJD\r\n")[1:] == [
+        ("a.js", "attachment", _MAIL_JS)]
+    # With a letter more at the end of each line, which is there to be checked.
+    checked = b"\r\n".join(line + b"X" if line[:1] == b"M" else line for line in _mail_uu(b"a.js", _MAIL_JS).split(b"\r\n"))
+    for kind in (b"", b"Content-Type: text/plain\r\nContent-Transfer-Encoding: 7bit\r\n", b"Content-Type: text/html\r\n"):
+        assert ("a.js", "attachment", _MAIL_JS) in _mail_parts(_MAIL_TOP + kind + b"\r\n" + checked)
+    # All of a multipart message in base64, which is not allowed.
+    inside = b"--in\r\n" + _mail_attached(b"a.js", _MAIL_JS) + b"\r\n--in--\r\n"
+    whole = _MAIL_TOP + b"Content-Type: multipart/mixed; boundary=in\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+    assert _mail_parts(whole + base64.encodebytes(inside)) == [("a.js", "attachment", _MAIL_JS)]
+    assert _mail_parts(whole + base64.encodebytes(b"nothing of the kind")) == [] == _mail_parts(whole + inside[:3])
+
+
+def test_text_is_a_member_when_it_cannot_be_read_where_it_is():
+    part = lambda more, body: _mail_parts(_mail_of(_mail_part(b"Content-Type: text/plain" + more, body)))
+    assert part(b"", b"hello") == [("text.txt", "readable", b"hello")]
+    assert part(b"; charset=utf-16le", "hello".encode("utf-16-le")) == [("text.txt", "text", b"hello")]
+    assert part(b"\nContent-Transfer-Encoding: base64", b"aGVsbG8=") == [("text.txt", "text", b"hello")]
+
+
+def test_where_the_parts_are_is_known():
+    head = _MAIL_TOP + b"\r\n"
+    for message, family, inside in ((_mail_of(_MAIL_TEXT, _mail_attached(b"a.js", _MAIL_JS, "8bit")), "mail", _MAIL_JS),
+                                    (head + _mail_uu(b"a.js", _MAIL_JS), "mail", _mail_uu(b"a.js", _MAIL_JS)),
+                                    (b"From a 10:00:00 2026\n" + head + b"x\n\nFrom b 10:00:00 2026\n" + head + b"y", "mail", head + b"y"),
+                                    (_tnef(_TNEF_NEW, _tnef_attribute(0x800F, _MAIL_JS)), "tnef", _MAIL_JS),
+                                    (_tnef(_tnef_attribute(0x9003, _tnef_properties((2, 3, bytes(4)), (0x1013, 0x102, b"<p>")))), "tnef", b"<p>")):
+        at, size = mail_module.outline(message, family).places[-1]
+        assert message[at:at + size] == inside
+
+
+def test_every_kind_of_property_is_passed_over():
+    for kind, size in {0: 0, 1: 0, 2: 2, 3: 4, 4: 4, 5: 8, 6: 8, 7: 8, 0xA: 4, 0xB: 2, 0x14: 8, 0x40: 8, 0x48: 16}.items():
+        # One of each, and one that has several values.
+        several = struct.pack("<HHI", kind | 0x1000, 9, 3) + (b"v" * size + bytes(-size % 4)) * 3
+        held = struct.pack("<I", 3) + struct.pack("<HH", kind, 9) + b"v" * size + bytes(-size % 4) + several + struct.pack(
+            "<HHII", 0x1E, 0x3707, 1, 5) + b"a.js\0"
+        found = list(tnef_module.properties(held))
+        assert len(found) == 5 and found[-1] == (0x3707, 0x1E, len(held) - 5, 5), kind
+    # The name of its own is a number, or text.
+    for named in (struct.pack("<II", 0, 77), struct.pack("<II", 1, 5) + b"n\0m\0\0" + bytes(3)):
+        held = struct.pack("<I", 1) + struct.pack("<HH", 3, 0x8000) + b"G" * 16 + named + b"four"
+        assert list(tnef_module.properties(held)) == [(0x8000, 3, len(held) - 4, 4)]

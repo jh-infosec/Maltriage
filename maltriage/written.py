@@ -351,6 +351,11 @@ class WrittenFileExtractor(StreamExtractor):
     def finish(self, path: Path, ctx: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
         if self._text is None:
             self._decide()
+        for start, length in ctx.get("opened_spans") or ():
+            # What a message has attached, which is opened as that (v0.7.54).
+            end = min(start + length, len(self._buffer))
+            if start < end:
+                self._buffer[start:end] = b"\n" * (end - start)
         raw = scripts.unpadded(bytes(self._buffer))
         self._buffer = bytearray()
         if raw[:2] in (b"\xff\xfe", b"\xfe\xff") or raw[1:4096:2].count(0) > 0.9 * len(raw[1:4096:2]):
