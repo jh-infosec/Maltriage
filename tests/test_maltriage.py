@@ -9331,9 +9331,11 @@ def _pcode(lines, big_endian=False, bodies=None, header=b""):
     """Module p-code with just enough structure: the line table pcodedmp
     documents, at 0x3C past the dword at 0x19, opening with 0xCAFE, then one
     12-byte entry per line (length at +4, offset at +8) and the line bodies.
-    `header` is printable bait placed outside every line."""
+    `header` is printable bait placed outside every line. A line has an opcode
+    at least, as Office's have; `None` stands for a blank one."""
     endian = ">" if big_endian else "<"
     bodies = list(bodies or []) + [b""] * (lines - len(bodies or []))
+    bodies = [b"" if body is None else body or b"\0\0" for body in bodies]
     table = 0x3C
     start = table + 6 + 12 * lines + 10
     buf = bytearray(start)
@@ -9389,6 +9391,25 @@ def test_a_decoy_with_the_same_line_count_and_other_strings_is_stomping(write):
 
     assert "literals differ" in finding["detail"]
     assert "payload marker 6614" not in json.dumps(report.to_dict(), default=str)
+
+
+_HEADER = 'Attribute VB_Name = "Module1"\r\n'
+
+
+@pytest.mark.parametrize("source, bodies, why", [
+    ("\r\n", [None], None), ("\r\n\r\n\r\n", [None, None], None), ("\r\n", [b""], "source missing"),
+    ("\r\n", [None, None, None], "source missing"),       # more of them than are shown
+    ("A\r\n\r\nB\r\n", [b"", None, b""], None), ("A\r\n\r\nB\r\n", [b"", b"", None], "lines differ"),
+    ("A\r\nB\r\n\r\n\r\n", [b"", b""], None), ("A _\r\n  B\r\n\r\nC\r\n", [b"", None, b""], None),
+    ("A _\r\n  B\r\nC\r\nD\r\n", [b"", None, b""], "lines differ"),
+    ("' one _\r\n   two _\r\n three\r\n", [_literal(" one    two  three")], None),
+    ("' one _\r\n   two _\r\n three\r\n", [_literal(" one    two  four")], "literals differ"),
+    ("If x =  1 The\r\n", [_literal("If x = 1 The")], None), ("If x_ = 1\r\n", [_literal("If x = 1")], "literals differ")])
+def test_blank_and_continued_lines_are_compiled_as_office_does(write, source, bodies, why):
+    """Of 462 modules in real files each had its blank lines where its source
+    has them. Ten of those were held, for a module of nothing but those."""
+    report = _stomp_report(write, _HEADER + source, len(bodies), bodies=bodies)
+    assert _vba(report)["modules"][0]["stomped"] == why
 
 
 def test_a_literal_with_quotes_matches_its_doubled_form(write):
@@ -9487,20 +9508,20 @@ def test_a_module_compiled_to_no_lines_is_not_stomping(write):
     assert _vba(_stomp_report(write, _HONEST, 0))["modules"][0]["stomped"] is None
 
 
-def test_continued_lines_are_counted_either_way(write):
-    """Whether `_` continuations are one p-code line or several is not
-    documented, so both counts are honest."""
+def test_a_continued_line_is_compiled_into_one(write):
+    """Not documented, and so in all of the 47 modules of real files that have
+    one (v0.7.53). Until then either count was let through."""
     source = ('Attribute VB_Name = "Module1"\r\nSub Report()\r\n'
               '    x = 1 + _\r\n        2\r\nEnd Sub\r\n')
-    for lines in (3, 4):
-        assert _vba(_stomp_report(write, source, lines))["modules"][0]["stomped"] is None
-    assert _vba(_stomp_report(write, source, 9))["modules"][0]["stomped"] == "line count differs"
+    for lines, why in ((3, None), (4, "lines differ"), (9, "line count differs")):
+        assert _vba(_stomp_report(write, source, lines))["modules"][0]["stomped"] == why
 
 
-def test_trailing_blank_lines_are_counted_either_way(write):
+def test_blank_lines_at_the_end_do_not_count(write):
     source = _HONEST + "\r\n\r\n"
-    for lines in (3, 5):
-        assert _vba(_stomp_report(write, source, lines))["modules"][0]["stomped"] is None
+    for bodies in ([b""] * 3, [b""] * 3 + [None], [b""] * 3 + [None] * 2):
+        assert _vba(_stomp_report(write, source, len(bodies), bodies=bodies))["modules"][0]["stomped"] is None
+    assert _vba(_stomp_report(write, source, 4))["modules"][0]["stomped"] == "lines differ"
 
 
 def test_big_endian_p_code_is_read(write):
@@ -21990,3 +22011,496 @@ def test_a_file_that_windows_encrypted_is_said_to_be(write):
     assert entry["encrypted"] and not entry["staged"] and report.data["archive"]["encrypted_members"] == 1
     assert "run.exe" not in [c.filename for c in report.children]
     assert any("encrypted" in f["key"] or "password" in f["key"] for f in report.findings)
+
+
+# v0.7.53: what an Office file carries, and what it is encrypted with.
+
+from maltriage import aes as aes_module
+from maltriage import blips as blips_module
+from maltriage import equation as equation_module
+from maltriage import office as office_module
+from maltriage import unlock as unlock_module
+
+
+@pytest.mark.parametrize("key, packed", [      # FIPS 197, appendix C
+    ("000102030405060708090a0b0c0d0e0f", "69c4e0d86a7b0430d8cdb78070b4c55a"),
+    ("000102030405060708090a0b0c0d0e0f1011121314151617", "dda97ca4864cdfe06eaf70a0ec0d7191"),
+    ("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "8ea2b7ca516745bfeafc49904b496089")])
+def test_aes_is_the_one_of_the_standard(key, packed):
+    key, packed = bytes.fromhex(key), bytes.fromhex(packed)
+    plain = bytes.fromhex("00112233445566778899aabbccddeeff")
+    assert aes_module.decrypted(key, packed) == plain and aes_module.decrypted(key, packed * 3 + b"rest") == plain * 3
+    assert aes_module.chained(key, bytes(16), packed * 2) == plain + aes_module.xor(plain, packed)
+    assert aes_module.decrypted(key, b"short") == b""
+
+
+def test_aes_with_a_key_of_another_size_is_refused():
+    with pytest.raises(ValueError, match="15 bytes"):
+        aes_module.decrypted(bytes(15), bytes(16))
+
+
+def _aes_packed(key, data, start=None):
+    """The other way round, for the tests: each block found from the tables
+    the reader has, one by one."""
+    keys = aes_module._round_keys(key)
+    out, before = b"", start
+    times = aes_module._times
+    for at in range(0, len(data), 16):
+        block = data[at:at + 16]
+        if before is not None:
+            block = aes_module.xor(block, before)
+        state = aes_module.xor(block, keys[0])
+        for number, added in enumerate(keys[1:], start=1):
+            state = state.translate(aes_module._BOX)
+            state = bytes(state[(n + 4 * (n % 4)) % 16] for n in range(16))
+            if number < len(keys) - 1:
+                state = bytes(times(state[n], 2) ^ times(state[n - n % 4 + (n + 1) % 4], 3)
+                              ^ state[n - n % 4 + (n + 2) % 4] ^ state[n - n % 4 + (n + 3) % 4] for n in range(16))
+                state = bytes(x & 0xFF for x in state)
+            state = aes_module.xor(state, added)
+        out += state
+        before = state if start is not None else None
+    return out
+
+
+_OFFICE_SALT = bytes(range(16))
+
+
+def _to_blocks(data):
+    return data + bytes(-len(data) % 16)
+
+
+def _agile_package(body, password=unlock_module.EXCEL, hashed="SHA512", rounds=1000, bits=256, change=lambda xml: xml):
+    """As Office 2010 and later encrypt a document."""
+    name, word = hashed.lower(), password.encode("utf-16-le")
+    made = hashlib.new(name, _OFFICE_SALT + word).digest()
+    for n in range(rounds):
+        made = hashlib.new(name, struct.pack("<I", n) + made).digest()
+    size = bits // 8
+    key = lambda use: hashlib.new(name, made + bytes.fromhex(use)).digest()[:size].ljust(size, b"\x36")
+    secret, check = bytes(range(100, 100 + size)), b"0123456789abcdef"
+    text = lambda raw: base64.b64encode(raw).decode()
+    sealed = [text(_aes_packed(key(use), _to_blocks(raw), _OFFICE_SALT)) for use, raw in (
+        ("fea7d2763b4b9e79", check), ("d7aa0f6d3061344e", hashlib.new(name, check).digest()), ("146e0be7abacd0d6", secret))]
+    same = f'saltSize="16" blockSize="16" keyBits="{bits}" cipherAlgorithm="AES" cipherChaining="ChainingModeCBC" ' \
+           f'hashAlgorithm="{hashed}" saltValue="{text(_OFFICE_SALT)}"'
+    xml = (f'<encryption xmlns:p="x"><keyData {same}/><keyEncryptors><keyEncryptor><p:encryptedKey spinCount="{rounds}" {same} '
+           f'encryptedVerifierHashInput="{sealed[0]}" encryptedVerifierHashValue="{sealed[1]}" '
+           f'encryptedKeyValue="{sealed[2]}"/></keyEncryptor></keyEncryptors></encryption>')
+    packed = b"".join(_aes_packed(secret, _to_blocks(body[at:at + 4096]),
+                                  hashlib.new(name, _OFFICE_SALT + struct.pack("<I", n)).digest()[:16])
+                      for n, at in enumerate(range(0, len(body), 4096)))
+    return {"EncryptionInfo": struct.pack("<HHI", 4, 4, 0x40) + change(xml).encode(),
+            "EncryptedPackage": struct.pack("<Q", len(body)) + packed}
+
+
+def _standard_package(body, password=unlock_module.EXCEL, bits=128):
+    """As Office 2007 does."""
+    made = hashlib.sha1(_OFFICE_SALT + password.encode("utf-16-le")).digest()
+    for n in range(50_000):
+        made = hashlib.sha1(struct.pack("<I", n) + made).digest()
+    made = hashlib.sha1(made + bytes(4)).digest().ljust(64, b"\0")
+    key = b"".join(hashlib.sha1(bytes(x ^ fill for x in made)).digest() for fill in (0x36, 0x5C))[:bits // 8]
+    check = b"fedcba9876543210"
+    header = struct.pack("<IIIIIIII", 0x24, 0, 0x660E, 0x8004, bits, 24, 0, 0) + "AES\0".encode("utf-16-le")
+    info = struct.pack("<HHII", 3, 2, 0x24, len(header)) + header + struct.pack("<I", 16) + _OFFICE_SALT
+    info += _aes_packed(key, check) + struct.pack("<I", 20) + _aes_packed(key, hashlib.sha1(check).digest() + bytes(12))
+    return {"EncryptionInfo": info, "EncryptedPackage": struct.pack("<Q", len(body)) + _aes_packed(key, _to_blocks(body))}
+
+
+def _office_file(tree, **settings):
+    return bytes(_cfb(tree, **settings)[0])
+
+
+@pytest.mark.parametrize("make", [
+    _standard_package, lambda b: _standard_package(b, bits=256), _agile_package,
+    lambda b: _agile_package(b, hashed="SHA1", bits=128), lambda b: _agile_package(b, unlock_module.POWERPOINT),
+    lambda b: _agile_package(b, hashed="SHA384", bits=192)])
+def test_a_document_that_office_opens_by_itself_is_opened(write, make):
+    inner = _zip_bytes([("[Content_Types].xml", b"<x/>"), ("run.bat", b"powershell -w hidden -enc " + _ENCODED.encode()),
+                        ("filler.bin", random.Random(3).randbytes(9000))])
+    report = analyse(write("order.xlsx", _office_file(make(inner))))
+    keys = {f["key"]: f for f in report.findings}
+    assert keys["ole_opens_by_itself"]["severity"] == "low" and "ole_encrypted" not in keys
+    child = report.children[0]
+    assert child.filename == "decrypted document.xlsx" and child.data["hashes"]["sha256"] == hashlib.sha256(inner).hexdigest()
+    assert at_gate(report, "medium") and "entropy_hotspot" not in {
+        f["key"] for f in report.findings if f["severity"] == "medium"}
+
+
+def test_a_document_with_another_password_stays_shut_and_is_said_to(write):
+    report = analyse(write("a.docx", _office_file(_agile_package(b"PK" + bytes(9000), "something else"))))
+    keys = {f["key"]: f["severity"] for f in report.findings}
+    assert keys["ole_encrypted"] == "low" and "ole_opens_by_itself" not in keys and not report.children
+    assert keys.get("entropy_hotspot", "low") == "low"
+
+
+@pytest.mark.parametrize("change, said", [
+    (lambda x: x.replace('spinCount="1000"', 'spinCount="99999999"'), "99999999 rounds"),
+    (lambda x: x.replace('"AES"', '"DES"'), "cipher that is not read"),
+    (lambda x: x.replace("encryptedKey ", "certificate "), "not encrypted with a password"),
+    (lambda x: x.replace('"SHA512"', '"WHIRLPOOL"'), "does not hold"), (lambda x: x.replace('keyBits="256"', 'keyBits="7"'), "does not hold"),
+    (lambda x: x.replace('saltValue="', 'saltValue="AAAA'), None)])
+def test_a_document_that_does_not_open_says_why(write, change, said):
+    report = analyse(write("a.xlsx", _office_file(_agile_package(b"PK" + bytes(5000), change=change))))
+    notes = " ".join(report.data.get("archive", {}).get("parse_errors") or [])
+    assert (said in notes if said else not notes) and not report.children
+
+
+def test_encryption_of_another_kind_and_what_is_cut_off():
+    for info, body, said in ((struct.pack("<HH", 4, 3) + bytes(60), bytes(64), "4.3"), (b"\4\0", bytes(64), "cut off"),
+                             (bytes(60), b"", "cut off"), (struct.pack("<HHII", 3, 2, 0, 1 << 30) + bytes(60), bytes(64), "hold")):
+        with pytest.raises(unlock_module.NotOpened, match=said):
+            unlock_module.package(info, body)
+    whole = _standard_package(b"x" * 100)
+    for end in range(0, len(whole["EncryptionInfo"])):
+        try:
+            assert unlock_module.package(whole["EncryptionInfo"][:end], whole["EncryptedPackage"]) is None
+        except unlock_module.NotOpened:
+            pass
+
+
+# Workbooks. The records of one, encrypted in each way Excel had.
+
+def _xls_record(kind, body=b""):
+    return struct.pack("<HH", kind, len(body)) + body
+
+
+def _xls_book(*records, biff=0x0600):
+    return _xls_record(0x0809, struct.pack("<HHHHII", biff, 5, 0, 0, 0, 0)) + b"".join(records)
+
+
+def _xls_link(server, topic="", sheets=0, wide=False, mark=b""):
+    text = f"{server}\x03{topic}"
+    raw = mark + text.encode("utf-16-le" if wide else "latin-1")
+    return _xls_record(0x01AE, struct.pack("<HHB", sheets, len(text) + len(mark), wide) + raw)
+
+
+def _xls_rest():
+    return [_xls_record(0x0085, struct.pack("<IBB", 0x1234, 0, 0) + b"\x05\x00Sheet"), _xls_record(0x00E1, b"plain"), _xls_record(0x000A)]
+
+
+def _xls_shut(how, *records, password=unlock_module.EXCEL):
+    """`how`: "xor", "md5" or a number of bits for RC4 by SHA-1."""
+    word, check = password.encode("utf-16-le"), b"0123456789ABCDEF"
+    if how == "xor":
+        lock = struct.pack("<HHH", 0, unlock_module._XOR_KEY, unlock_module._XOR_CHECK)
+    elif how == "md5":
+        first = hashlib.md5((hashlib.md5(word).digest()[:5] + _OFFICE_SALT) * 16).digest()[:5]
+        keys = lambda n: hashlib.md5(first + struct.pack("<I", n)).digest()
+        lock = struct.pack("<HHH", 1, 1, 1) + _OFFICE_SALT + aes_module.xor(check + hashlib.md5(check).digest(), unlock_module._rc4(keys(0), 32))
+    else:
+        first = hashlib.sha1(_OFFICE_SALT + word).digest()
+        keys = lambda n: hashlib.sha1(first + struct.pack("<I", n)).digest()[:how // 8].ljust(16 if how == 40 else how // 8, b"\0")
+        header = struct.pack("<IIIIIIII", 4, 0, 0x6801, 0x8004, how, 1, 0, 0) + b"R\0C\0\0\0"
+        sealed = aes_module.xor(check + hashlib.sha1(check).digest(), unlock_module._rc4(keys(0), 36))
+        lock = struct.pack("<HHHII", 1, 4, 2, 4, len(header)) + header + struct.pack("<I", 16) + _OFFICE_SALT + sealed[:16] + struct.pack("<I", 20) + sealed[16:]
+    book = _xls_book(_xls_record(0x002F, lock), *records)
+    out = bytearray(book)
+    for kind, at, size in unlock_module._records(book):
+        if kind in unlock_module._PLAIN:
+            continue
+        for n in range(at + 4 * (kind == 0x85), at + size):
+            if how == "xor":
+                turned = (book[n] << 5 | book[n] >> 3) & 0xFF
+                out[n] = turned ^ unlock_module._XOR_ARRAY[(n + size) % 16]
+            else:
+                out[n] ^= unlock_module._rc4(keys(n // 1024), 1024)[n % 1024] if n < 4096 else 0
+    return book, bytes(out)
+
+
+@pytest.mark.parametrize("how", ["xor", "md5", 128, 40])
+def test_a_workbook_that_excel_opens_by_itself_is_opened(write, how):
+    records = [_xls_record(0x00FC, bytes(range(256)) * 5), _xls_link("cmd", "/c calc.exe"), *_xls_rest()]
+    plain, shut = _xls_shut(how, *records)
+    opened = unlock_module.workbook(shut)
+    at = plain.index(b"\x2f\x00")
+    assert opened == plain[:at] + struct.pack("<H", unlock_module._NOTHING) + plain[at + 2:]
+    # With the same key and check, and another one tried.
+    report = analyse(write("order.xls", _office_file({"Workbook": shut, "Other": b"stays" * 10})))
+    keys = {f["key"] for f in report.findings}
+    assert "ole_opens_by_itself" in keys and "ole_dde_command" not in keys
+    child = report.children[0]
+    assert child.filename == "decrypted document.xls" and child.data["ole"]["encrypted"] is False
+    assert [f["severity"] for f in child.findings if f["key"] == "ole_dde_command"] == ["medium"]
+
+
+def test_a_workbook_with_another_password_or_of_excel_5_stays_shut():
+    for how in ("md5", 128):
+        assert unlock_module.workbook(_xls_shut(how, *_xls_rest(), password="other")[1]) is None
+    assert unlock_module.workbook(_xls_book(_xls_record(0x2F, struct.pack("<HHH", 0, 1, 2)))) is None
+    for book, said in ((_xls_book(_xls_record(0x2F, b"\1\2\3\4"), biff=0x0500), "Excel 5"), (_xls_book(_xls_record(0x2F, b"\1\0")), "cut off"),
+                       (_xls_book(_xls_record(0x2F, struct.pack("<HHH", 1, 9, 9) + bytes(60))), "9.9"),
+                       (_xls_book(_xls_record(0x2F, struct.pack("<HHH", 1, 1, 1) + bytes(9))), "cut off")):
+        with pytest.raises(unlock_module.NotOpened, match=said):
+            unlock_module.workbook(book)
+
+
+@pytest.mark.parametrize("record, found", [
+    (_xls_link("cmd", "/c calc.exe"), [("cmd", True)]), (_xls_link("MSEXCEL\\..\\cmd", "x", wide=True), [("MSEXCEL\\..\\cmd", True)]),
+    (_xls_link("MTX", "DATA"), [("MTX", False)]), (_xls_link("\x02Users", "me", mark=b"\1"), []), (_xls_link("dir", "a.xls", sheets=2), []),
+    (_xls_record(0x01AE, b"\x03\x00\x01\x04"), []), (_xls_record(0x01AE, b""), []), (_xls_link("", "x"), []),
+    (_xls_record(0x01AE, struct.pack("<HHB", 0, 20, 0) + b"cm") + _xls_record(0x003C, b"\0d\x03/c x"), [("cmd", True)][:0] or None)])
+def test_dde_links_of_a_workbook(write, record, found):
+    data = analyse(write("a.xls", _office_file({"Workbook": _xls_book(record, *_xls_rest())}))).data["ole"]
+    links = [(link["server"], bool(link["command"])) for link in data["dde_links"]]
+    assert links == ([("cmd", True)] if found is None else found)
+
+
+def test_dde_links_of_excel_5(write):
+    link = _xls_record(0x0017, bytes([13]) + b"cmd\x03/c x.exe")
+    for records, count in (([link], 1), ([_xls_record(0x0017, b"\x05\x01a.xl")], 0), ([_xls_record(0x0017, b"")], 0)):
+        report = analyse(write("a.xls", _office_file({"Book": _xls_book(*records, *_xls_rest(), biff=0x0500)})))
+        assert sum(f["key"] == "ole_dde_command" for f in report.findings) == count
+        assert "x.exe" not in json.dumps(report.data["ole"])
+
+
+# Pictures, themes and what else is random in a document for a reason.
+
+def _blip(kind, body, instance=0, hashes=1):
+    return struct.pack("<HHI", instance << 4, kind, 16 * hashes + len(body)) + bytes(16 * hashes) + body
+
+
+def _photo(seed=1, size=30_000):
+    return build_png(zlib.compress(random.Random(seed).randbytes(size)))
+
+
+def _metafile(body, says=None):
+    packed = zlib.compress(body)
+    return struct.pack("<I24xIBB", len(body) if says is None else says, len(packed), 0, 0xFE) + packed
+
+
+def _theme(*more):
+    return _zip_bytes([("[Content_Types].xml", b"<x/>"), ("_rels/.rels", b"<x/>"), ("theme/theme/theme1.xml", b"<a/>"),
+                       ("theme/media/image1.jpeg", random.Random(5).randbytes(30_000)), *more])
+
+
+def _cut_in_records(first, body, more, front=b""):
+    out, at = b"", 0
+    while at < len(body) or not at:
+        piece = body[at:at + 8000]
+        out += _xls_record(more if at else first, (front if at else b"") + piece)
+        at += 8000
+    return out
+
+
+_OFFICE_QUIET = b"Some words of a letter that goes on for a while. " * 4000
+_OFFICE_NOISE = random.Random(77).randbytes(40_000)
+
+
+@pytest.mark.parametrize("stream, body, quiet", [
+    ("Data", _blip(0xF01E, b"\xff" + _photo()), True), ("Pictures", _blip(0xF01E, b"\xff" + _photo(), hashes=2), True),
+    ("Pictures", _blip(0xF01B, _metafile(_OFFICE_NOISE)) + _blip(0xF01A, _metafile(_OFFICE_NOISE), hashes=2), True),
+    ("1Table", _theme(), True),
+    # Not a picture, not all of a picture, and more than one.
+    ("Data", _blip(0xF01E, b"\xff\x89PNG\r\n\x1a\n" + _OFFICE_NOISE), False), ("Data", _blip(0xF01E, b"\xff" + _photo() + _OFFICE_NOISE), False),
+    ("Pictures", _blip(0xF01B, struct.pack("<I24xIBB", 40_000, 40_000, 0, 0xFE) + _OFFICE_NOISE), False),
+    ("Pictures", _blip(0xF01B, _metafile(_OFFICE_NOISE, says=5)), False), ("Data", _OFFICE_NOISE, False),
+    ("1Table", b"PK\x03\x04" + _OFFICE_NOISE + b"PK\x05\x06" + bytes(18), False), ("EncryptedPackage", bytes(8) + _OFFICE_NOISE, False),
+    ("__substg1.0_10090102", struct.pack("<II4s4x", 12 + len(_OFFICE_NOISE), 9, b"LZFu") + _OFFICE_NOISE, True),
+    ("__substg1.0_10090102", struct.pack("<II4s4x", 99, 9, b"LZFu") + _OFFICE_NOISE, False)])
+def test_what_is_random_in_a_document_for_a_reason(write, stream, body, quiet):
+    """A picture is the document's own, and what only looks like the start of
+    one is what the finding is for."""
+    body = _OFFICE_QUIET[:20_000] + body if stream not in ("EncryptedPackage", "__substg1.0_10090102") else body
+    report = analyse(write("a.doc", _office_file({"WordDocument": _OFFICE_QUIET, stream: body})))
+    hot = [f["severity"] for f in report.findings if f["key"] == "entropy_hotspot"]
+    assert hot == ["low" if quiet else "medium"]
+
+
+def test_a_picture_and_a_theme_cut_into_records(write):
+    picture = _blip(0xF01D, b"\xff" + _photo())
+    drawing = _cut_in_records(0x00EB, bytes(40) + picture, 0x003C)
+    theme = _cut_in_records(0x0896, bytes(16) + _theme(), 0x0875, front=bytes(12))
+    for middle, severity in ((drawing, "low"), (theme, "low"), (drawing + _xls_record(1, b"x") + theme, "low"),
+                             (_cut_in_records(0x00EB, _OFFICE_NOISE, 0x003C), "medium"), (_cut_in_records(0x0001, picture, 0x003C), "medium")):
+        book = _xls_book(_xls_record(0x00FC, _OFFICE_QUIET[:8000]) * 20, middle, _xls_record(0x000A))
+        report = analyse(write("a.xls", _office_file({"Workbook": book})))
+        assert [f["severity"] for f in report.findings if f["key"] == "entropy_hotspot"] == [severity]
+
+
+def test_a_zip_that_is_more_than_a_theme_is_not_one():
+    assert [theme for *_, theme in blips_module.zips(b"x" * 9 + _theme() + b"y" + _theme(("theme/run.exe", b"MZ")) + _theme())] == [
+        True, False, True]
+    size = len(_theme())
+    assert blips_module.zips(b"x" * 9 + _theme() + b"y" + _theme()) == [(9, size, True), (10 + size, size, True)]
+    assert blips_module.zips(b"PK\x03\x04" * 50) == [] and not blips_module.zips(_theme()[:-22])
+
+
+def test_the_pictures_of_a_document_do_not_take_all_memory():
+    bomb = _blip(0xF01A, _metafile(bytes(60 << 20)))
+    tracemalloc.start()
+    found = blips_module.pictures(bomb * 40)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert len(found) == 1 and peak < 150 << 20
+
+
+# The files in a document.
+
+def _packager(label, body, source=None, temporary=None, size=True):
+    source, temporary = source or "C:\\x\\" + label, temporary or "C:\\Temp\\" + label
+    out = struct.pack("<H", 2) + label.encode() + b"\0" + source.encode() + b"\0" + struct.pack("<HH", 0, 3)
+    out += struct.pack("<I", len(temporary) + 1) + temporary.encode() + b"\0" + struct.pack("<I", len(body)) + body
+    return (struct.pack("<I", len(out)) if size else b"") + out
+
+
+_OFFICE_DROPPER = b"powershell -w hidden -enc " + _ENCODED.encode()
+
+
+@pytest.mark.parametrize("label, names, called, held", [
+    ("run.bat", {}, "run.bat", True), ("notes.txt", {}, "notes.txt", False), ("notes.txt", {"size": False}, "notes.txt", False),
+    ("invoice.pdf", {"temporary": "C:\\T\\a.js"}, "a.js", True), ("invoice.pdf", {"source": "D:/b/x.SCR"}, "x.SCR", True)])
+def test_a_file_packed_in_a_document_is_opened(write, label, names, called, held):
+    native = _packager(label, b"nothing much" if not held else _OFFICE_DROPPER, **names)
+    report = analyse(write("a.doc", _office_file({"WordDocument": _OFFICE_QUIET[:5000], "ObjectPool": {"_1": {"\x01Ole10Native": native}}})))
+    assert [c.filename for c in report.children] == [called]
+    assert report.children[0].data["hashes"]["sha256"] == hashlib.sha256(
+        _OFFICE_DROPPER if held else b"nothing much").hexdigest()
+    found = [f for f in report.findings if f["key"] == "document_runnable_file"]
+    assert bool(found) == held and (not held or found[0]["severity"] == "medium" and called not in found[0]["detail"])
+    assert report.data["archive"]["carried"] == {"package": 1}
+
+
+def test_other_documents_in_a_document_are_opened(write):
+    inner = _office_file({"WordDocument": b"x" * 5000, "\x01Ole10Native": _packager("run.bat", _OFFICE_DROPPER)})
+    packed = zlib.compress(inner)
+    slides = struct.pack("<HHI", 0x10, 0x1011, len(packed) + 4) + struct.pack("<I", len(inner)) + packed
+    for tree in ({"Workbook": _xls_book(_xls_record(10)), "MBD1": {"Package": _zip_bytes([("run.bat", _OFFICE_DROPPER)])}},
+                 {"WordDocument": _OFFICE_QUIET[:5000], "MBD1": {"\x01Ole10Native": struct.pack("<I", len(inner)) + inner}},
+                 {"PowerPoint Document": slides}):
+        report = analyse(write("a.doc", _office_file(tree)))
+        assert at_gate(report, "medium") and len(report.children) == 1 and report.children[0].children
+
+
+def test_what_is_no_file_in_a_document_is_left(write):
+    report = analyse(write("a.doc", _office_file({"WordDocument": _OFFICE_QUIET[:5000], "A": {"\x01Ole10Native": b"\x05\0\0\0hello"}})))
+    assert not report.children and "archive" not in report.data
+    for broken in (b"", b"\2", struct.pack("<IH", 9, 2) + b"a", struct.pack("<IH", 9, 2) + b"a\0b\0" + bytes(4) + b"\xff" * 4,
+                   struct.pack("<IH", 9, 2) + b"a\0b\0" + bytes(4)):
+        assert office_module.package(broken) is None
+
+
+def _message(*files):
+    """A saved Outlook message with (its names by tag, what is in it) attached."""
+    tree = {"__properties_version1.0": bytes(32), "__substg1.0_0037001F": "A subject".encode("utf-16-le")}
+    for number, (names, body) in enumerate(files):
+        tree[f"__attach_version1.0_#{number:08X}"] = {
+            "__substg1.0_37010102": body, **{f"__substg1.0_{tag}": text for tag, text in names.items()}}
+    return _office_file(tree)
+
+
+def test_the_attachments_of_a_message_are_opened(write):
+    wide = lambda text: text.encode("utf-16-le")
+    report = analyse(write("a.msg", _message(
+        ({"3707001F": wide("Order 5.js\0"), "3704001F": wide("ORDER~1.JS")}, _OFFICE_DROPPER), ({"3704001E": b"b.txt\0"}, b"text"),
+        ({"3703001F": wide(".zip")}, _zip_bytes([("in.bat", _OFFICE_DROPPER)])), ({}, b"no name"), ({"3707001F": wide("empty")}, b""))))
+    assert [c.filename for c in report.children] == ["Order 5.js", "b.txt", "attachment 3.zip", "attachment 4"]
+    assert [f["severity"] for f in report.findings if f["key"] == "document_runnable_file"] == ["medium"]
+    assert report.children[2].children[0].filename == "in.bat"
+
+
+def test_a_document_that_carries_more_than_is_kept_is_read_again(write, monkeypatch):
+    files = [({"3707001E": f"{n}.txt".encode()}, b"%d " % n * 3000) for n in range(5)]
+    path = write("a.msg", _message(*files))
+    whole = [c.data["hashes"]["sha256"] for c in analyse(path).children]
+    monkeypatch.setattr(office_module, "_KEPT", 100)
+    assert [c.data["hashes"]["sha256"] for c in analyse(path).children] == whole and len(whole) == 5
+    monkeypatch.setattr(office_module, "_MOST_CARRIED", 3)
+    report = analyse(path)
+    assert len(report.children) == 3 and any("more than is read" in e for e in report.data["archive"]["parse_errors"])
+
+
+# Equations.
+
+def _office_equation(*records, head=True, version=3):
+    body = bytes([version, 1, 1, 3, 10]) + b"".join(records)
+    return (struct.pack("<HIHI16x", 28, 0x20000, 0xC1, len(body)) if head else b"") + body
+
+
+_FONT = lambda name, end=b"\0": b"\x08\x81\x00" + name + end
+
+
+@pytest.mark.parametrize("data, verdict", [
+    (_office_equation(b"\x0a\x01", _FONT(b"Times New Roman"), b"\x02\x81x\0"), "plain"), (_office_equation(b"\x0a\x01", _FONT(b"A" * 31)), "plain"),
+    (_office_equation(b"\x0a\x01", _FONT(b"A" * 32)), "overlong"), (_office_equation(b"\x0a\x01", _FONT(b"cmd /c x" * 9, b"")), "overlong"),
+    (_office_equation(b"\x0a\x01", _FONT(b"ok"), _FONT(b"A" * 50)), "overlong"), (_office_equation(b"\x09\x65\x10\x00", _FONT(b"A" * 50)), "overlong"),
+    (_office_equation(b"\x81\x01\x01", _FONT(b"A" * 50)), "overlong"), (_office_equation(b"\x0a\x01\x05\0\0\0\x03\x03"), "plain"),
+    (_office_equation(b"\x0a\x01\x05\0\0\0\x03\xf0"), "overlong"), (_office_equation(b"\x02\x81x\0", _FONT(b"A" * 50)), "plain"),
+    (_office_equation(_FONT(b"A" * 50), version=5), "plain"), (_office_equation(_FONT(b"short", b"")), "plain"), (b"", ""), (b"abc", "")])
+def test_equations_that_do_not_fit(data, verdict):
+    assert equation_module.judged(data) == verdict
+
+
+def test_an_equation_in_a_document(write):
+    clsid = b"\x02\xce\x02\0\0\0\0\0\xc0\0\0\0\0\0\0\x46"
+    bad, good = _office_equation(b"\x0a\x01", _FONT(b"A" * 60)), _office_equation(b"\x0a\x01", _FONT(b"Symbol"))
+    for body, key, severity in ((bad, "equation_exploit", "high"), (good, "equation_object", "low")):
+        for tree in ({"Equation Native": body}, {"\x01Ole10Native": struct.pack("<I", len(body)) + body},
+                     {"\x01Ole10Native": struct.pack("<I", len(body) - 28) + body[28:]}):
+            document = bytearray(_office_file({"WordDocument": _OFFICE_QUIET[:5000], "ObjectPool": {"_1": tree}}))
+            at = document.index("_1".encode("utf-16-le") + bytes(8))
+            document[at + 80:at + 96] = clsid
+            report = analyse(write("a.doc", bytes(document)))
+            assert [(f["key"], f["severity"]) for f in report.findings if "equation" in f["key"]] == [(key, severity)]
+
+
+def test_documents_survive_anything():
+    rng = random.Random(53)
+    whole = [_office_file(tree) for tree in (
+        _agile_package(_theme(), rounds=1), {"Workbook": _xls_shut(128, _xls_link("cmd", "x"), *_xls_rest())[1]},
+        {"WordDocument": _OFFICE_QUIET[:5000], "Data": _blip(0xF01E, b"\xff" + _photo(size=2000)), "O": {"\x01Ole10Native": _packager("a.bat", b"x" * 900),
+                                                                                  "Equation Native": _office_equation(_FONT(b"A" * 40))}})]
+    whole.append(_message(({"3707001E": b"a.js"}, b"x" * 5000)))
+    for data in whole:
+        for _ in range(150):
+            body = bytearray(data)
+            for _ in range(rng.randrange(1, 5)):
+                at = rng.randrange(len(body) - 8)
+                body[at:at + 4] = rng.choice([rng.randbytes(4), b"\xff" * 4, bytes(4)])
+            office_module.outline(bytes(body), 8192)
+            blips_module.regions(bytes(body), 8192)
+
+
+def test_what_the_office_ciphers_rest_on():
+    """The tests above lock and unlock with the same function, so the function
+    is held to what others publish: RC4's usual examples, and the check of
+    MS-OFFCRYPTO 2.3.7.1 worked out from the password."""
+    for key, text, packed in ((b"Key", b"Plaintext", "bbf316e8d940af0ad3"), (b"Wiki", b"pedia", "1021bf0420"),
+                              (b"Secret", b"Attack at dawn", "45a01f645fc35b383552544b9bf5")):
+        assert aes_module.xor(text, unlock_module._rc4(key, len(text))).hex() == packed
+    word, check = unlock_module.EXCEL.encode(), 0
+    for letter in reversed(bytes([len(word)]) + word):
+        check = ((check >> 14) & 1 | (check << 1) & 0x7FFF) ^ letter
+    assert check ^ 0xCE4B == unlock_module._XOR_CHECK
+
+
+@pytest.mark.parametrize("before, verdict", [
+    (b"\x81\x80\x80\1\2\3\4", "overlong"), (b"\x81\x07\x07", "overlong"), (b"\x41\x07", "overlong"), (b"\xc1\x07\x07\x07", "overlong"),
+    (b"\x21", "plain"), (b"\x09\x65\x07\x07", "overlong"), (b"\x09\x64\x07\x07\x07", "overlong"), (b"\x09\x07\x07", "overlong"),
+    (_FONT(b"Wg"), "overlong"), (b"\x0a\x0b\x0c\x0d\x0e\x00", "overlong"), (b"\x07", "plain"), (b"\x0f", "plain")])
+def test_an_equation_is_read_past_what_stands_in_front(before, verdict):
+    assert equation_module.judged(_office_equation(before, _FONT(b"A" * 50))) == verdict
+
+
+@pytest.mark.parametrize("front", [b"\x05", b"\x85\x07\x07", b"\x85\x80\x80\1\2\3\4"])
+def test_a_matrix_has_room_for_31(front):
+    for rows, columns, verdict in ((31, 31, "plain"), (32, 1, "overlong"), (1, 32, "overlong")):
+        assert equation_module.judged(_office_equation(front, bytes([0, 0, 0, rows, columns]))) == verdict
+
+
+def test_a_pdf_and_a_zip_in_a_native_stream_are_opened(write):
+    for body in (_zip_bytes([("run.bat", _OFFICE_DROPPER)]), b"%PDF-1.4\n" + b"x" * 5000):
+        report = analyse(write("a.doc", _office_file({"WordDocument": _OFFICE_QUIET[:5000],
+                                                      "A": {"\x01Ole10Native": struct.pack("<I", len(body)) + body}})))
+        assert [c.data["hashes"]["sha256"] for c in report.children] == [hashlib.sha256(body).hexdigest()]
+
+
+@pytest.mark.parametrize("tree, quiet", [
+    ({"WordDocument": b"\xec\xa5" + bytes(9) + b"\1" + _OFFICE_NOISE, "1Table": _OFFICE_NOISE}, True),
+    ({"WordDocument": b"\xec\xa5" + bytes(9) + b"\0" + _OFFICE_NOISE}, False),
+    ({"WordDocument": b"\xec\xa5" + bytes(9) + b"\1" + _OFFICE_QUIET, "Macros": _OFFICE_NOISE}, False),
+    ({"PowerPoint Document": _OFFICE_NOISE, "EncryptedSummary": b"x" * 99}, True), ({"PowerPoint Document": _OFFICE_NOISE}, False)])
+def test_an_encrypted_document_is_random_where_it_is_encrypted(write, tree, quiet):
+    report = analyse(write("a.doc", _office_file({"Quiet": _OFFICE_QUIET, **tree})))
+    assert [f["severity"] for f in report.findings if f["key"] == "entropy_hotspot"] == ["low" if quiet else "medium"]

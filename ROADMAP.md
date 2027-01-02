@@ -366,7 +366,12 @@ which is the third kind doing what it was added for.
 - [x] `.xls` encryption, from its `FILEPASS` record *(v0.6.4)*
 - [x] DDE links in `.xlsb`, through their external link parts *(v0.6.5)*
 - [x] VBA and embedded objects inside a `.ppt`, and `.ppt` encryption *(v0.6.6)*
-- [ ] DDE links in a plain `.xls` (`SUPBOOK` and `EXTERNNAME` records); the test set's only DDE `.xls` is encrypted
+- [x] DDE links in a plain `.xls` (`SUPBOOK` and `EXTERNSHEET` records); the test set's only DDE `.xls` that runs something is encrypted, and is opened now *(v0.7.53)*
+- [x] Documents encrypted with a password that Office tries by itself *(v0.7.53)*
+- [x] Files packed in old Office documents, attached to `.msg` messages and behind PowerPoint objects *(v0.7.53)*
+- [x] Equation Editor objects, and those that do not fit *(v0.7.53)*
+- [ ] Documents kept inside a document as storages of it, and the streams that Visio packs
+- [ ] Mail kept as text (`.eml`) and its attachments
 - [x] External relationships *(v0.5.16)* and DDE fields and links *(v0.5.18)*
 
 **Part of this arrived early, and the reason is worth keeping.** v0.5.10

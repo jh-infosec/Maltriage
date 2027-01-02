@@ -144,8 +144,13 @@ def end(path: Path, family: str, size: int, limit: int) -> int | None:
             data = handle.read(size)
     except OSError:
         return None
+    return end_of(family, data)
+
+
+def end_of(family: str, data: bytes) -> int | None:
+    """The same for one that is held already."""
     try:
-        found = walker(data)
+        found = _WALKERS[family](data)
     except (IndexError, struct.error):
         return None
-    return found if found is not None and 0 < found <= size else None
+    return found if found is not None and 0 < found <= len(data) else None

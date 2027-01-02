@@ -36,12 +36,14 @@ _MAX_DEPTH = 32
 
 
 def objects(stream: bytes, max_objects: int, max_bytes: int,
-            problems: list[str], max_total: int | None = None) -> Iterator[bytes]:
+            problems: list[str], max_total: int | None = None,
+            where: list[tuple[int, int]] | None = None) -> Iterator[bytes]:
     """Every compound file stored in an `ExOleObjStg` record, inflated.
 
     Walked iteratively, with a depth limit and a record budget: container
     lengths are fields in the file, and a container that claims to hold
-    itself is a recursion on request.
+    itself is a recursion on request. `where` is given the place of each in
+    the stream, before it is yielded.
     """
     # One at a time, never held together: until v0.6.8 this returned a
     # list, and 32 objects of 8 MiB of zeros, 266 KiB on disk, held 264 MiB.
@@ -80,6 +82,8 @@ def objects(stream: bytes, max_objects: int, max_bytes: int,
                 if data is not None and data[:8] == OLE_MAGIC:
                     spent += len(data)
                     yielded += 1
+                    if where is not None:
+                        where.append((body_start, body_end - body_start))
                     yield data
             # Always at least the header, so a zero length cannot stall.
             position = body_start + length

@@ -43,6 +43,7 @@ import hashlib
 import html
 import io
 import itertools
+import mmap
 import re
 import shutil
 import struct
@@ -580,7 +581,7 @@ class ArchiveExtractor(RandomAccessExtractor):
             return False
         family = ctx.get("family")
         return (family in ARCHIVE_FAMILIES or bool(ctx.get("disk_image"))
-                or ctx.get("container") in ("pyinstaller", "msi") or bool(ctx.get("resource_archives"))
+                or ctx.get("container") in ("pyinstaller", "msi", "document") or bool(ctx.get("resource_archives"))
                 or bool(ctx.get("embedded_programs")) or bool(ctx.get("written_files"))
                 or bool(ctx.get("overlay_archives")))
 
@@ -648,6 +649,9 @@ class ArchiveExtractor(RandomAccessExtractor):
                 with path.open("rb") as handle:
                     self._cabinet(cab.Window(handle, 0, ctx.get("size") or path.stat().st_size),
                                   "", Path(staging) if staging else None, budget, data, config)
+            elif ctx.get("container") == "document":
+                data["format"] = "document"
+                self._document(path, ctx, Path(staging) if staging else None, budget, data, config)
             elif ctx.get("container") == "msi":
                 data["format"] = "msi"
                 self._package(path, ctx, Path(staging) if staging else None, budget, data)
@@ -1156,6 +1160,44 @@ class ArchiveExtractor(RandomAccessExtractor):
                     data["truncated"] = True
                     return
             data["truncated"] = data["truncated"] or stopped
+
+    def _document(self, path: Path, ctx: dict[str, Any], staging: Path | None, budget: Budget,
+                  data: dict[str, Any], config: dict[str, Any]) -> None:
+        """The files in a Word, Excel, PowerPoint or Outlook file of the old
+        kind, and the document itself when it is encrypted and opens without a
+        password. `office.py` finds them."""
+        from . import office        # which needs `ole`, which needs this
+
+        inside = ctx.pop("carried")
+        kinds = data["carried"] = {}
+        if inside.shut:
+            data["parse_errors"].append(f"document: encrypted, and stays shut: {inside.shut}")
+        extents = data.setdefault("_member_extents", [])
+
+        def stage(one) -> bool:
+            if budget.out_of_time() or not budget.take_listing():
+                data["truncated"] = True
+                return False
+            data["member_count"] += 1
+            if one.what == "decrypted":     # what it is called says what it should be
+                one.name += path.suffix
+            entry = {"name": _display(one.name), "declared_size": len(one.content), "compressed_size": None,
+                     "encrypted": False, "what": one.what}
+            kinds[one.what] = kinds.get(one.what, 0) + 1
+            extents.extend(one.places)
+            self._stage(io.BytesIO(one.content), one.name, entry, staging, budget, data)
+            return not data["truncated"]
+        if inside.kept is not None:
+            for one in _Queue(inside.kept, budget, data, size=lambda one: len(one.content)):
+                if not stage(one):
+                    return
+            return
+        with path.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+            document = office.Document(mapped, config_int(config, "ole_max_directory_entries", 8192))
+            for one in office.carried(document):
+                if not stage(one):
+                    return
+            data["parse_errors"].extend(document.problems)
 
     def _rtf(self, path: Path, staging: Path | None, budget: Budget,
              data: dict[str, Any], config: dict[str, Any]) -> None:
@@ -1981,6 +2023,7 @@ class ArchiveExtractor(RandomAccessExtractor):
                 evidence=[{"name": "encrypted_members", "value": encrypted}]))
 
         out.extend(_disk_findings(self.name, data))
+        out.extend(_document_findings(self.name, data))
         out.extend(_rtf_findings(self.name, data))
         out.extend(_onenote_findings(self.name, data))
         out.extend(_chm_findings(self.name, data))
@@ -2067,6 +2110,28 @@ def _disk_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, Any]]
             evidence=[{"name": "hidden_files", "value": len(hidden)}]))
     return out
 
+
+
+def _document_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Files in a document or a message that Windows runs when they are opened.
+
+    `medium`, as for one in an RTF: a document has pictures, tables and other
+    documents in it, and somebody who puts a script there means it to be run.
+    """
+    if data.get("format") != "document":
+        return []
+    out = []
+    for what, where in (("package", "in the document, shown as an icon"), ("attachment", "attached to the message")):
+        runs = [e for e in data.get("entries") or [] if e.get("what") == what
+                and str(e.get("name") or "").lower().rstrip(". ").endswith(_RUNNABLE_EXTENSIONS)]
+        if runs:
+            kinds = sorted({str(e["name"]).lower().rstrip(". ").rpartition(".")[2] for e in runs})
+            out.append(mk_finding(
+                extractor, "document_runnable_file",
+                f"{len(runs)} file(s) {where}, that Windows runs when opened ({', '.join(kinds[:6])})", "medium",
+                evidence=[{"name": "count", "value": len(runs)}, {"name": "kinds", "value": kinds[:6]}],
+                discriminator=what))
+    return out
 
 
 def _rtf_findings(extractor: str, data: dict[str, Any]) -> list[dict[str, Any]]:

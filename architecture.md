@@ -191,45 +191,50 @@ plus the names everything imports:
 
 | module | lines | what it holds |
 |---|---|---|
-| `base.py` | 225 | the three extractor kinds, `ParserUnavailable`, and the helpers more than one format needs: `safe_text`, `region_entropy`, `_share_budget` |
-| `filetype.py` | 99 | format identification from magic bytes |
+| `base.py` | 231 | the three extractor kinds, `ParserUnavailable`, and the helpers more than one format needs: `safe_text`, `region_entropy`, `_share_budget` |
+| `filetype.py` | 230 | format identification from magic bytes |
 | `hashes.py` | 85 | cryptographic hashing and optional fuzzy hashing |
-| `entropy_scan.py` | 188 | the windowed scan; the arithmetic stays in `entropy.py`, which the secret engine shares |
+| `entropy_scan.py` | 402 | the windowed scan; the arithmetic stays in `entropy.py`, which the secret engine shares |
 | `embedded.py` | 283 | a whole program inside another, as it is or XOR-ed with a key of 1, 2, 4, 8 or 16 bytes, and the reader that decodes it |
-| `encoded.py` | 609 | payloads a program carries as text or spread out: base64, hexadecimal, base85, lists of numbers, zeros between, judged as the bytes they stand for |
-| `written.py` | 439 | files written as text in a script, a page or a document part: read back, named by what they are, and handed to the archive extractor as members |
+| `encoded.py` | 643 | payloads a program carries as text or spread out: base64, hexadecimal, base85, lists of numbers, zeros between, judged as the bytes they stand for |
+| `written.py` | 441 | files written as text in a script, a page or a document part: read back, named by what they are, and handed to the archive extractor as members |
 | `folding.py` | 338 | what a script says once its strings are put back together: joined, unescaped, un-reversed and decoded by fixed rewritings, never run |
 | `tables.py` | 275 | JavaScript whose strings are in a shuffled table, plain, in base64 or under RC4: put back where they are used |
-| `sevenzip.py` | 659 | 7z archives: the list of files, the streams, and every filter 7-Zip has for programs |
-| `inflate64.py` | 180 | Deflate64, which Windows opens in a ZIP and `zlib` does not |
-| `installers.py` | 263 | how much of a program's appended data an installer's or archive's own structure accounts for |
-| `strings.py` | 804 | ASCII and UTF-16 extraction, IOCs, the run scanner, and long runs read in blocks |
-| `pe.py` | 923 | PE structure, and `certificate_range` for phase 1 |
-| `elf.py` | 703 | ELF structure |
-| `rules.py` | 407 | YARA compilation and matching |
-| `archives.py` | 466 | container recursion, and the caps that make it safe |
-| `zips.py` | 363 | ZIP and gzip read as a program that extracts them would: one member at a time, past damage, and the files a ZIP's directory leaves out |
+| `sevenzip.py` | 696 | 7z archives: the list of files, the streams, and every filter 7-Zip has for programs |
+| `inflate64.py` | 198 | Deflate64, which Windows opens in a ZIP and `zlib` does not |
+| `installers.py` | 478 | how much of a program's appended data an installer's or archive's own structure accounts for |
+| `strings.py` | 878 | ASCII and UTF-16 extraction, IOCs, the run scanner, and long runs read in blocks |
+| `pe.py` | 1685 | PE structure, and `certificate_range` for phase 1 |
+| `elf.py` | 709 | ELF structure |
+| `rules.py` | 477 | YARA compilation and matching |
+| `archives.py` | 2887 | container recursion, and the caps that make it safe |
+| `zips.py` | 456 | ZIP and gzip read as a program that extracts them would: one member at a time, past damage, and the files a ZIP's directory leaves out |
 | `icon.py` | 49 | the frames a Windows icon declares, checked against the file before its weak magic counts |
 | `rtf.py` | 361 | objects embedded in RTF: the hex read through what Word skips, the OLE1 header, Packager's file |
 | `onenote.py` | 240 | files embedded in a OneNote section: each data store object, and the extension its declaration gives it |
 | `chm.py` | 214 | Compiled HTML Help: the ITSF directory, both content sections, and HTML Help controls told to run a program |
 | `lzx.py` | 399 | an LZX decoder for the compressed section of a help file, checked against chmlib |
-| `images.py` | 151 | where a PNG, GIF or JPEG ends by its own structure, so its compressed data is told from bytes appended after it |
-| `pdf.py` | 96 | a PDF's streams as regions the format declares, with embedded files left out and counted |
+| `images.py` | 156 | where a PNG, GIF or JPEG ends by its own structure, so its compressed data is told from bytes appended after it |
+| `pdf.py` | 661 | a PDF's streams as regions the format declares, with embedded files left out and counted |
 | `disk.py` | 431 | ISO 9660 and FAT images: the directory trees, the hidden flags, and a reader that cannot leave a member's extents |
 | `vdisk.py` | 363 | VHD and VHDX, the partitions on a disk, and which file system each has: where all image readers are put together |
 | `udf.py` | 286 | UDF images, and those with an ISO 9660 tree besides, of which Windows shows the UDF one |
 | `ntfs.py` | 484 | NTFS volumes from their table: files in pieces, packed ones, named streams |
 | `wof.py` | 165 | files Windows packed for itself on NTFS, in XPRESS or LZX |
 | `exfat.py` | 114 | exFAT volumes |
-| `ole.py` | 553 | OLE2 compound file structure: the chain walker, the directory tree, and stream reads |
-| `msdoc.py` | 209 | Word 97-2003 text through the piece table, and the fields in it |
+| `ole.py` | 669 | OLE2 compound file structure: the chain walker, the directory tree, and stream reads |
+| `msdoc.py` | 215 | Word 97-2003 text through the piece table, and the fields in it |
 | `diff.py` | 163 | two corpus runs compared by content, for the `diff` command |
-| `ppt.py` | 101 | the compound files a `.ppt` keeps inside its presentation stream |
-| `xlm.py` | 294 | Excel 4.0 macro sheets and `Auto_Open`, from BIFF, XML and BIFF12 workbooks alike |
+| `office.py` | 264 | the files in an old Office document or Outlook message, and the document itself when Office opens it by itself |
+| `unlock.py` | 258 | documents encrypted with a password that Office tries on its own: agile, standard, RC4 and XOR |
+| `aes.py` | 112 | AES decryption in plain Python, a whole buffer at a time |
+| `blips.py` | 213 | where the pictures, themes and encrypted streams of a document are, which are random for a reason |
+| `equation.py` | 98 | Equation Editor objects, and those that write past where they are kept |
+| `ppt.py` | 114 | the compound files a `.ppt` keeps inside its presentation stream |
+| `xlm.py` | 362 | Excel 4.0 macro sheets and `Auto_Open`, from BIFF, XML and BIFF12 workbooks alike |
 | `lnk.py` | 554 | Windows shortcuts: every place a target is named, and the command line handed to `scripts.py` |
-| `scripts.py` | 418 | script text: decoding, the language it reads as, and the shapes of a dropper |
-| `vba.py` | 306 | MS-OVBA decompression, the `dir` stream, and what module source declares and calls |
+| `scripts.py` | 655 | script text: decoding, the language it reads as, and the shapes of a dropper |
+| `vba.py` | 618 | MS-OVBA decompression, the `dir` stream, and what module source declares and calls |
 
 ### archives.py, and who owns the walk
 

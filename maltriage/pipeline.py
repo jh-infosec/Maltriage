@@ -58,7 +58,7 @@ from .archives import Budget, budget_from
 from .models import Report, machine_fault, reason
 from .filetype import signature_reach
 from . import staging as staging_module
-from . import carve, installers, msi, pyinstaller, resources
+from . import blips, carve, installers, msi, office, pyinstaller, resources
 from .pe import signature_extent
 from .config import DEFAULT_CONFIG, config_bool, config_int, config_str, validate_config
 
@@ -245,8 +245,17 @@ def analyse(
             position = os.lseek(fh.fileno(), 0, os.SEEK_CUR)
             try:
                 with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
-                    found = msi.package(
-                        header, mapped, config_int(config, "ole_max_directory_entries", 8192))
+                    most = config_int(config, "ole_max_directory_entries", 8192)
+                    found = msi.package(header, mapped, most)
+                    if not found:
+                        ctx["format_regions"] = _tried(report, "pictures", [], blips.regions, mapped, most)
+                        ctx["format_regions_kind"] = "a picture or a file in the document"
+                        inside = _tried(report, "carried files", None, office.outline, mapped, most)
+                        if inside and (inside.some or inside.shut):
+                            ctx["container"], ctx["carried"] = "document", inside
+                            ctx["opens_by_itself"] = any(one.what == "decrypted" for one in inside.kept or ())
+                            if may_open:
+                                ctx["format_regions"] += inside.places
                 if found:
                     files, signature, tables = found
                     ctx["container"], ctx["package_streams"] = "msi", files

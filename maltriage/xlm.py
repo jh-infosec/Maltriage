@@ -41,6 +41,7 @@ STATES = {0: "visible", 1: "hidden", 2: "very hidden"}
 
 # BIFF (.xls)
 _BOF, _EOF, _BOUNDSHEET, _NAME, _FILEPASS = 0x0809, 0x000A, 0x0085, 0x0018, 0x002F
+_SUPBOOK, _EXTERNSHEET, _EXTERNNAME, _CONTINUE = 0x01AE, 0x0017, 0x0023, 0x003C
 _BOF_MACRO_SHEET = 0x0040
 _SHEET_MACRO = 0x01
 _BUILTIN_AUTO_OPEN = 0x01
@@ -54,7 +55,7 @@ _READ_LIMIT = 16 * 1048576
 
 
 def _empty() -> dict[str, Any]:
-    return {"macro_sheets": [], "auto_open": False, "encrypted": False, "problems": []}
+    return {"macro_sheets": [], "auto_open": False, "encrypted": False, "problems": [], "dde": []}
 
 
 def _runs_on_open(name: str) -> bool:
@@ -65,7 +66,8 @@ def _runs_on_open(name: str) -> bool:
 # .xls
 
 def from_biff(stream: bytes) -> dict[str, Any]:
-    """Macro sheets and `Auto_Open` from a `Workbook` or `Book` stream.
+    """Macro sheets, `Auto_Open` and DDE links from a `Workbook` or `Book`
+    stream.
 
     Only the workbook globals are walked, up to their EOF: the sheet table
     and the names live there. A sheet counts as a macro sheet when the
@@ -109,9 +111,42 @@ def from_biff(stream: bytes) -> dict[str, Any]:
             name = raw.decode("utf-16-le" if wide else "latin-1", "replace")
             if _runs_on_open(name):
                 out["auto_open"] = True
+        elif kind == _SUPBOOK or (kind == _EXTERNSHEET and not biff8):
+            # What a long one goes on in is a record of its own.
+            following = struct.unpack_from("<H", stream, position)[0] if position + 4 <= len(stream) else 0
+            more = stream[position + 4:position + 8] if following == _CONTINUE else b""
+            server = _dde_server(body, biff8, more)
+            if server is not None:
+                out["dde"].append(server)
         elif kind == _EOF:
             break
     return out
+
+
+def _dde_server(body: bytes, biff8: bool, more: bytes = b"") -> str | None:
+    """The program a link of a `.xls` starts, when it is one of DDE.
+
+    A link to another workbook says how many sheets of it are used, and has a
+    path with a mark in front. One of DDE has neither: a program, a separator
+    and what it is told, which is the command line and stays in the sample.
+    """
+    if biff8:
+        if len(body) < 5 or struct.unpack_from("<H", body, 0)[0]:
+            return None
+        length, wide = struct.unpack_from("<H", body, 2)[0], body[4] & 1
+        if length in (0x0401, 0x3A01) and len(body) == 4:
+            return None
+        raw = body[5:]
+        if more:
+            raw += more[1:]
+        text = raw.decode("utf-16-le" if wide else "latin-1", "replace")[:length]
+    else:
+        text = body[1:1 + body[0]].decode("latin-1", "replace") if body else ""
+    server, mark, _ = text.partition("\x03")
+    # The marks of a path and of a sheet in this workbook are below a space.
+    if not mark or not server or server[0] < " ":
+        return None
+    return server
 
 
 def _bof_type(stream: bytes, offset: int) -> int | None:

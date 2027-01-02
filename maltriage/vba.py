@@ -298,6 +298,24 @@ def pcode_lines(pcode: bytes, version: int | None) -> int | None:
     return struct.unpack_from(f"{endian}H", pcode, table + 4)[0]
 
 
+def pcode_shape(pcode: bytes, version: int | None) -> list[bool] | None:
+    """For each compiled line whether anything is in it, or `None` when there
+    is no line table to read.
+
+    A blank line of the source is a line of the table as well, of no length.
+    Measured on the modules of 120 real Office files (v0.7.53): so were all of
+    2,321 blank lines, and none of 13,367 others.
+    """
+    count = pcode_lines(pcode, version)
+    if count is None:
+        return None
+    endian = "<" if struct.unpack_from("<H", pcode, 2)[0] <= 0xFF else ">"
+    table = struct.unpack_from(f"{endian}I", pcode, 0x19)[0] + 0x3C
+    entries = pcode[table + 6:table + 6 + count * 12]
+    return [struct.unpack_from(f"{endian}H", entries, at + 4)[0] > 0
+            for at in range(0, len(entries) - 11, 12)]
+
+
 _MIN_LITERAL = 4
 _LITERALS_KEPT = 4096
 
@@ -423,7 +441,8 @@ def source_strings(source: str) -> set[str]:
 
 def stomped(compiled: int | None, source: str,
             literals: list[str] | None = None,
-            problems: list[str] | None = None) -> str | None:
+            problems: list[str] | None = None,
+            shape: list[bool] | None = None) -> str | None:
     """Why the compiled code is not the source shown, or `None`.
 
     Only when there is compiled code with lines in it. A module whose
@@ -435,9 +454,15 @@ def stomped(compiled: int | None, source: str,
         return None
     low, high, has_code = source_lines(source)
     if not has_code:
-        return "source missing"
+        # A module of blank lines has compiled ones, with nothing in them. It
+        # is what is left of a sheet's module that somebody opened, and one in
+        # 150 ordinary workbooks was held for it (v0.7.53).
+        return None if shape is not None and not any(shape) and compiled <= high else "source missing"
     if not low <= compiled <= high:
         return "line count differs"
+    if shape is not None and _shape_of(source) != _ended(shape):
+        # As many lines as the code it replaced, and not in the same places.
+        return "lines differ"
     # A decoy with as many lines as the code it replaced passes the count.
     # What it cannot keep without keeping the payload is the payload's
     # strings: the URL, the command line, the encoded blob. A literal is
@@ -451,7 +476,7 @@ def stomped(compiled: int | None, source: str,
     # than guessing either way.
     if literals:
         known = source_strings(source)
-        searches = 0
+        searches, joined = 0, None
         for literal in dict.fromkeys(literals):
             if literal in known:
                 continue
@@ -462,8 +487,45 @@ def stomped(compiled: int | None, source: str,
                                     "could be checked against the source")
                 return None
             if literal not in source and literal.replace('"', '""') not in source:
-                return "literals differ"
+                # A comment that goes on over several lines is compiled into
+                # one, and spaces in a line with an error in it are kept as
+                # they were typed.
+                if joined is None:
+                    joined = _packed(_CONTINUED.sub("", source))
+                if _packed(literal) not in joined:
+                    return "literals differ"
     return None
+
+
+_CONTINUED = re.compile(r"[ \t]_[ \t]*(?:\r\n?|\n)")
+
+
+def _packed(text: str) -> str:
+    return "".join(text.split())
+
+
+def _ended(shape: list[bool]) -> list[bool]:
+    """Without the blank lines at the end."""
+    size = len(shape)
+    while size and not shape[size - 1]:
+        size -= 1
+    return shape[:size]
+
+
+def _shape_of(source: str) -> list[bool]:
+    """Which lines of the source have something in them, one that goes on over
+    several being a single one, as it is compiled."""
+    lines = source.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    first = 0
+    while first < len(lines) and lines[first].startswith("Attribute "):
+        first += 1
+    lines = [line for line in lines[first:] if not line.lstrip().startswith("Attribute ")]
+    shape, continued = [], False
+    for line in lines:
+        if not continued:
+            shape.append(bool(line.strip()))
+        continued = line.rstrip().endswith(" _")
+    return _ended(shape)
 
 
 def extract(read: Callable[[str], bytes | None], config_caps: dict[str, int]) -> dict[str, Any]:
@@ -544,7 +606,8 @@ def extract(read: Callable[[str], bytes | None], config_caps: dict[str, int]) ->
         record["pcode_literals"] = None if literals is None else len(literals)
         # A source cut at the cap has fewer lines than it should, which is
         # not the same thing as a source that was replaced.
-        reason = None if cut else stomped(compiled, text, literals, out["problems"])
+        reason = None if cut else stomped(compiled, text, literals, out["problems"],
+                                          pcode_shape(body[:offset], version))
         record["stomped"] = reason
         if reason:
             out["stomped"].append(reason)

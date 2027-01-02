@@ -1,5 +1,49 @@
 # Changelog
 
+## Version 0.7.53 - old Office files
+
+Started as DDE links in `.xls`, the last thing open on the list for Office. Two
+sets of harmless files, 2,511 of them, showed that there was more to do: many
+were held for nothing, and what they carried was not opened.
+
+### Found now
+
+- **DDE links in a plain `.xls`**, of Excel 5 to 2003. One that starts a command
+  is `medium`, as in the other formats.
+- **Documents that are encrypted and open without asking.** Office tries two
+  passwords of its own before it asks for one, so a file can be unreadable to a
+  scanner and open with a double-click. Those are decrypted and read: Office 2007
+  and later, and workbooks before that in all three ways there were. That alone is
+  `low` (`ole_opens_by_itself`), for Excel itself makes such files when a sheet is
+  write-protected. What is inside counts for what it is.
+- **Files in a document**: those shown as an icon, the attachments of an Outlook
+  message, and documents and objects in Word, Excel and PowerPoint files. A file
+  that Windows runs is `medium` (`document_runnable_file`), by the name it is
+  opened under, which need not be the one that is shown.
+- **Equation Editor objects**, with a font name or matrix larger than there is room
+  for: `high` (`equation_exploit`). Others are `low`.
+
+### Less said for nothing
+
+- **Pictures, themes and encrypted parts of a document are random for a reason.**
+  Each is read to its end, and only what belongs to it is left out: something behind
+  a picture, or with nothing but the first bytes of one, is found as before.
+- **Macro source and compiled macro are compared line by line.** Blank lines at the
+  end, and comments that go on over several lines, made harmless modules look
+  changed. The same comparison finds lines taken out that the count alone did not.
+
+Of 1,803 harmless test files for Office readers 224 were held, and 67 are now.
+Those are drawings of Visio, whose packed streams are not read yet, broken files,
+and files made to look like attacks. Of 708 others, not looked at until the end,
+52 were held and 2 are now.
+
+Not read, and said: documents with a password of their own. Not read yet: documents
+kept as folders inside a document, and the streams that Visio packs.
+
+The ciphers were compared with other implementations of them, and what was
+decrypted with msoffcrypto-tool, byte for byte. About 100,000 damaged files found
+no error.
+
 ## Version 0.7.52 - virtual disks and UDF
 
 Windows opens a disk image with a double-click, and what is in it comes without

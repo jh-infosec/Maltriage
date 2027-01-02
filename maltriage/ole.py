@@ -40,8 +40,8 @@ import struct
 from pathlib import Path
 from typing import Any
 
-from . import msdoc, ppt, vba, xlm
-from .archives import dde_findings
+from . import equation, msdoc, ppt, vba, xlm
+from .archives import _command_server, _display, dde_findings
 from .base import RandomAccessExtractor, safe_text
 from .config import config_int
 from .models import mk_finding
@@ -65,6 +65,7 @@ _DIRECTORY_ENTRY_SIZE = 128
 _MINI_SECTOR_SIZE = 64
 _MAX_DEPTH = 64
 _PROBLEMS_KEPT = 50
+_LINKS_KEPT = 256
 
 #: Root class ids of a Windows Installer package and patch. An MSI is a
 #: compound file whose stream names are encoded, so its streams say nothing readable about
@@ -440,6 +441,21 @@ def describe(data, config: dict[str, Any] | None = None, _depth: int = 0) -> dic
                 # FILEPASS: the workbook globals after it are encrypted.
                 out["encrypted"] = True
             out["xlm"] = xlm.describe(sheets)
+            links = sheets["dde"]
+            out["dde_links"] = [{"field": "ddeLink", "server": _display(server), "command": _command_server(server),
+                                 "part": name} for server in links[:_LINKS_KEPT]]
+
+    equations = [equation.judged(read_path(path, 1 << 20, "a size that is read", "equation") or b"")
+                 for path in list(by_path)[:max_entries] if path.rsplit("/", 1)[-1] == "equation native"]
+    # Older ones, and some of the exploits, have it in the other stream that an
+    # object can keep its data in.
+    equations += [equation.judged(read_path(f"{path}/\x01Ole10Native", 1 << 20, "a size that is read", "equation")
+                                  or b"", bare=True)
+                  for path, index in reachable
+                  if entries[index].get("clsid") in equation.CLSIDS and entries[index]["type"] == TYPE_STORAGE
+                  and "equation native" not in children.get(path.lower(), set())]
+    if equations:
+        out["equations"] = {"count": len(equations), "overlong": equations.count("overlong")}
 
     if out["kind"] == "powerpoint" and _depth == 0 and not out["encrypted"]:
         # Objects inside a presentation are compound files of their own,
@@ -553,6 +569,7 @@ class OleExtractor(RandomAccessExtractor):
         # For the YARA extractor, which runs after this one: a rule can say
         # which kinds of file it expects its match in.
         ctx["ole_kind"] = described.get("kind")
+        described["opens_by_itself"] = bool(ctx.get("opens_by_itself"))
         return described
 
     def findings(self, data: dict[str, Any], config: dict[str, Any]) -> list[dict[str, Any]]:
@@ -630,10 +647,19 @@ class OleExtractor(RandomAccessExtractor):
                 f"the macros can fetch, write or call native code: {', '.join(capability)}",
                 "info", evidence=[{"name": "capability", "value": capability}]))
 
-        out.extend(dde_findings(self.name, "ole", (data.get("doc") or {}).get("dde") or []))
+        out.extend(dde_findings(self.name, "ole", ((data.get("doc") or {}).get("dde") or [])
+                                + (data.get("dde_links") or [])))
+        out.extend(equation.findings(self.name, data.get("equations") or {}))
         out.extend(xlm.findings(self.name, data.get("xlm") or {}))
 
-        if data.get("encrypted"):
+        if data.get("opens_by_itself"):
+            # Excel does this to workbooks whose structure is protected, so it
+            # says little, and what is inside was analysed.
+            out.append(mk_finding(
+                self.name, "ole_opens_by_itself",
+                "the document is encrypted with a password that Office tries by itself, so it opens without "
+                "asking; what is in it was decrypted and examined", "low"))
+        elif data.get("encrypted"):
             # Not suspicious by itself, and not nothing: an encrypted document
             # is one this tool, and every scanner, cannot see inside, which is
             # why a password in the body of an email is a delivery technique.
